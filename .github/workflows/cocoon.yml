@@ -3,8 +3,9 @@ name: cocoon
 # One run makes one release of Azahar-RF-GP with the Cocoon changes:
 #
 #   1. sync     merges new commits of BaruaBee/Azahar-RF-GP into `performance`, runs
-#               cocoon-apply.py again and pushes the result. A conflict opens an issue and stops
-#               the run; nothing is pushed.
+#               cocoon-apply.py again and pushes the result. A conflict in a file that
+#               cocoon-apply.py owns is resolved with the upstream version (the script patches it
+#               again); any other conflict opens an issue and stops the run; nothing is pushed.
 #   2. build    builds the vanilla APK for arm64, signed with the repository's key, and names it
 #               the way the in-app updater expects.
 #   3. publish  translates the upstream release notes to English with DeepL, adds the AI warning
@@ -70,12 +71,31 @@ jobs:
             echo "Upstream commits to merge:"
             git log --oneline "HEAD..upstream/${UPSTREAM_BRANCH}" | head -40
             if ! git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
-              git diff --name-only --diff-filter=U | tee conflicts.txt
-              git merge --abort
-              body="$(printf 'The automatic merge of %s %s conflicted in:\n\n```\n%s\n```\n\nFix the merge by hand on `%s`, run `python3 cocoon/cocoon-apply.py`, commit, then start the `cocoon` workflow again.' "$UPSTREAM" "$UPSTREAM_BRANCH" "$(cat conflicts.txt)" "$TARGET_BRANCH")"
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream merge needs a manual fix" --body "$body" || true
-              echo "The merge conflicts, so nothing was pushed."
-              exit 2
+              # cocoon-apply.py owns these files: it copies README.md from cocoon/README.md and
+              # re-applies the patches to the others. So on a conflict, keep the upstream
+              # version and let the script put our changes back. Any other conflict needs a human.
+              managed=" README.md src/android/app/build.gradle.kts src/android/app/src/main/java/org/citra/citra_emu/features/updatechecker/GpReleases.kt tools/rf-plus/tests/GpReleasesTest.kt "
+              others=""
+              while IFS= read -r file; do
+                [ -n "$file" ] || continue
+                case "$managed" in
+                  *" $file "*)
+                    git checkout --theirs -- "$file"
+                    git add -- "$file"
+                    echo "Took the upstream version of $file; cocoon-apply.py patches it again."
+                    ;;
+                  *) others="$others$file"$'\n' ;;
+                esac
+              done < <(git diff --name-only --diff-filter=U)
+              if [ -n "$others" ]; then
+                printf '%s' "$others" | tee conflicts.txt
+                git merge --abort
+                body="$(printf 'The automatic merge of %s %s conflicted in:\n\n```\n%s\n```\n\nFix the merge by hand on `%s`, run `python3 cocoon/cocoon-apply.py`, commit, then start the `cocoon` workflow again.' "$UPSTREAM" "$UPSTREAM_BRANCH" "$(cat conflicts.txt)" "$TARGET_BRANCH")"
+                gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream merge needs a manual fix" --body "$body" || true
+                echo "The merge conflicts, so nothing was pushed."
+                exit 2
+              fi
+              GIT_EDITOR=true git commit --no-edit
             fi
             merged=1
           fi
