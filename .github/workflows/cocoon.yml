@@ -35,7 +35,7 @@ permissions:
 
 concurrency:
   group: cocoon-v2
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   UPSTREAM: BaruaBee/Azahar-RF-GP
@@ -289,13 +289,18 @@ jobs:
           set -euo pipefail
           tag="gp-v${VERSION}"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $tag already exists; nothing to do."
-            exit 0
+            echo "Release $tag already exists; update its notes and files."
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
+              --title "Azahar RF-GP Cocoon ${VERSION}" \
+              --notes-file notes.md
+            gh release upload "$tag" "dist/${APK}" "dist/SHA256SUMS" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            git tag "$tag"
+            git push origin "$tag"
+            gh release create "$tag" "dist/${APK}" "dist/SHA256SUMS" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "Azahar RF-GP Cocoon ${VERSION}" \
+              --notes-file notes.md
           fi
-          git tag "$tag"
-          git push origin "$tag"
-          gh release create "$tag" "dist/${APK}" "dist/SHA256SUMS" \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --title "Azahar RF-GP Cocoon ${VERSION}" \
-            --notes-file notes.md
