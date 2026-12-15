@@ -26,7 +26,7 @@ It is not affiliated with BaruaBee, rfandango, the AzaharPlus project, the Azaha
 | **Azahar** | azahar-emu | The main emulator, a fork of Citra | Nothing extra: the official app |
 | **Azahar RF** | rfandango | An experimental Azahar for **Qualcomm Adreno** Android phones | Fast Adreno graphics (direct SPIR-V shaders, ARM64 shader JIT fix), a bundled Turnip driver, bundled per-game mods (60/120 FPS, 16:9, free camera, HD models), FPS badges, fast and safe save states |
 | **Azahar Plus** | AzaharPlus | Azahar with extra features | All game file formats, system-file download, Android 9, no SSE4.2 needed, ZipPass (StreetPass by zip), built-in cheats, amiibo generation, CIA files in the game folder |
-| **Azahar RF-GP** (also called RF + Plus) | BaruaBee | **This fork's base**: Azahar RF with some Azahar Plus features moved in | Azahar RF, plus AzaharPlus's file formats and system-file download page (`.z3ds`, by region), its own installer, safe instant saves, Vulkan fixes, draw compatibility switches |
+| **Azahar RF-GP** | BaruaBee | **This fork's base**: Azahar RF with some Azahar Plus features moved in | Azahar RF, plus AzaharPlus's file formats and system-file download page (`.z3ds`, by region), its own installer, safe instant saves, Vulkan fixes, draw compatibility switches |
 | **Azahar RF-GP Cocoon** (this repository) | GoboVR | **Azahar-RF-GP with its own package name** | Azahar-RF-GP, with the package changed to Azahar's and the updater pointed at this repository |
 
 Azahar-RF-GP is **not** a full merge of Azahar Plus. It takes the parts it needs (file formats and system
