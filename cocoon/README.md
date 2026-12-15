@@ -63,6 +63,29 @@ wrong APK.
 
 The app's own name stays **Azahar-RF-GP**, as upstream calls it.
 
+## Moving from Azahar or Azahar Plus
+
+Azahar keeps its data in a **user folder** that you pick. The app does not keep it inside itself, so an
+uninstall does not delete it. Move it like this:
+
+1. **Find your user folder.** In Azahar or Azahar Plus: Settings → General → **Select User Folder**. Note
+   the path.
+2. **If the path is inside `Android/data/...`, copy it out first.** Android deletes
+   `Android/data/<package>` when you uninstall the app. Copy the folder to a normal folder, for example
+   `Download/azahar-user`. Use a file manager that can open `Android/data` (ZArchiver), or `adb pull`.
+3. **Uninstall the old app.** This build has Azahar's package name and its own signing key, so Android
+   will not install it over Azahar or over Azahar Plus. Only the **replace** variant of Azahar Plus
+   (blue icon, "AzaharPlus") conflicts. The **coexist** variant ("+AzaharPlus+", red icon) can stay
+   installed.
+4. **Install this APK** from [Releases](../../releases).
+5. **Pick the same user folder** on first start. Saves, system files, installed titles, per-game settings
+   and shaders come back.
+
+What you keep from Azahar Plus: the system file download page (with the region choice) and the extra file
+formats (`.z3ds`, `.cci`, `.cxi`, `.3dsx`, `.cia`/`.zcia` install). What this build does not have:
+ZipPass, amiibo generation, the built-in cheat list, playing a CIA from the game folder without
+installing it, and Android 9 support.
+
 ## Updates
 
 - **In the app:** Settings → check for updates. The app looks at this repository's releases and installs
@@ -98,7 +121,7 @@ same upstream version gets the next letter (`1.0.3a`, `1.0.3b`). The updater par
 
 ## Repository secrets
 
-The workflow needs four secrets in **Settings → Secrets and variables → Actions**:
+The workflow needs four secrets in **Settings → Secrets and variables → Actions → Repository secrets**:
 
 | Secret | What it is |
 |---|---|
