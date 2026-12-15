@@ -118,7 +118,7 @@ jobs:
 
   build:
     needs: sync
-    if: needs.sync.outputs.new == 'true' || github.event_name != 'schedule'
+    if: needs.sync.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     outputs:
