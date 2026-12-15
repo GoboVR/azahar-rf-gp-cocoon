@@ -3,7 +3,7 @@ package org.citra.citra_emu.features.updatechecker
 
 import java.io.File
 
-private const val root = "https://github.com/GoboVR/azahar-rf-plus-cocoon/releases/download"
+private const val root = "https://github.com/GoboVR/azahar-rf-gp-cocoon/releases/download"
 private val digest = "a1".repeat(32)
 
 private fun asset(version: String, solo: Boolean): String {
@@ -16,7 +16,7 @@ private fun release(v: String, pre: Boolean = false, files: String = asset(v,tru
     """{"tag_name":"gp-v$v","draft":false,"prerelease":$pre,"body":" GP notes ","assets":[$files]}"""
 
 fun main(args: Array<String>) {
-    check(GpReleases.API == "https://api.github.com/repos/GoboVR/azahar-rf-plus-cocoon/releases?per_page=30")
+    check(GpReleases.API == "https://api.github.com/repos/GoboVR/azahar-rf-gp-cocoon/releases?per_page=30")
     val normal = release("1.0.4")
     val beta = release("1.0.4a", true)
     for (solo in listOf(false, true)) {

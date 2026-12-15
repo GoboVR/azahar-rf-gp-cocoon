@@ -20,7 +20,7 @@ data class GpRelease(
 
 /** Only GP tags and the APK for this installation are eligible, regardless of upload order. */
 internal object GpReleases {
-    private const val REPOSITORY = "GoboVR/azahar-rf-plus-cocoon"
+    private const val REPOSITORY = "GoboVR/azahar-rf-gp-cocoon"
     const val API = "https://api.github.com/repos/$REPOSITORY/releases?per_page=30"
     private val versionPattern = Regex("""(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([a-z]?)""")
     private val digestPattern = Regex("sha256:[0-9a-f]{64}")
