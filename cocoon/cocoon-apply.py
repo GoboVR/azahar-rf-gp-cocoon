@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 the azahar-rf-plus-cocoon contributors
+# Copyright 2026 the azahar-rf-gp-cocoon contributors
 # Licensed under GPLv3 or any later version. See LICENSE.txt.
 
 """Applies the Cocoon changes on top of Azahar-RF-GP.
@@ -43,7 +43,10 @@ COCOON = ROOT / "cocoon"
 
 UPSTREAM_OWNER = "BaruaBee"
 UPSTREAM_REPO = "Azahar-RF-GP"
-OUR_REPO = "GoboVR/azahar-rf-plus-cocoon"
+OUR_REPO = "GoboVR/azahar-rf-gp-cocoon"
+# The repository had this name before 2026-12-15. A tree that was patched then still carries it,
+# so replace it too and the script stays idempotent across the rename.
+LEGACY_REPOS = ("GoboVR/azahar-rf-plus-cocoon",)
 COCOON_PACKAGE = "org.azahar_emu.azahar"
 
 GRADLE = ROOT / "src/android/app/build.gradle.kts"
@@ -139,6 +142,8 @@ def patch_repository(path: Path) -> None:
         return
     text = path.read_text(encoding="utf-8")
     new = text.replace(f"{UPSTREAM_OWNER}/{UPSTREAM_REPO}", OUR_REPO)
+    for legacy in LEGACY_REPOS:
+        new = new.replace(legacy, OUR_REPO)
     if new != text:
         write(path, new)
 
