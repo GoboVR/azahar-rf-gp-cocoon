@@ -79,7 +79,7 @@ uninstall does not delete it. Move it like this:
    installed.
 4. **Install this APK** from [Releases](../../releases).
 5. **Pick the same user folder** on first start. Saves, system files, installed titles, per-game settings
-   and shaders come back from the user folder.
+   and shaders come back.
 
 What you keep from Azahar Plus: the system file download page (with the region choice) and the extra file
 formats (`.z3ds`, `.cci`, `.cxi`, `.3dsx`, `.cia`/`.zcia` install). What this build does not have:
