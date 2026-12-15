@@ -1,0 +1,29 @@
+<resources>
+    <string name="gp_pad_title">Gamepad enhancements</string>
+    <string name="gp_pad_summary">Extra bindings, rapid fire, toggle hold, combos and profile files. Each rule replaces the original action of its physical input.</string>
+    <string name="gp_pad_heading">Gamepad · %1$s</string>
+    <string name="gp_pad_game">This game</string>
+    <string name="gp_pad_global">Global</string>
+    <string name="gp_pad_add">＋ Add a binding</string>
+    <string name="gp_pad_export">Export gamepad profile</string>
+    <string name="gp_pad_import">Import gamepad profile</string>
+    <string name="gp_pad_replace">Replace the gamepad settings for %1$s? This includes buttons, sticks, hotkeys (including quick load and close game), combos, stick/D-pad swap and enhancements. Only use profiles you trust.</string>
+    <string name="gp_pad_clear">Clear enhancements</string>
+    <string name="gp_pad_clear_confirm">Remove all enhanced bindings here? Standard bindings will work again.</string>
+    <string name="gp_pad_inherit">Use global enhancements</string>
+    <string name="gp_pad_inherit_confirm">Discard the enhanced bindings for this game and follow global changes?</string>
+    <string name="gp_pad_saved">Gamepad profile exported</string>
+    <string name="gp_pad_error">Could not read or write the profile. Check the GP file and file permissions.</string>
+    <string name="gp_pad_help">Help</string>
+    <string name="gp_pad_instructions">Select a physical button and one or more 3DS buttons. Bind several inputs to A to keep the original A. A rule takes priority over normal bindings and hotkeys for its input. Remove it to restore them.\n\nRapid fire repeats while held. Toggle hold stays pressed until you press again. Opening the game menu or leaving the app clears held inputs. Disconnecting a controller releases only its inputs.\n\nUp to 32 rules. Editing a game copies the current list. Export includes all effective gamepad settings.</string>
+    <string name="gp_pad_capture">Press and release a physical button or trigger. Back cancels. Existing bindings can be edited.</string>
+    <string name="gp_pad_action">Choose action</string>
+    <string name="gp_pad_empty">Choose at least one 3DS button</string>
+    <string name="gp_pad_remove">Remove</string>
+    <string name="gp_pad_speed">Rapid fire · presses per second</string>
+    <string-array name="gp_pad_modes">
+        <item>Hold</item>
+        <item>Rapid fire</item>
+        <item>Toggle hold</item>
+    </string-array>
+</resources>

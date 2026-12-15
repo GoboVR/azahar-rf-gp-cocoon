@@ -173,18 +173,20 @@ Loader::ResultStatus Ticket::Save(const std::string& file_path) const {
     return Loader::ResultStatus::Success;
 }
 
+bool Ticket::HasCommonKey() const {
+    return HW::AES::GetTicketCommonKey(ticket_body.common_key_index).has_value();
+}
+
 std::optional<std::array<u8, 16>> Ticket::GetTitleKey() const {
-    HW::AES::InitKeys();
+    const auto key = HW::AES::GetTicketCommonKey(ticket_body.common_key_index);
+    if (!key) {
+        LOG_ERROR(Service_FS, "[CryptoCompat2] CommonKey {} unavailable", ticket_body.common_key_index);
+        return std::nullopt;
+    }
     std::array<u8, 16> ctr{};
     std::memcpy(ctr.data(), &ticket_body.title_id, sizeof(u64));
-    HW::AES::SelectCommonKeyIndex(ticket_body.common_key_index);
-    if (!HW::AES::IsNormalKeyAvailable(HW::AES::KeySlotID::TicketCommonKey)) {
-        LOG_ERROR(Service_FS, "CommonKey {} missing", ticket_body.common_key_index);
-        return {};
-    }
-    auto key = HW::AES::GetNormalKey(HW::AES::KeySlotID::TicketCommonKey);
     auto title_key = ticket_body.title_key;
-    CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption{key.data(), key.size(), ctr.data()}.ProcessData(
+    CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption{key->data(), key->size(), ctr.data()}.ProcessData(
         title_key.data(), title_key.data(), title_key.size());
     return title_key;
 }

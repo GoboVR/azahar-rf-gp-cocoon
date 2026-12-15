@@ -27,6 +27,7 @@ struct Session {
     Choice choice{};
     Bytes (*read)(bool){};
     Choice (*resolve_jump)(std::uint64_t){};
+    Bytes (*read_profile)(std::uint64_t, int, Choice&){};
 
     Choice Resolve(std::uint64_t id) const {
         if (!id)

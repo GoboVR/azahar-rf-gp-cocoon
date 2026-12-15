@@ -56,6 +56,7 @@ import org.citra.citra_emu.utils.CiaInstallerActivity
 import org.citra.citra_emu.utils.CiaQueue
 import org.citra.citra_emu.utils.CitraDirectoryHelper
 import org.citra.citra_emu.utils.CitraDirectoryUtils
+import org.citra.citra_emu.utils.CrashFeedback
 import org.citra.citra_emu.utils.DirectoryInitialization
 import org.citra.citra_emu.utils.InsetsHelper
 import org.citra.citra_emu.utils.PermissionsHandler
@@ -230,6 +231,11 @@ class MainActivity :
 
         ThemeUtil.setCorrectTheme(this)
         super.onResume()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) CrashFeedback.check(this)
     }
 
     override fun onDestroy() {

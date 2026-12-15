@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -37,6 +38,7 @@ namespace {
 // get dumped. Generated normal keys are also not accessible on a 3DS. The used formula for
 // calculating the constant is a software implementation of what the hardware generator does.
 AESKey generator_constant;
+std::mutex init_mutex;
 
 AESKey HexToKey(const std::string& hex) {
     if (hex.size() < 32) {
@@ -175,7 +177,7 @@ void LoadPresetKeys() {
 
         const auto parts = Common::SplitString(line, '=');
         if (parts.size() != 2) {
-            LOG_ERROR(HW_AES, "Failed to parse {}", line);
+            LOG_ERROR(HW_AES, "Ignoring malformed AES configuration entry");
             continue;
         }
 
@@ -202,7 +204,7 @@ void LoadPresetKeys() {
         try {
             key = HexToKey(parts[1]);
         } catch (const std::logic_error& e) {
-            LOG_ERROR(HW_AES, "Invalid key {}: {}", parts[1], e.what());
+            LOG_ERROR(HW_AES, "Invalid AES key entry: {}", e.what());
             continue;
         }
 
@@ -466,17 +468,56 @@ lfcsMod=a3759a3546cfa7fe30ec55a1b64e08e9449d0c72fcd191fd610a288975bce6a9b21556e9
 }
 
 void InitKeys(bool force) {
+    std::scoped_lock lock{init_mutex};
     static bool initialized = false;
     if (initialized && !force) {
         return;
     }
-    initialized = true;
     LoadPresetKeys();
     movable_key.SetKeyX(key_slots[0x35].x);
     movable_cmac.SetKeyX(key_slots[0x35].x);
 
     HW::RSA::InitSlots();
     HW::ECC::InitSlots();
+    initialized = true;
+}
+
+bool DeriveNCCHKeys(u8 method, const AESKey& primary_y, const AESKey& secondary_y,
+                    AESKey& primary, AESKey& secondary) {
+    KeySlotID secondary_slot;
+    switch (method) {
+    case 0:
+        secondary_slot = NCCHSecure1;
+        break;
+    case 1:
+        secondary_slot = NCCHSecure2;
+        break;
+    case 10:
+        secondary_slot = NCCHSecure3;
+        break;
+    case 11:
+        secondary_slot = NCCHSecure4;
+        break;
+    default:
+        LOG_ERROR(HW_AES, "[CryptoCompat1] Unknown NCCH crypto method {}", method);
+        return false;
+    }
+
+    // Never publish a title's KeyY or derived key in the process-wide slots.
+    std::scoped_lock lock{init_mutex};
+    KeySlot first{}, second{};
+    first.x = key_slots[NCCHSecure1].x;
+    second.x = key_slots[secondary_slot].x;
+    first.SetKeyY(primary_y);
+    second.SetKeyY(secondary_y);
+    if (!first.normal || !second.normal) {
+        LOG_ERROR(HW_AES, "[CryptoCompat1] NCCH key unavailable (method {}, primary={}, secondary={})",
+                  method, first.normal.has_value(), second.normal.has_value());
+        return false;
+    }
+    primary = *first.normal;
+    secondary = *second.normal;
+    return true;
 }
 
 void SetKeyX(std::size_t slot_id, const AESKey& key) {
@@ -503,8 +544,18 @@ AESKey GetNormalKey(std::size_t slot_id) {
     return key_slots.at(slot_id).normal.value_or(AESKey{});
 }
 
-void SelectCommonKeyIndex(u8 index) {
-    key_slots[KeySlotID::TicketCommonKey].SetKeyY(common_key_y_slots.at(index));
+std::optional<AESKey> GetTicketCommonKey(u8 index) {
+    if (index >= common_key_y_slots.size()) {
+        LOG_ERROR(HW_AES, "[CryptoCompat2] Invalid ticket common key index {}", index);
+        return std::nullopt;
+    }
+    InitKeys();
+    std::scoped_lock lock{init_mutex};
+    // Keep selection and derivation local, even when multiple tickets are read concurrently.
+    KeySlot slot;
+    slot.x = key_slots[KeySlotID::TicketCommonKey].x;
+    slot.SetKeyY(common_key_y_slots[index]);
+    return slot.normal;
 }
 
 void SelectDlpNfcKeyYIndex(u8 index) {

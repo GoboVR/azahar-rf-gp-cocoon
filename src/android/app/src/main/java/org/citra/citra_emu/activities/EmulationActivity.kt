@@ -159,7 +159,11 @@ class EmulationActivity : AppCompatActivity() {
         NativeLibrary.initMultiplayer()
 
         binding = ActivityEmulationBinding.inflate(layoutInflater)
-        gamepadEventHandler = GamepadEventHandler(screenAdjustmentUtil, this)
+        gamepadEventHandler = GamepadEventHandler(screenAdjustmentUtil, this) {
+            val session = emulationViewModel.session
+            session != null && session.active && !session.ended &&
+                NativeLibrary.sEmulationActivity.get() === this && NativeLibrary.isRunning()
+        }
         setContentView(binding.root)
 
         val navHostFragment =
@@ -212,6 +216,7 @@ class EmulationActivity : AppCompatActivity() {
             return
         }
         // Invalidate the old game before changing the intent, not at surface creation.
+        gamepadEventHandler.reset()
         replaceGameSession()
         setIntent(intent)
         NativeLibrary.playTimeManagerStop()
@@ -317,6 +322,8 @@ class EmulationActivity : AppCompatActivity() {
             }
         }
         super.onResume()
+        getSystemService(android.hardware.input.InputManager::class.java)
+            ?.registerInputDeviceListener(padListener, null)
     }
 
     override fun onStop() {
@@ -324,13 +331,28 @@ class EmulationActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    private val padListener = object : android.hardware.input.InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = Unit
+        override fun onInputDeviceChanged(deviceId: Int) = Unit
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            if (::gamepadEventHandler.isInitialized) gamepadEventHandler.onDeviceRemoved(deviceId)
+        }
+    }
+
+    fun releaseGamepadInputs() {
+        if (::gamepadEventHandler.isInitialized) gamepadEventHandler.reset()
+    }
+
     override fun onPause() {
-        gamepadEventHandler.reset()
+        getSystemService(android.hardware.input.InputManager::class.java)
+            ?.unregisterInputDeviceListener(padListener)
+        if (::gamepadEventHandler.isInitialized) gamepadEventHandler.reset()
         super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         enableFullscreenImmersive()
+        if (!hasFocus) releaseGamepadInputs()
         super.onWindowFocusChanged(hasFocus)
     }
 
@@ -355,6 +377,7 @@ class EmulationActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::gamepadEventHandler.isInitialized) gamepadEventHandler.reset()
         EmulationLifecycleUtil.removeHook(onShutdown)
         val owner = NativeLibrary.sEmulationActivity.get() === this
         if (owner) NativeLibrary.playTimeManagerStop()

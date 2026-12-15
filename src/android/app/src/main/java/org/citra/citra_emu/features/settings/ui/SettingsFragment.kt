@@ -27,6 +27,8 @@ class SettingsFragment :
 
     private val settingsViewModel: SettingsViewModel by activityViewModels()
 
+    internal val padEditor = PadEditor(this) { settingsViewModel.editingSettings }
+
     private val fragmentPresenter by lazy {
         SettingsFragmentPresenter(this, settingsViewModel.editingSettings)
     }

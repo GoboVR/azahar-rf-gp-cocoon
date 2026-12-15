@@ -9,6 +9,7 @@
 #include "common/scm_rev.h"
 #include "common/settings.h"
 #include "common/static_lru_cache.h"
+#include "common/scope_exit.h"
 #include "common/trace_markers.h"
 #include "common/zstd_compression.h"
 #include "video_core/frame_state_dump.h"
@@ -17,6 +18,7 @@
 #include "video_core/renderer_vulkan/vk_shader_disk_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_timing.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/perf_lab.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/shader_gen.h"
@@ -160,7 +162,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         const ExtraVSConfig extra_config = parent.CalcExtraConfig(config);
         const bool use_spirv = parent.profile.vk_use_spirv_generator;
         const vk::Device device = parent.instance.GetDevice();
-        parent.shader_workers.QueueWork([this, generation = std::move(generation),
+        GpuFault::QueueWork(parent.shader_workers, "shader worker", [this, generation = std::move(generation),
                                          program_copy = std::move(program_copy), config,
                                          extra_config, config_hash, variant, use_spirv, device,
                                          queued = ShaderTiming::Clock::now()] {
@@ -244,10 +246,10 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
                                                     spirv.data(), spirv.size() * sizeof(u32));
             }
 #endif
+            shader->module = CompileRequiredSPV(spirv, device);
             if (variant == 0) {
                 AppendVSSPIRV(vs_cache, spirv, spirv_id);
             }
-            shader->module = CompileSPV(spirv, device);
             LOG_SHADER_TIMING("VS compiled: {} {:.2f} ms, module {:.2f} ms, {} words, on core {}, "
                               "queued {:.1f} ms before",
                               use_spirv ? "SPIR-V" : "glslang",
@@ -320,14 +322,14 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
                 // inline so the draw starts building its driver pipeline immediately instead of
                 // losing a frame to vs_pending; disk cache & shader dumps stay on the worker.
                 [[maybe_unused]] const auto module_start = ShaderTiming::Clock::now();
-                shader.module = CompileSPV(direct_spirv, device);
+                shader.module = CompileRequiredSPV(direct_spirv, device);
                 LOG_SHADER_TIMING("VS compiled: SPIR-V {:.2f} ms, module {:.2f} ms, {} words, "
                                   "inline on the emulation thread",
                                   ShaderTiming::MsBetween(generate_start, module_start),
                                   ShaderTiming::MsSince(module_start), direct_spirv.size());
                 shader.MarkDone();
                 if (variant == 0 || (variant & Common::TraceMarkers::DumpShaders) != 0) {
-                    parent.shader_workers.QueueWork([this, spirv_id, variant,
+                    GpuFault::QueueWork(parent.shader_workers, "shader worker", [this, spirv_id, variant,
                                                      spirv = std::move(direct_spirv)]() mutable {
                         PlaceBuildWorker(true);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -343,8 +345,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
                     });
                 }
             } else {
-                shader.program = std::move(program);
-                parent.shader_workers.QueueWork([device, &shader, this, spirv_id, variant,
+                GpuFault::QueueWork(parent.shader_workers, "shader worker", [device, &shader, this, spirv_id, variant,
+                                                 source = std::move(program.value),
                                                  queued = ShaderTiming::Clock::now()] {
                     PlaceBuildWorker(true);
                     shader.builder.store(BuilderId(), std::memory_order_relaxed);
@@ -352,11 +354,10 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
                     CITRA_HITCH_SCOPE(ShaderCompile);
                     CITRA_TRACE_COUNT(ShaderCompiles);
                     [[maybe_unused]] const auto compile_start = ShaderTiming::Clock::now();
-                    auto spirv = CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex);
+                    auto spirv = CompileGLSL(source, vk::ShaderStageFlagBits::eVertex);
                     [[maybe_unused]] const auto module_start = ShaderTiming::Clock::now();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                     if (variant & Common::TraceMarkers::DumpShaders) {
-                        const std::string_view source{shader.program};
                         VideoCore::FrameStateDump::SaveFile(
                             fmt::format("vs-{:016X}.glsl", spirv_id), source.data(), source.size());
                         VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.spv", spirv_id),
@@ -364,11 +365,10 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
                                                             spirv.size() * sizeof(u32));
                     }
 #endif
+                    shader.module = CompileRequiredSPV(spirv, device);
                     if (variant == 0) {
                         AppendVSSPIRV(vs_cache, spirv, spirv_id);
                     }
-                    shader.program.clear();
-                    shader.module = CompileSPV(spirv, device);
                     LOG_SHADER_TIMING("VS compiled: glslang {:.2f} ms, module {:.2f} ms, {} words, "
                                       "on core {}, queued {:.1f} ms before",
                                       ShaderTiming::MsBetween(compile_start, module_start),
@@ -470,7 +470,7 @@ std::vector<u32> RelaxPrecision(const std::vector<u32>& spirv) {
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user, bool depth_from_viewport,
     bool host_scissor, bool color_unused, u32 rows_from_top, u32 flat_zero, u32 flat_one,
-    u32 own_pixel) {
+    u32 own_pixel, u8 ui_hd) {
 
     FSConfig fs_config{regs};
     // Lighting tables that hold 0 or 1 throughout are known only from the tables themselves
@@ -480,6 +480,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     fs_config.texture.rows_from_top.Assign(rows_from_top);
     // Which units read the colour target at the fragment's own pixel is known only from the draw
     fs_config.texture.own_pixel.Assign(own_pixel);
+    fs_config.texture.SetUiHd(ui_hd);
     // A scissor that keeps what is inside a rectangle is the host's own scissor test, which
     // the rasterizer sets for the draw. A shader that tests it has to be able to drop
     // fragments, and with such a shader the GPU tests depth only after shading: every hidden
@@ -515,6 +516,9 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     fs_config_hash = named(fs_config_hash, variant);
 
     const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
+#ifdef GP_PERFLAB
+    VideoCore::PerfLab::stats.FragmentLookup(new_shader);
+#endif
     auto& shader = it->second;
 
     if (new_shader) {
@@ -539,13 +543,17 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
                     spirv = RelaxPrecision(spirv);
                 }
 #endif
-                shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                shader.module = CompileRequiredSPV(spirv, parent.instance.GetDevice());
             } else {
                 const std::string code =
                     GLSL::GenerateFragmentShader(fs_config, user, parent.profile);
                 spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
-                shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                shader.module = CompileRequiredSPV(spirv, parent.instance.GetDevice());
             }
+#ifdef GP_PERFLAB
+            VideoCore::PerfLab::stats.Record(&VideoCore::PerfLab::Window::fragment,
+                                             ShaderTiming::Clock::now() - compile_start);
+#endif
             LOG_SHADER_TIMING("FS compiled: {:.1f} ms ({}), {} words, on core {}, queued {:.1f} "
                               "ms before",
                               ShaderTiming::MsSince(compile_start),
@@ -571,7 +579,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
                 AppendFSConfig(fs_cache, entry, fs_config_hash);
             }
         };
-        parent.shader_workers.QueueWork([&shader] {
+        GpuFault::QueueWork(parent.shader_workers, "shader worker", [&shader] {
             PlaceBuildWorker(true);
             shader.CompileIfUnclaimed();
         });
@@ -615,11 +623,11 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
             if (parent.profile.vk_use_spirv_generator) {
                 [[maybe_unused]] const auto start = ShaderTiming::Clock::now();
                 auto spirv = SPIRV::GenerateFixedGeometryShader(gs_config, extra);
-                shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                shader.module = CompileRequiredSPV(spirv, parent.instance.GetDevice());
                 LOG_SHADER_TIMING("GS compiled: SPIR-V {:.2f} ms, {} words, inline",
                                   ShaderTiming::MsSince(start), spirv.size());
                 shader.MarkDone();
-                parent.shader_workers.QueueWork(
+                GpuFault::QueueWork(parent.shader_workers, "shader worker",
                     [gs_config, this, gs_config_hash, spirv = std::move(spirv)]() {
                         PlaceBuildWorker(true);
                         AppendGSSPIRV(gs_cache, spirv, gs_config_hash);
@@ -630,7 +638,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
                         AppendGSConfig(gs_cache, entry, gs_config_hash);
                     });
             } else {
-                parent.shader_workers.QueueWork([gs_config, extra, this, &shader, gs_config_hash]() {
+                GpuFault::QueueWork(parent.shader_workers, "shader worker", [gs_config, extra, this, &shader, gs_config_hash]() {
                     PlaceBuildWorker(true);
                     shader.builder.store(BuilderId(), std::memory_order_relaxed);
                     CITRA_TRACE_SCOPE("Vulkan::CompileGS");
@@ -639,7 +647,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
 
                     const auto code = GLSL::GenerateFixedGeometryShader(gs_config, extra);
                     const auto spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eGeometry);
-                    shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                    shader.module = CompileRequiredSPV(spirv, parent.instance.GetDevice());
                     shader.MarkDone();
 
                     AppendGSSPIRV(gs_cache, spirv, gs_config_hash);
@@ -657,11 +665,22 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
 }
 
 GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
-
-    u64 hash = info.Hash();
-    u64 optimized_hash = info.state.OptimizedHash(parent.instance);
+    const u64 hash = info.Hash();
+    auto& recent = recent_pipelines[hash % recent_pipelines.size()];
+    // An optimized key can merge different transferable states. Only bypass
+    // the two tables for an exact repeat already registered by the slow path.
+    if (recent && recent->MatchesStaticState(info)) {
+#ifdef GP_PERFLAB
+        VideoCore::PerfLab::stats.RecentPipelineHit();
+#endif
+        return recent;
+    }
+    const u64 optimized_hash = info.state.OptimizedHash(parent.instance);
 
     auto [it, new_pipeline] = graphics_pipelines.try_emplace(optimized_hash);
+#ifdef GP_PERFLAB
+    VideoCore::PerfLab::stats.PipelineLookup(new_pipeline);
+#endif
     if (new_pipeline) {
         if (!parent.instance.UseGeometryShaders() ||
             parent.instance.IsFragmentShaderBarycentricSupported()) {
@@ -689,7 +708,8 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
         AppendPLConfig(pl_cache, entry, hash);
     }
 
-    return it.value().get();
+    recent = it.value().get();
+    return recent;
 }
 
 PipelineParts* ShaderDiskCache::Parts() {
@@ -858,10 +878,18 @@ void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<c
 
     std::vector<u8> copy_data(data.begin(), data.end());
     pending_appends.fetch_add(1, std::memory_order_relaxed);
-    append_worker.QueueWork([this, type, id, compress, data = std::move(copy_data)]() {
+    GpuFault::QueueWork(append_worker, "shader cache append", [this, type, id, compress, data = std::move(copy_data)]() {
+        // Settle the queue on early return and during stack unwinding.
+        bool counted = true;
+        SCOPE_EXIT({
+            if (counted) {
+                io_failed = true;
+                next_entry_id = SIZE_MAX;
+                pending_appends.fetch_sub(1, std::memory_order_relaxed);
+            }
+        });
         if (next_entry_id == SIZE_MAX || !file.IsGood()) {
             io_failed = true;
-            pending_appends.fetch_sub(1, std::memory_order_relaxed);
             return;
         }
 
@@ -885,7 +913,6 @@ void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<c
         if (batch.size() + headers_size + data_final.size() > BATCH_BYTES) {
             FlushBatch();
             if (next_entry_id == SIZE_MAX) {
-                pending_appends.fetch_sub(1, std::memory_order_relaxed);
                 return;
             }
         }
@@ -909,6 +936,7 @@ void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<c
         ++batch_entries;
 
         // Only combine work already queued. A lone record never waits for a timer.
+        counted = false;
         const bool last = pending_appends.fetch_sub(1, std::memory_order_relaxed) == 1;
         if (last || type == CacheEntryType::FILE_INFO || batch_entries >= BATCH_ENTRIES ||
             batch.size() >= BATCH_BYTES) {
@@ -1411,7 +1439,8 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
                     LOG_DEBUG(Render_Vulkan, "    compiling SPIRV.");
 
                     const auto spirv = std::span<const u32>(
-                        reinterpret_cast<const u32*>(spirv_data), spirv_size / sizeof(u32));
+                        reinterpret_cast<const u32*>(spirv_data),
+                        spirv_size % sizeof(u32) == 0 ? spirv_size / sizeof(u32) : 0);
 
                     iter_prog->second.module = CompileSPV(spirv, parent.instance.GetDevice());
                     iter_prog->second.MarkDone();
@@ -1617,7 +1646,7 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
                                      ? std::move(direct_spirv)
                                      : CompileGLSL(program_glsl, vk::ShaderStageFlagBits::eVertex);
 
-                    iter_prog->second.module = CompileSPV(spirv, parent.instance.GetDevice());
+                    iter_prog->second.module = CompileRequiredSPV(spirv, parent.instance.GetDevice());
                     iter_prog->second.MarkDone();
 
                     if (regenerate_file) {
@@ -1775,7 +1804,8 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
                     LOG_DEBUG(Render_Vulkan, "    compiling SPIRV.");
 
                     const auto spirv = std::span<const u32>(
-                        reinterpret_cast<const u32*>(spirv_data), spirv_size / sizeof(u32));
+                        reinterpret_cast<const u32*>(spirv_data),
+                        spirv_size % sizeof(u32) == 0 ? spirv_size / sizeof(u32) : 0);
 
                     iter_spirv->second.module = CompileSPV(spirv, parent.instance.GetDevice());
                     iter_spirv->second.MarkDone();
@@ -1853,7 +1883,7 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
             // Use SPIRV generator directly
 
             spirv = SPIRV::GenerateFragmentShader(entry->fs_config, parent.profile, true);
-            shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+            shader.module = CompileRequiredSPV(spirv, parent.instance.GetDevice());
         } else {
             // Use GLSL generator then convert to SPIRV
 
@@ -1868,7 +1898,7 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
             }
 
             spirv = CompileGLSL(code_glsl, vk::ShaderStageFlagBits::eFragment);
-            shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+            shader.module = CompileRequiredSPV(spirv, parent.instance.GetDevice());
         }
         shader.MarkDone();
 
@@ -2019,7 +2049,8 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
                     LOG_DEBUG(Render_Vulkan, "    compiling SPIRV.");
 
                     const auto spirv = std::span<const u32>(
-                        reinterpret_cast<const u32*>(spirv_data), spirv_size / sizeof(u32));
+                        reinterpret_cast<const u32*>(spirv_data),
+                        spirv_size % sizeof(u32) == 0 ? spirv_size / sizeof(u32) : 0);
 
                     iter_spirv->second.module = CompileSPV(spirv, parent.instance.GetDevice());
                     iter_spirv->second.MarkDone();
@@ -2108,7 +2139,7 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
             }
             spirv = CompileGLSL(code_glsl, vk::ShaderStageFlagBits::eGeometry);
         }
-        shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+        shader.module = CompileRequiredSPV(spirv, parent.instance.GetDevice());
         shader.MarkDone();
 
         if (regenerate_file) {
@@ -2142,10 +2173,12 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
         parent.pipeline_workers.WaitForRequests();
         parent.urgent_pipeline_workers.WaitForRequests();
         parent.EndOptimizerWork();
+        recent_pipelines.fill(nullptr);
         graphics_pipelines.clear();
         loaded_cached_pipelines.clear();
     };
 
+    recent_pipelines.fill(nullptr);
     LOG_INFO(Render_Vulkan, "Loading PL disk shader cache for title {:016X}", title_id);
 
     pl_cache.SetFilePath(GetPLFile(title_id, false));

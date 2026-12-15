@@ -69,6 +69,7 @@ class ScreenAdjustmentUtil(private val context: Context, private val windowManag
         SettingsFile.saveSetting(IntSetting.PORTRAIT_SCREEN_LAYOUT, CitraSettings.activeSettings)
         NativeLibrary.reloadSettings()
         NativeLibrary.updateFramebuffer(NativeLibrary.isPortraitMode())
+        org.citra.citra_emu.overlay.GameBezel.layoutChanged()
     }
 
     fun changeScreenOrientation(layoutOption: Int) {
@@ -76,6 +77,7 @@ class ScreenAdjustmentUtil(private val context: Context, private val windowManag
         SettingsFile.saveSetting(IntSetting.SCREEN_LAYOUT, CitraSettings.activeSettings)
         NativeLibrary.reloadSettings()
         NativeLibrary.updateFramebuffer(NativeLibrary.isPortraitMode())
+        org.citra.citra_emu.overlay.GameBezel.layoutChanged()
     }
 
     fun changeSecondaryOrientation(layoutOption: Int) {

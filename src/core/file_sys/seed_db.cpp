@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <unordered_map>
+#include <unordered_set>
 #include <fmt/format.h>
 #include "common/file_util.h"
 #include "common/logging/log.h"
@@ -10,11 +11,14 @@
 
 namespace FileSys {
 
-bool SeedDB::Load() {
+bool SeedDB::Load(bool create_if_missing) {
     seeds.clear();
     const std::string path{
         fmt::format("{}/seeddb.bin", FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir))};
     if (!FileUtil::Exists(path)) {
+        if (!create_if_missing) {
+            return true;
+        }
         if (!FileUtil::CreateFullPath(path)) {
             LOG_ERROR(Service_FS, "Failed to create seed database");
             return false;
@@ -30,31 +34,27 @@ bool SeedDB::Load() {
         LOG_ERROR(Service_FS, "Failed to open seed database");
         return false;
     }
-    u32 count;
-    if (!file.ReadBytes(&count, sizeof(count))) {
+    u32 count{};
+    if (file.ReadBytes(&count, sizeof(count)) != sizeof(count)) {
         LOG_ERROR(Service_FS, "Failed to read seed database count fully");
         return false;
     }
-    if (!file.Seek(SEEDDB_PADDING_BYTES, SEEK_CUR)) {
-        LOG_ERROR(Service_FS, "Failed to skip seed database padding");
+    std::array<u8, SEEDDB_PADDING_BYTES> padding{};
+    if (file.ReadBytes(padding.data(), padding.size()) != padding.size()) {
+        LOG_ERROR(Service_FS, "Incomplete seed database header");
         return false;
     }
+    std::vector<Seed> records;
     for (u32 i = 0; i < count; ++i) {
-        Seed seed;
-        if (!file.ReadBytes(&seed.title_id, sizeof(seed.title_id))) {
-            LOG_ERROR(Service_FS, "Failed to read seed {} title ID", i);
+        Seed seed{};
+        static_assert(sizeof(Seed) == 32);
+        if (file.ReadBytes(&seed, sizeof(seed)) != sizeof(seed)) {
+            LOG_ERROR(Service_FS, "Incomplete seed database record {}", i);
             return false;
         }
-        if (!file.ReadBytes(seed.data.data(), seed.data.size())) {
-            LOG_ERROR(Service_FS, "Failed to read seed {} data", i);
-            return false;
-        }
-        if (!file.ReadBytes(seed.reserved.data(), seed.reserved.size())) {
-            LOG_ERROR(Service_FS, "Failed to read seed {} reserved data", i);
-            return false;
-        }
-        seeds.push_back(seed);
+        records.push_back(seed);
     }
+    seeds.swap(records);
     return true;
 }
 
@@ -139,20 +139,30 @@ bool AddSeed(const Seed& seed) {
 
 static void initSeeds(std::unordered_map<u64_le, Seed>& seeds);
 
-std::optional<Seed::Data> GetSeed(u64 title_id) {
-    SeedDB db;
-    if (!db.Load()) {
-        return std::nullopt;
-    }
-    const auto found_seed_iter{db.FindSeedByTitleID(title_id)};
-    if (found_seed_iter != db.seeds.end()) {
-        return found_seed_iter->data;
-    }
+static const auto& BuiltinSeeds() {
     static const auto defaults = [] {
         std::unordered_map<u64_le, Seed> entries;
         initSeeds(entries);
         return entries;
     }();
+    return defaults;
+}
+
+std::optional<Seed::Data> GetSeed(u64 title_id) {
+    SeedDB db;
+    // A read-only lookup must never create, repair or replace a user's database.
+    // Mutating operations still fail if the original cannot be read in full.
+    if (db.Load(false)) {
+        const auto found = db.FindSeedByTitleID(title_id);
+        if (found != db.seeds.end()) {
+            return found->data;
+        }
+    } else {
+        LOG_WARNING(Service_FS,
+                    "[CryptoCompat1] User seed database unreadable, trying built-in data for {:016X}",
+                    title_id);
+    }
+    const auto& defaults = BuiltinSeeds();
     if (const auto it = defaults.find(title_id); it != defaults.end())
         return it->second.data;
     return std::nullopt;
@@ -174,11 +184,18 @@ bool DeleteSeed(u64 title_id) {
 }
 
 u32 GetSeedCount() {
+    // Count exactly the distinct titles visible through GetSeed, without touching disk contents.
+    const auto& defaults = BuiltinSeeds();
     SeedDB db;
-    if (!db.Load()) {
-        return 0;
+    std::unordered_set<u64> extra;
+    if (db.Load(false)) {
+        for (const auto& seed : db.seeds) {
+            if (!defaults.contains(seed.title_id)) {
+                extra.insert(seed.title_id);
+            }
+        }
     }
-    return static_cast<u32>(db.GetCount());
+    return static_cast<u32>(defaults.size() + extra.size());
 }
 
 static std::array<u8, 16> hexToBin(const std::string& hex) {

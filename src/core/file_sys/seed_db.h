@@ -25,7 +25,7 @@ struct Seed {
 struct SeedDB {
     std::vector<Seed> seeds;
 
-    bool Load();
+    bool Load(bool create_if_missing = true);
     bool Save();
     void Add(const Seed& seed);
     bool Delete(u64 title_id);

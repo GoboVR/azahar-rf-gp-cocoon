@@ -200,7 +200,12 @@ if (ENABLE_OPENGL)
     )
     target_link_libraries(video_core PRIVATE glad)
 endif()
+option(GP_PERFLAB "Collect internal Vulkan benchmark windows (separate disk cache)" OFF)
 if (ENABLE_VULKAN)
+    if (GP_PERFLAB)
+        target_compile_definitions(video_core PRIVATE GP_PERFLAB=1)
+        target_compile_definitions(citra_common PRIVATE GP_PERFLAB=1)
+    endif()
     target_sources(video_core PRIVATE
         renderer_vulkan/pica_to_vk.h
         renderer_vulkan/renderer_vulkan.cpp

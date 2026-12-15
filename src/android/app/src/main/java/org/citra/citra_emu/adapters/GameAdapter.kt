@@ -486,6 +486,8 @@ class GameAdapter(
 
                 "Invalid region" -> res = R.string.invalid_region
 
+                Game.REGION_ENCRYPTED -> res = R.string.gp_encrypted_metadata
+
                 "" -> res = R.string.invalid_region
 
                 else -> {
@@ -698,6 +700,15 @@ class GameAdapter(
             bottomSheetDialog.dismiss()
         }
 
+        bottomSheetView.findViewById<MaterialButton>(R.id.gp_game_font).apply {
+            isEnabled = game.titleId != 0L
+            setOnClickListener {
+                org.citra.citra_emu.fragments.GameFontDialog().apply {
+                    arguments = android.os.Bundle().apply { putLong("title", game.titleId) }
+                }.show(activity.supportFragmentManager, "gp_game_font")
+                bottomSheetDialog.dismiss()
+            }
+        }
         bottomSheetView.findViewById<MaterialButton>(R.id.application_settings).setOnClickListener {
             SettingsActivity.launch(
                 context,

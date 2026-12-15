@@ -7,6 +7,7 @@
 #include <new>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <system_error>
 #include "common/logging/log.h"
 
@@ -81,6 +82,27 @@ void Guard(const char* stage, F&& work) {
     } catch (const std::runtime_error& error) {
         Report(Reason::Runtime, stage, error.what());
     }
+}
+
+// Opt in only for graphics jobs. Return normally to the queue so it accounts for
+// completion even when the driver or compiler failed. AsyncHandle observes the
+// session fault independently of the per-object success bit.
+template <class Worker, class F>
+void QueueWork(Worker& worker, const char* stage, F&& task) {
+    worker.QueueWork([stage, work = std::forward<F>(task)]() mutable {
+        try {
+            Guard(stage, work);
+        } catch (const std::exception& error) {
+            Report(Reason::Runtime, stage, error.what());
+        } catch (...) {
+            Report(Reason::Runtime, stage, "Unexpected graphics worker exception");
+        }
+    });
+}
+
+[[noreturn]] inline void FailDriver(const char* stage, int result) {
+    Driver(stage, result);
+    throw Cancelled{};
 }
 
 // Separate queues use separate locks. Only actually blocked waits need a

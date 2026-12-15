@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gp_encrypted_metadata">Unable to read encrypted game info</string>
+    <string name="gp_decryption_failed">Unable to decrypt this game</string>
+    <string name="gp_decryption_help">GP could not decrypt this game. Check that the file is complete and the user directory is accessible. The required key or game seed may be missing. To report this issue, open Options and share the log from this launch. Do not share key files.</string>
+</resources>

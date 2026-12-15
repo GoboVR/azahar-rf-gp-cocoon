@@ -1,0 +1,12 @@
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY,
+  created INTEGER NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reports_created ON reports(created);
+CREATE INDEX IF NOT EXISTS reports_page ON reports(created, id);
+CREATE TABLE IF NOT EXISTS daily(day INTEGER PRIMARY KEY,n INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS count_reports AFTER INSERT ON reports BEGIN
+  INSERT INTO daily(day,n) VALUES(NEW.created / 86400,1)
+    ON CONFLICT(day) DO UPDATE SET n=n+1;
+END;

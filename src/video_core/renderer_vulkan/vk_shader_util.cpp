@@ -12,6 +12,7 @@
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "video_core/perf_lab.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
@@ -164,6 +165,9 @@ bool InitializeCompiler() {
 
 std::vector<u32> CompileGLSL(std::string_view code, vk::ShaderStageFlagBits stage,
                              std::string_view premable) {
+#ifdef GP_PERFLAB
+    const VideoCore::PerfLab::Timer timer{&VideoCore::PerfLab::Window::glsl};
+#endif
     if (!InitializeCompiler()) {
         return {};
     }
@@ -230,6 +234,14 @@ std::vector<u32> CompileGLSL(std::string_view code, vk::ShaderStageFlagBits stag
 }
 
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
+#ifdef GP_PERFLAB
+    const VideoCore::PerfLab::Timer timer{&VideoCore::PerfLab::Window::module};
+#endif
+    // A SPIR-V header has five words. This is a framing check, not a validator.
+    if (code.size() < 5 || code.front() != 0x07230203u) {
+        LOG_ERROR(Render_Vulkan, "Invalid or empty SPIR-V module ({} words)", code.size());
+        return {};
+    }
     const vk::ShaderModuleCreateInfo shader_info = {
         .codeSize = code.size() * sizeof(u32),
         .pCode = code.data(),
@@ -238,8 +250,10 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     try {
         return device.createShaderModule(shader_info);
     } catch (vk::SystemError& err) {
-        if (err.code().value() == static_cast<int>(vk::Result::eErrorDeviceLost)) {
-            GpuFault::Driver("shader module", err.code().value(), err.what());
+        const auto result = static_cast<vk::Result>(err.code().value());
+        if (result == vk::Result::eErrorDeviceLost || result == vk::Result::eErrorOutOfHostMemory ||
+            result == vk::Result::eErrorOutOfDeviceMemory) {
+            GpuFault::FailDriver("shader module", err.code().value());
         }
         LOG_ERROR(Render_Vulkan, "{}", err.what());
     }
@@ -247,9 +261,17 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     return {};
 }
 
+vk::ShaderModule CompileRequiredSPV(std::span<const u32> code, vk::Device device) {
+    if (auto module = CompileSPV(code, device)) {
+        return module;
+    }
+    GpuFault::Report(GpuFault::Reason::Driver, "shader module", "Required shader unavailable");
+    throw GpuFault::Cancelled{};
+}
+
 vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
                          std::string_view premable) {
-    return CompileSPV(CompileGLSL(code, stage, premable), device);
+    return CompileRequiredSPV(CompileGLSL(code, stage, premable), device);
 }
 
 } // namespace Vulkan

@@ -80,11 +80,13 @@ class StickDpadSwap {
     }
 
     /** The controller is not listened to any more: nothing is held from here on. */
-    fun reset() {
+    fun reset(release: Boolean) {
         stickX = 0f
         stickY = 0f
         dpadHeld.clear()
-        if (swapped) {
+        if (!release) {
+            pressedByStick.clear()
+        } else if (swapped) {
             releaseDpadOfStick("")
             moveCirclePadByDpad("")
         }

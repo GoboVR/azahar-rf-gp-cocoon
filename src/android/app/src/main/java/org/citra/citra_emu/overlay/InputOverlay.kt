@@ -44,8 +44,10 @@ import org.citra.citra_emu.utils.TurboHelper
  * @param context The current [Context].
  * @param attrs   [AttributeSet] for parsing XML attributes.
  */
-class InputOverlay(context: Context?, attrs: AttributeSet?) :
-    SurfaceView(context, attrs),
+class InputOverlay(context: Context, attrs: AttributeSet?) :
+    // The game owns the only SurfaceView. Controls use the normal view canvas so
+    // drawing them cannot clear the bezel that was composited underneath.
+    View(context, attrs),
     OnTouchListener {
     private val overlayButtons: MutableSet<InputOverlayDrawableButton> = HashSet()
     private val overlayDpads: MutableSet<InputOverlayDrawableDpad> = HashSet()

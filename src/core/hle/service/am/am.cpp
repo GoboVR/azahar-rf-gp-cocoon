@@ -122,9 +122,40 @@ static bool HasOversizedContent(const FileSys::TitleMetadata& tmd) {
     return false;
 }
 
+// Sequential local imports may split an encrypted block at a transfer boundary
+// after a non-aligned plaintext content. Never carry data across contents.
+struct InstallBlockRemainder {
+    std::array<u8, CryptoPP::AES::BLOCKSIZE> tail{};
+    std::size_t used{};
+
+    bool Process(auto& cipher, const u8* input, std::size_t size, bool last,
+                 std::vector<u8>& output) {
+        const auto remainder = (used + size) % tail.size();
+        if (last && remainder) return false;
+        output.resize(used + size - remainder);
+        std::size_t pos = 0;
+        if (used) {
+            const auto take = std::min(size, tail.size() - used);
+            std::memcpy(tail.data() + used, input, take);
+            used += take;
+            if (used < tail.size()) return true;
+            cipher.ProcessData(output.data(), tail.data(), tail.size());
+            pos = tail.size();
+            input += take;
+            size -= take;
+        }
+        const auto full = size - remainder;
+        if (full) cipher.ProcessData(output.data() + pos, input, full);
+        if (remainder) std::memcpy(tail.data(), input + full, remainder);
+        used = remainder;
+        return true;
+    }
+};
+
 class CIAFile::DecryptionState {
 public:
     std::vector<CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption> content;
+    InstallBlockRemainder pending;
 };
 
 class CIAFile::VerificationState {
@@ -209,7 +240,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
             } else {
                 using namespace HW::AES;
                 InitKeys();
-                std::array<u8, 16> key_y_primary, key_y_secondary;
+                std::array<u8, 16> key_y_primary{}, key_y_secondary{};
 
                 std::copy(ncch_header.signature, ncch_header.signature + key_y_primary.size(),
                           key_y_primary.begin());
@@ -219,7 +250,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
                 } else {
                     auto opt{FileSys::GetSeed(ncch_header.program_id)};
                     if (!opt.has_value()) {
-                        LOG_ERROR(Service_AM, "Seed for program {:016X} not found",
+                        LOG_ERROR(Service_AM, "[CryptoCompat1] Seed for program {:016X} not found",
                                   ncch_header.program_id);
                         is_error = true;
                     } else {
@@ -234,50 +265,11 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
                     }
                 }
 
-                SetKeyY(KeySlotID::NCCHSecure1, key_y_primary);
-                if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure1)) {
-                    LOG_ERROR(Service_AM, "Secure1 KeyX missing");
+                if (!is_error && !DeriveNCCHKeys(ncch_header.secondary_key_slot, key_y_primary,
+                                               key_y_secondary, primary_key, secondary_key)) {
+                    LOG_ERROR(Service_AM, "[CryptoCompat1] NCCH key setup failed for {:016X}",
+                              ncch_header.program_id);
                     is_error = true;
-                }
-                primary_key = GetNormalKey(KeySlotID::NCCHSecure1);
-
-                switch (ncch_header.secondary_key_slot) {
-                case 0:
-                    LOG_DEBUG(Service_AM, "Secure1 crypto");
-                    SetKeyY(KeySlotID::NCCHSecure1, key_y_secondary);
-                    if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure1)) {
-                        LOG_ERROR(Service_AM, "Secure1 KeyX missing");
-                        is_error = true;
-                    }
-                    secondary_key = GetNormalKey(KeySlotID::NCCHSecure1);
-                    break;
-                case 1:
-                    LOG_DEBUG(Service_AM, "Secure2 crypto");
-                    SetKeyY(KeySlotID::NCCHSecure2, key_y_secondary);
-                    if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure2)) {
-                        LOG_ERROR(Service_AM, "Secure2 KeyX missing");
-                        is_error = true;
-                    }
-                    secondary_key = GetNormalKey(KeySlotID::NCCHSecure2);
-                    break;
-                case 10:
-                    LOG_DEBUG(Service_AM, "Secure3 crypto");
-                    SetKeyY(KeySlotID::NCCHSecure3, key_y_secondary);
-                    if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure3)) {
-                        LOG_ERROR(Service_AM, "Secure3 KeyX missing");
-                        is_error = true;
-                    }
-                    secondary_key = GetNormalKey(KeySlotID::NCCHSecure3);
-                    break;
-                case 11:
-                    LOG_DEBUG(Service_AM, "Secure4 crypto");
-                    SetKeyY(KeySlotID::NCCHSecure4, key_y_secondary);
-                    if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure4)) {
-                        LOG_ERROR(Service_AM, "Secure4 KeyX missing");
-                        is_error = true;
-                    }
-                    secondary_key = GetNormalKey(KeySlotID::NCCHSecure4);
-                    break;
                 }
             }
 
@@ -875,6 +867,7 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
 
             const u8* chunk = buffer + (range_min - offset);
             std::vector<u8> decrypted;
+            std::size_t output_size = available_to_write;
 
             if ((tmd.GetContentTypeByIndex(i) & FileSys::TMDContentTypeFlag::Encrypted) != 0) {
                 if (!decryption_authorized) {
@@ -890,17 +883,28 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
                     return Result(ErrCodes::InvalidImportState, ErrorModule::AM,
                                   ErrorSummary::InvalidState, ErrorLevel::Permanent);
                 }
-                decrypted.resize(available_to_write);
-                decryption_state->content[i].ProcessData(decrypted.data(), chunk, available_to_write);
+                auto& cipher = decryption_state->content[i];
+                if (transaction && plus_game) {
+                    const bool last = content_written[i] + available_to_write == size;
+                    if (!decryption_state->pending.Process(cipher, chunk, available_to_write, last,
+                                                           decrypted)) {
+                        LOG_ERROR(Service_AM, "[CryptoCompat2] Incomplete encrypted content {}", i);
+                        return ResultESInvalidArgument;
+                    }
+                    output_size = decrypted.size();
+                } else {
+                    decrypted.resize(available_to_write);
+                    cipher.ProcessData(decrypted.data(), chunk, available_to_write);
+                }
                 chunk = decrypted.data();
             }
 
-            if ((do_signature_checks || check_replacement) &&
+            if (output_size && (do_signature_checks || check_replacement) &&
                 i < verification_state->content_hash.size()) {
-                verification_state->content_hash[i].Update(chunk, available_to_write);
+                verification_state->content_hash[i].Update(chunk, output_size);
             }
 
-            file.Write(chunk, available_to_write);
+            if (output_size) file.Write(chunk, output_size);
             if (file.IsError() || (transaction && !file.file->IsGood())) {
                 // This can never happen in real HW
                 current_content_install_result.result =
@@ -1959,6 +1963,58 @@ std::string InspectCIA(const std::string& path) {
     return DescribeInstall(cia, file->GetSize());
 }
 
+// Android local imports have already passed ReadInstallInfo's bounds checks.
+// The outer CIA and its individual NCCH contents can be encrypted independently.
+static InstallStatus CheckLocalEncryption(FileUtil::IOFileBase& file,
+                                          const FileSys::CIAContainer& cia,
+                                          const InstallControl& control, bool& encrypted) {
+    if (encrypted) {
+        if (!cia.GetTicket().HasCommonKey()) {
+            LOG_ERROR(Service_AM, "[CryptoCompat2] Ticket common key unavailable for {:016X}",
+                      cia.GetTitleMetadata().GetTitleID());
+            return InstallStatus::ErrorEncrypted;
+        }
+        const auto& tmd = cia.GetTitleMetadata();
+        for (std::size_t i = 0; i < tmd.GetContentCount(); ++i) {
+            if ((tmd.GetContentTypeByIndex(i) & FileSys::TMDContentTypeFlag::Encrypted) &&
+                cia.GetContentSize(i) % CryptoPP::AES::BLOCKSIZE != 0) {
+                LOG_ERROR(Service_AM, "[CryptoCompat2] Invalid encrypted content size at {}", i);
+                return InstallStatus::ErrorInvalid;
+            }
+        }
+        return InstallStatus::Success;
+    }
+
+    // Advance once per present content. Recomputing GetContentOffset(i) would be quadratic.
+    u64 offset = cia.GetContentOffset();
+    const auto count = cia.GetTitleMetadata().GetContentCount();
+    const auto total = file.GetSize();
+    auto last = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto size = cia.GetContentSize(i);
+        if (!size) continue;
+        if (offset > total || size > total - offset) return InstallStatus::ErrorInvalid;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last >= std::chrono::milliseconds{150}) {
+            if (!control.progress(0, total)) return InstallStatus::ErrorAborted;
+            last = now;
+        }
+        NCCH_Header header{};
+        if (size >= sizeof(header)) {
+            if (file.ReadAtBytes(&header, sizeof(header), offset) != sizeof(header)) {
+                control.error("source_read");
+                return InstallStatus::ErrorAborted;
+            }
+            if (header.magic == FileUtil::MakeMagic('N', 'C', 'C', 'H') && !header.no_crypto) {
+                encrypted = true;
+                break;
+            }
+        }
+        offset += size;
+    }
+    return InstallStatus::Success;
+}
+
 InstallStatus InstallCIA(const std::string& path,
                          std::function<ProgressCallback>&& update_callback,
                          const InstallControl* control) {
@@ -1992,6 +2048,22 @@ InstallStatus InstallCIA(const std::string& path,
             }
             const auto title_id = container.GetTitleMetadata().GetTitleID();
             const bool local_game = control && IsLocalGameImport(title_id);
+            bool encrypted = container.GetTitleMetadata().HasEncryptedContent(container.GetHeader());
+            if (local_game) {
+                if (!control->progress(0, in_file->GetSize())) return InstallStatus::ErrorAborted;
+                const auto status = CheckLocalEncryption(*in_file, container, *control, encrypted);
+                if (status != InstallStatus::Success) return status;
+            } else if (!encrypted) {
+                // Preserve the existing non-local import and signature policy.
+                NCCH_Header header{};
+                encrypted = in_file->ReadAtBytes(&header, sizeof(header), container.GetContentOffset()) ==
+                                sizeof(header) &&
+                            header.magic == FileUtil::MakeMagic('N', 'C', 'C', 'H') && !header.no_crypto;
+            }
+            if (!in_file->Seek(0, SEEK_SET)) {
+                if (control) control->error("source_read");
+                return InstallStatus::ErrorAborted;
+            }
             bool replacing = false;
             InstallTransaction batch;
             Service::AM::CIAFile installFile(
@@ -2012,22 +2084,9 @@ InstallStatus InstallCIA(const std::string& path,
                 LOG_INFO(Service_AM, "[Installer2.2] title={:016X} plus={} replacing={}",
                          title_id, local_game, replacing);
             }
-            if (container.GetTitleMetadata().HasEncryptedContent(container.GetHeader())) {
+            if (encrypted) {
                 if (!local_game) EnsureDefaultCertificates();
                 installFile.PreparePlusImport(HW::UniqueData::IsFullConsoleLinked());
-            } else {
-                NCCH_Header header{};
-                if (in_file->ReadAtBytes(&header, sizeof(header), container.GetContentOffset(0)) ==
-                    sizeof(header) && header.magic == FileUtil::MakeMagic('N','C','C','H') &&
-                    !header.no_crypto) {
-                    if (!local_game) EnsureDefaultCertificates();
-                    installFile.PreparePlusImport(HW::UniqueData::IsFullConsoleLinked());
-                }
-            }
-
-            if (!in_file->Seek(0, SEEK_SET)) {
-                if (control) control->error("source_read");
-                return InstallStatus::ErrorAborted;
             }
             // A bounded burst keeps reads and writes on the same SD card sequential.
             // Preserve 1 MiB AM writes, including crypto boundaries and stop polling.
@@ -2273,6 +2332,7 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
         }
 
         for (size_t i = 0; i < tmd.GetContentCount(); i++) {
+            if (!container.GetContentSize(i)) continue;
             u64 offset = container.GetContentOffset(i);
             NCCH_Header ncch;
             const auto read = in_file->ReadAtBytes(&ncch, sizeof(ncch), offset);

@@ -40,6 +40,7 @@ import kotlinx.coroutines.withContext
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.HomeNavigationDirections
 import org.citra.citra_emu.R
+import org.citra.citra_emu.utils.CrashFeedback
 import org.citra.citra_emu.utils.CrashLogs
 import org.citra.citra_emu.adapters.HomeSettingAdapter
 import org.citra.citra_emu.databinding.DialogSoftwareKeyboardBinding
@@ -165,6 +166,12 @@ class HomeSettingsFragment : Fragment() {
                     parentFragmentManager.primaryNavigationFragment?.findNavController()
                         ?.navigate(R.id.action_homeSettingsFragment_to_systemFilesFragment)
                 }
+            ),
+            HomeSetting(
+                R.string.gp_feedback,
+                R.string.gp_feedback_description,
+                R.drawable.ic_info_outline,
+                { CrashFeedback.open(requireActivity()) }
             ),
             HomeSetting(
                 R.string.share_log,
@@ -296,7 +303,7 @@ class HomeSettingsFragment : Fragment() {
             } catch (e: Exception) {
                 Toast.makeText(
                     context,
-                    getString(R.string.update_check_failed, e.message ?: e.javaClass.simpleName),
+                    getString(R.string.update_check_failed, UpdateChecker.errorText(context, e)),
                     Toast.LENGTH_LONG
                 ).show()
             }

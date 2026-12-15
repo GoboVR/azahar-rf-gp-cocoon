@@ -19,6 +19,7 @@
 #include <fmt/format.h>
 #include "common/diagnostics.h"
 #include "common/hitch_tracker.h"
+#include "common/perf_lab_io.h"
 #include "common/logging/log.h"
 #include "common/trace_markers.h"
 
@@ -31,7 +32,7 @@
 namespace Common::Hitches {
 
 namespace Detail {
-#ifdef CITRA_ENABLE_TRACE_MARKERS
+#if defined(CITRA_ENABLE_TRACE_MARKERS) || defined(GP_PERFLAB)
 std::atomic_bool enabled{true};
 #else
 std::atomic_bool enabled{false};
@@ -1223,7 +1224,7 @@ void LogLines(std::string_view text) {
 } // Anonymous namespace
 
 void SetOverlayEnabled([[maybe_unused]] bool enabled) {
-#ifndef CITRA_ENABLE_TRACE_MARKERS
+#if !defined(CITRA_ENABLE_TRACE_MARKERS) && !defined(GP_PERFLAB)
     Detail::enabled.store(enabled, std::memory_order_relaxed);
 #endif
 }
@@ -1343,6 +1344,32 @@ void NotePaused(bool paused) {
     }
 }
 
+#ifdef GP_PERFLAB
+// Hitches samples an emulation frame at VBlank, whereas the Vulkan log
+// measures the actual top-screen handover. Join by frame ID, not by row.
+static void RecordFrame(u32 id, Nanos wall, const CategoryTimes& times, Nanos pipeline,
+                        Nanos run_delay, bool gap, Clock::time_point now) {
+    static thread_local std::array<Nanos, 2> previous{};
+    const auto io = std::exchange(PerfLab::io, PerfLab::FrameIO{true});
+    if (wall > 100'000'000) {
+        const auto us = [&](Category c) { return times[Index(c)] / 1000; };
+        LOG_INFO(Common,
+                 "[PerfLab2Frame] id={} tick={} us={} gap={} paused={} prev={},{} "
+                 "guest={} off={} schedule={} gpu={} upload={} readback={} compile={} "
+                 "pipe={} render={} present={} limiter={} compose={} io={},{},{}",
+                 id, std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count(),
+                 wall / 1000, int(gap), int(io.paused), previous[0] / 1000, previous[1] / 1000,
+                 gap ? -1 : us(Category::Guest), gap ? -1 : us(Category::OffCpu), run_delay / 1000,
+                 us(Category::GpuEmulation) + us(Category::GpuWait) + us(Category::GpuBehind),
+                 us(Category::TextureUpload), us(Category::GpuReadback), us(Category::ShaderCompile),
+                 pipeline / 1000, us(Category::RenderThread), us(Category::PresentQueue),
+                 us(Category::Limiter) + us(Category::LimiterOvershoot), us(Category::Compose),
+                 io.calls, io.micros, io.peak);
+    }
+    previous = {previous[1], wall};
+}
+#endif
+
 void EndVBlank() {
     ThreadState& ts = thread_state;
     if (!IsEnabled()) {
@@ -1354,6 +1381,9 @@ void EndVBlank() {
     const Nanos cpu = ThreadCpuTime();
     if (!ts.tracked) {
         BeginSession(ts, now, cpu);
+#ifdef GP_PERFLAB
+        PerfLab::io = PerfLab::FrameIO{true};
+#endif
         return;
     }
     FlushOpenScopes(ts, now);
@@ -1376,6 +1406,12 @@ void EndVBlank() {
 
     const bool by_the_app = app_resumed.exchange(false, std::memory_order_relaxed) ||
                             app_paused.load(std::memory_order_relaxed);
+#ifdef GP_PERFLAB
+    PerfLab::io.paused |= by_the_app;
+    if (wall >= DISCONTINUITY) {
+        RecordFrame(game_frame, wall, times, pipeline_stall, ts.frame_run_delay, true, now);
+    }
+#endif
     if (wall >= DISCONTINUITY) {
         // Paused, the app was in the background, a state was loaded, or something on the host
         // held the thread. Not a hitch to count, but said: a standstill nobody asked for has to
@@ -1440,6 +1476,12 @@ void EndVBlank() {
     }
 #endif
 
+#ifdef GP_PERFLAB
+    if (game_frame != ts.last_game_frame) {
+        RecordFrame(game_frame, ts.frame_wall, ts.frame_times, ts.frame_pipeline_stall,
+                    ts.frame_run_delay, false, now);
+    }
+#endif
     std::string hitch_line;
     std::string summary;
     {

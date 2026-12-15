@@ -11,6 +11,7 @@ enum class StringSetting(
     override val section: String,
     override val defaultValue: String
 ) : AbstractSetting<String> {
+    GP_PAD("gp_pad_rules", CitraSettings.SECTION_CONTROLS, "v1"),
     INIT_TIME(SettingKeys.init_time(), CitraSettings.SECTION_SYSTEM, "946731601"),
     CAMERA_INNER_NAME(SettingKeys.camera_inner_name(), CitraSettings.SECTION_CAMERA, "ndk"),
     CAMERA_INNER_CONFIG(SettingKeys.camera_inner_config(), CitraSettings.SECTION_CAMERA, "_front"),

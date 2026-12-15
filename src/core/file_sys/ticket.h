@@ -59,6 +59,7 @@ public:
     std::vector<u8> Serialize() const;
     Loader::ResultStatus Save(const std::string& file_path) const;
 
+    bool HasCommonKey() const;
     std::optional<std::array<u8, 16>> GetTitleKey() const;
     u64 GetTitleID() const {
         return ticket_body.title_id;

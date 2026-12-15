@@ -36,6 +36,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_debugger.h"
 #include "video_core/gpu_impl.h"
+#include "video_core/perf_lab.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/regs_lcd.h"
 #include "video_core/renderer_base.h"
@@ -1556,6 +1557,9 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
             }
             // The game's frame ends here, whenever the decoder gets to it
             impl->system.perf_stats->EndGameFrame();
+#ifdef GP_PERFLAB
+            PerfLab::stats.GameFrame(Common::Hitches::CurrentGameFrame() + 1u);
+#endif
             Common::Hitches::NoteGameFrame();
             impl->frame_ordinal = 0;
         }
@@ -1616,6 +1620,9 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
         // (Counted at hand-over where the swap came through the decoder's queue)
         if (!from_queue) {
             impl->system.perf_stats->EndGameFrame();
+#ifdef GP_PERFLAB
+            PerfLab::stats.GameFrame(Common::Hitches::CurrentGameFrame() + 1u);
+#endif
             Common::Hitches::NoteGameFrame();
         }
         // Steps once per guest frame (top screen buffer swap).

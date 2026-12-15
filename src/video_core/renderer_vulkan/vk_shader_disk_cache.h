@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -47,7 +48,7 @@ public:
     std::optional<std::pair<u64, Shader* const>> UseFragmentShader(
         const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
         bool depth_from_viewport, bool host_scissor, bool color_unused, u32 rows_from_top,
-        u32 flat_zero = 0, u32 flat_one = 0, u32 own_pixel = 0);
+        u32 flat_zero = 0, u32 flat_one = 0, u32 own_pixel = 0, u8 ui_hd = 0);
     std::optional<std::pair<u64, Shader* const>> UseFixedGeometryShader(
         const Pica::RegsInternal& regs);
 
@@ -428,6 +429,9 @@ private:
     tsl::robin_map<u64, std::unique_ptr<GraphicsPipeline>, Common::IdentityHash<u64>>
         graphics_pipelines;
     std::unordered_set<u64> known_graphic_pipelines;
+    // Drawing thread only. The unique_ptrs above keep their pointees stable across
+    // rehashes. Invalidate before clearing or replacing the owning table.
+    std::array<GraphicsPipeline*, 64> recent_pipelines{};
     /// Returns the parts to build pipelines from, or nothing if they are built in one piece
     PipelineParts* Parts();
 

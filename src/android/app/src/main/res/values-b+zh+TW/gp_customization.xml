@@ -1,0 +1,13 @@
+<resources>
+    <string name="gp_ui_hd">HD 字體增強</string>
+    <string name="gp_ui_hd_description">僅限 Vulkan。1.5 倍起改善文字與部分圖示的清晰度，高清模式從 2 倍起重建筆畫，可能增加 GPU 負擔。請關閉紋理濾鏡，取樣選擇由遊戲控制或線性。重新啟動遊戲後生效。</string>
+    <string-array name="gp_ui_hd_modes">
+        <item>關閉（預設）</item>
+        <item>輕量</item>
+        <item>均衡</item>
+        <item>高清（推薦）</item>
+    </string-array>
+    <string name="gp_font_fallback">專屬字庫無法使用，已回到全域設定。請到「專屬字庫」重新選擇。</string>
+    <string name="gp_game_font">專屬字庫</string>
+    <string name="gp_bezel">遊戲遮罩</string>
+</resources>

@@ -215,7 +215,14 @@ object SettingsFile {
             val overrides = settings.getAllOverrides()
             for (descriptor in allSettings) {
                 val value = overrides[descriptor.key] ?: continue
-                writeSettingToWini(writer, descriptor, value)
+                // Empty strings mean "inherit". Explicitly unbound controls must survive a restart.
+                if (descriptor is InputMappingSetting && value == descriptor.defaultValue ||
+                    descriptor == IntListSetting.COMBO_BUTTON_BUTTONS && value == emptyList<Int>()
+                ) {
+                    writer.put(descriptor.section, descriptor.key, "none")
+                } else {
+                    writeSettingToWini(writer, descriptor, value)
+                }
             }
 
             val outputStream = context.contentResolver.openOutputStream(ini.uri, "wt")

@@ -19,6 +19,7 @@
 #include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
 #include "video_core/rasterizer_cache/surface_params.h"
+#include "video_core/renderer_vulkan/upload_capacity.h"
 #include "video_core/renderer_vulkan/vk_blit_helper.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
@@ -230,7 +231,6 @@ vk::ImageSubresourceRange MakeSubresourceRange(vk::ImageAspectFlags aspect, u32 
     };
 }
 
-constexpr u64 UPLOAD_BUFFER_SIZE = 512_MiB;
 constexpr u64 DOWNLOAD_BUFFER_SIZE = 16_MiB;
 
 /// The colour format a plain image of a depth format's size is measured with, see
@@ -399,9 +399,16 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
         VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
                                          &unsafe_image, &allocation, nullptr);
         if (result != VK_SUCCESS) [[unlikely]] {
-            LOG_CRITICAL(Render_Vulkan, "Failed allocating image with error {}", result);
-            UNREACHABLE();
+            GpuFault::FailDriver("texture image", static_cast<int>(result));
         }
+#ifdef GP_PERFLAB
+        VmaAllocationInfo details{};
+        vmaGetAllocationInfo(instance.GetAllocator(), allocation, &details);
+        if (details.size >= 4_MiB) {
+            LOG_INFO(Render_Vulkan, "[Memory2VMA] {}x{} format={} usage={} bytes={}", width,
+                     height, static_cast<int>(format), static_cast<u32>(usage), details.size);
+        }
+#endif
     }
 
     image = vk::Image{unsafe_image};
@@ -476,7 +483,8 @@ TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
                                u32 num_swapchain_images_)
     : instance{instance}, scheduler{scheduler}, renderpass_cache{renderpass_cache},
       blit_helper{instance, scheduler, renderpass_cache, update_queue},
-      upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc, UPLOAD_BUFFER_SIZE,
+      upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc,
+                    UploadCapacity::Resolve(UploadCapacity::initial_mib.load(std::memory_order_relaxed)),
                     BufferType::Upload},
       download_buffer{instance, scheduler,
                       vk::BufferUsageFlagBits::eTransferDst |

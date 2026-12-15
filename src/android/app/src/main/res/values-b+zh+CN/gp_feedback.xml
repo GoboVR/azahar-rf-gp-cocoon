@@ -1,0 +1,22 @@
+<resources>
+    <string name="gp_feedback">崩溃反馈</string>
+    <string name="gp_feedback_description">预览、分享诊断摘要或管理异常退出提醒</string>
+    <string name="gp_feedback_exit">上次游戏异常结束</string>
+    <string name="gp_feedback_ask">很抱歉影响了您的游戏体验。愿意帮助我们排查问题吗？您可以先查看报告，再决定是否发送。</string>
+    <string name="gp_feedback_no">暂不发送</string>
+    <string name="gp_feedback_mute">不再询问</string>
+    <string name="gp_feedback_unmute">恢复提醒</string>
+    <string name="gp_feedback_preview">查看报告</string>
+    <string name="gp_feedback_empty">暂无可用的诊断报告。</string>
+    <string name="gp_feedback_local">当前构建仅支持手动分享下方摘要，未连接反馈服务。</string>
+    <string name="gp_feedback_notice">只有点击“发送一次”才会将下方摘要通过 Cloudflare（%1$s）发给 GP 开发者，用于排查兼容性问题。数据可能在境外处理，保留约 30 天。Cloudflare 处理连接 IP，报告不保存 IP。不会上传原始日志、游戏或存档。取消不影响游玩。</string>
+    <string name="gp_feedback_export">分享摘要</string>
+    <string name="gp_feedback_send">发送一次</string>
+    <string name="gp_feedback_busy">正在发送报告…</string>
+    <string name="gp_feedback_ok">报告已收到，感谢您的帮助。</string>
+    <string name="gp_feedback_failed">未收到服务器确认。可重新预览后重试，或手动分享摘要。</string>
+    <string name="gp_feedback_received">已收到报告。请保留下方 id。如需提前删除，可在 GitHub 的 BaruaBee/Azahar-RF-GP 仓库提交 Issue，仅提供报告编号，不要公开完整报告。</string>
+    <string name="gp_feedback_conflict">该编号已有不同内容的报告，无需重复提交。</string>
+    <string name="gp_feedback_limited">已达到提交限额，请稍后从“崩溃反馈”中重试。</string>
+    <string name="gp_feedback_invalid">服务无法接收这份摘要，您仍可选择手动分享。</string>
+</resources>

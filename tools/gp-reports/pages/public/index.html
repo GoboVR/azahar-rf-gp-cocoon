@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GP · 诊断报告</title><link rel="stylesheet" href="/style.css"></head>
+<body><main><header><b>Azahar RF GP</b><span>开发者控制台</span></header>
+<h1>诊断报告</h1>
+<form id="login"><label>管理密钥 <input type="password" id="key" required autocomplete="off" maxlength="64"></label>
+<button>查看报告</button></form>
+<p id="message" role="status">仅限管理员访问。密钥只在本页内存中使用。</p>
+<section hidden id="content">
+<div class="tools"><input id="filter" placeholder="筛选本页的游戏 ID、版本、机型或原因" aria-label="筛选">
+<button id="refresh">刷新</button><button id="exit">退出</button></div>
+<form id="lookup"><input id="number" autocomplete="off" placeholder="完整报告编号" aria-label="报告编号" required>
+<button>按编号查询</button><button type="button" id="reset" hidden>返回列表</button></form>
+<h2>近 30 天的报告</h2>
+<nav class="tools"><button id="prev">上一页</button><span id="page" aria-live="polite"></span><button id="next">下一页</button></nav>
+<div id="reports"></div>
+<h2>近 30 天 · 频次最高的 100 组</h2><div id="groups"></div>
+</section>
+</main><script src="/app.js" defer></script></body></html>

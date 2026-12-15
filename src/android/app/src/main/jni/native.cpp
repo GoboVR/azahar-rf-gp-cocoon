@@ -48,6 +48,7 @@
 #include "core/file_sys/bundled_mods.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
+#include "core/frontend/gp_bezel.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/am/install_transaction.h"
 #include "core/hle/service/apt/bcfnt/font_override.h"
@@ -310,6 +311,38 @@ static Font1::Bytes ReadFont(bool imported) {
     return font;
 }
 
+static Font1::Bytes ReadGameProfile(std::uint64_t id, int region, Font1::Choice& choice) {
+    auto* env = IDCache::GetEnvForThread();
+    const auto cls = IDCache::GetNativeLibraryClass();
+    const auto method = env->GetStaticMethodID(cls, "gameFontMode", "(J)I");
+    const auto mode = method ? env->CallStaticIntMethod(cls, method, static_cast<jlong>(id)) : -1;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
+    }
+    if (mode < 0) return {}; // No profile. Preserve existing per-game Font1 choices.
+    if (mode <= 2) {
+        choice = {mode, true};
+        return {};
+    }
+    if (mode == 3) {
+        const auto read = env->GetStaticMethodID(cls, "readGameFont", "(JI)[B");
+        auto bytes = read ? static_cast<jbyteArray>(env->CallStaticObjectMethod(
+                                cls, read, static_cast<jlong>(id), static_cast<jint>(region)))
+                          : nullptr;
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        } else if (bytes) {
+            auto font = PrepareFont(env, bytes);
+            env->DeleteLocalRef(bytes);
+            if (!font.empty()) return font;
+        }
+        LOG_WARNING(Frontend, "[Font2] Missing or invalid pack for {:016X}, using global font", id);
+    }
+    choice = Config::SharedFontForJump(0);
+    return {};
+}
+
 static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchControl::Ticket ticket,
                                            int startup_slot, jint& diagnostic) {
     Common::Checked::SetRole(Common::Checked::Role::Emulation);
@@ -382,7 +415,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
     const auto font_source = game_config.SharedFontSource();
     LOG_INFO(Frontend, "[Font1] title={:016X} requested={} per_title={}", program_id,
              font_source.source, font_source.per_title);
-    Font1::session = {program_id, font_source, ReadFont, Config::SharedFontForJump};
+    Font1::session = {program_id, font_source, ReadFont, Config::SharedFontForJump, ReadGameProfile};
     SCOPE_EXIT({ Font1::session = {}; });
     LOG_INFO(HW_GPU, "[RF-Draw] title={:016X} keep_twin={} keep_all={}", program_id,
              RFCompat::KeepTwin(), RFCompat::KeepDraws());
@@ -541,7 +574,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
             if (result == Core::System::ResultStatus::ShutdownRequested) {
                 return result; // This also exits the emulation activity
             } else {
-                auto* handler = InputManager::NDKMotionHandler();
+                auto handler = InputManager::NDKMotionHandler();
                 if (handler) {
                     handler->DisableSensors();
                 }
@@ -630,12 +663,35 @@ bool InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& cus
                                             nullptr, nullptr, file_redirect_dir_, nullptr);
     }
 
+    // Some Android environments expose the platform loader but cannot create the
+    // namespace used by adrenotools. Keep successful driver selections untouched.
+    if (!handle) {
+        handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            const char* error = dlerror();
+            LOG_ERROR(Frontend, "System Vulkan fallback failed: {}", error ? error : "unknown");
+        } else if (!dlsym(handle, "vkGetInstanceProcAddr")) {
+            LOG_ERROR(Frontend, "System Vulkan fallback missing vkGetInstanceProcAddr");
+            dlclose(handle);
+            handle = nullptr;
+        } else {
+            LOG_INFO(Frontend, "Loaded system Vulkan fallback via dlopen");
+        }
+    }
     vulkan_library = std::make_shared<Common::DynamicLibrary>(handle);
 #endif
     return custom_driver_taken;
 }
 
 extern "C" {
+
+JNIEXPORT void JNICALL Java_org_citra_citra_1emu_NativeLibrary_setBezelLayout(
+    JNIEnv* env, jobject, jboolean portrait, jintArray input) {
+    Frontend::Bezel::Geometry geometry{};
+    if (input && env->GetArrayLength(input) == static_cast<jsize>(geometry.size()))
+        env->GetIntArrayRegion(input, 0, geometry.size(), geometry.data());
+    Frontend::Bezel::Set(portrait, geometry);
+}
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_validateSharedFont(JNIEnv* env, jobject,
                                                                     jbyteArray bytes) {
@@ -1065,7 +1121,7 @@ void Java_org_citra_citra_1emu_NativeLibrary_unPauseEmulation([[maybe_unused]] J
     pause_emulation = false;
     Common::Hitches::NotePaused(false);
     running_cv.notify_all();
-    auto* handler = InputManager::NDKMotionHandler();
+    auto handler = InputManager::NDKMotionHandler();
     if (handler) {
         handler->EnableSensors();
     }
@@ -1075,7 +1131,7 @@ void Java_org_citra_citra_1emu_NativeLibrary_pauseEmulation([[maybe_unused]] JNI
                                                             [[maybe_unused]] jobject obj) {
     pause_emulation = true;
     Common::Hitches::NotePaused(true);
-    auto* handler = InputManager::NDKMotionHandler();
+    auto handler = InputManager::NDKMotionHandler();
     if (handler) {
         handler->DisableSensors();
     }
@@ -1109,14 +1165,11 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_onGamePadEvent([[maybe_unused]]
                                                                 [[maybe_unused]] jobject obj,
                                                                 [[maybe_unused]] jstring j_device,
                                                                 jint j_button, jint action) {
-    bool consumed{};
-    if (action) {
-        consumed = InputManager::ButtonHandler()->PressKey(j_button);
-    } else {
-        consumed = InputManager::ButtonHandler()->ReleaseKey(j_button);
+    const auto handler = InputManager::ButtonHandler();
+    if (!handler || stop_run) {
+        return JNI_FALSE;
     }
-
-    return static_cast<jboolean>(consumed);
+    return static_cast<jboolean>(action ? handler->PressKey(j_button) : handler->ReleaseKey(j_button));
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_onGamePadMoveEvent(
@@ -1135,14 +1188,15 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_onGamePadMoveEvent(
         x /= r;
         y /= r;
     }
-    return static_cast<jboolean>(InputManager::AnalogHandler()->MoveJoystick(axis, x, y));
+    const auto handler = InputManager::AnalogHandler();
+    return static_cast<jboolean>(handler && !stop_run && handler->MoveJoystick(axis, x, y));
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_onGamePadAxisEvent(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, [[maybe_unused]] jstring j_device,
     jint axis_id, jfloat axis_val) {
-    return static_cast<jboolean>(
-        InputManager::ButtonHandler()->AnalogButtonEvent(axis_id, axis_val));
+    const auto handler = InputManager::ButtonHandler();
+    return static_cast<jboolean>(handler && !stop_run && handler->AnalogButtonEvent(axis_id, axis_val));
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_onTouchEvent([[maybe_unused]] JNIEnv* env,

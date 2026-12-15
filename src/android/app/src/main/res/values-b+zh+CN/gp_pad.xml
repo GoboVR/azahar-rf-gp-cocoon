@@ -1,0 +1,29 @@
+<resources>
+    <string name="gp_pad_title">手柄增强</string>
+    <string name="gp_pad_summary">多键绑定、连发、锁定、组合键及配置导入导出。增强规则优先于该实体键的原有操作。</string>
+    <string name="gp_pad_heading">手柄增强 · %1$s</string>
+    <string name="gp_pad_game">当前游戏</string>
+    <string name="gp_pad_global">全局</string>
+    <string name="gp_pad_add">＋ 添加绑定</string>
+    <string name="gp_pad_export">导出手柄配置</string>
+    <string name="gp_pad_import">导入手柄配置</string>
+    <string name="gp_pad_replace">确定替换「%1$s」的手柄配置吗？包括按键、摇杆、热键（含即时读档和关闭游戏）、组合键、摇杆与方向键互换及增强规则。请确认配置来源可信。</string>
+    <string name="gp_pad_clear">清空增强规则</string>
+    <string name="gp_pad_clear_confirm">清空此处所有增强规则并恢复原有按键操作？</string>
+    <string name="gp_pad_inherit">跟随全局增强规则</string>
+    <string name="gp_pad_inherit_confirm">放弃当前游戏的专属增强规则，跟随全局设置？</string>
+    <string name="gp_pad_saved">手柄配置已导出</string>
+    <string name="gp_pad_error">无法读写配置。请检查 GP 配置文件是否完整、文件权限是否正常。</string>
+    <string name="gp_pad_help">使用说明</string>
+    <string name="gp_pad_instructions">先按实体键，再勾选一个或多个 3DS 按键。可让多个实体键操作同一个 A 键。增强规则会接管该实体键的普通绑定和热键，删除规则即可恢复。\n\n按住连发，松开停止。锁定按一次保持，再按一次解除。打开游戏菜单或切到后台会清除按住状态、锁定和连发。断开手柄只清除该手柄的输入。\n\n最多保存 32 条规则。单独编辑游戏时会复制当前规则列表，导出包含当前生效的全部手柄映射。</string>
+    <string name="gp_pad_capture">按下并松开要绑定的实体键或扳机。按返回键取消。已绑定的按键会进入编辑。</string>
+    <string name="gp_pad_action">选择触发方式</string>
+    <string name="gp_pad_empty">请至少勾选一个 3DS 按键</string>
+    <string name="gp_pad_remove">删除绑定</string>
+    <string name="gp_pad_speed">连发速度 · 每秒次数</string>
+    <string-array name="gp_pad_modes">
+        <item>普通按住</item>
+        <item>按住连发</item>
+        <item>按键锁定</item>
+    </string-array>
+</resources>

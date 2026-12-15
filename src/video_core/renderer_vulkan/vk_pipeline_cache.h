@@ -153,7 +153,7 @@ public:
     void UseFragmentShader(const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
                            bool depth_from_viewport, bool host_scissor, bool color_unused,
                            u32 rows_from_top, u32 flat_zero = 0, u32 flat_one = 0,
-                           u32 own_pixel = 0);
+                           u32 own_pixel = 0, u8 ui_hd = 0);
 
     /// Queries which channels need min/max blend emulation in the fragment shader
     void QueryBlendEmulation(const Pica::RegsInternal& regs, bool& rgb_emulation,
@@ -217,7 +217,7 @@ private:
     void BuildLayout();
 
     /// Returns true when the disk data can be used by the current driver
-    bool IsCacheValid(std::span<const u8> cache_data) const;
+    bool IsCacheValid(std::span<const u8> cache_data, std::size_t payload_size) const;
 
     /// Sets driver_identity and driver_key from what the driver says of itself and the content
     /// of its library
@@ -262,6 +262,8 @@ private:
     /// The size of the driver's cache as the file holds it: what was loaded from it or last
     /// written to it (under the mutex). A cache of that size is not written again.
     std::size_t driver_cache_stored_size{};
+    u64 driver_cache_stored_hash{};
+    bool driver_cache_writable{true};
     /// The driver the driver's pipeline cache files are for, in full: what the driver says of
     /// itself (ids, version, pipeline cache UUID, name, build info) and the size and content hash
     /// of the library that builds the pipelines. It heads each file and must match in full for

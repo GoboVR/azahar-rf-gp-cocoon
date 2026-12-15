@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include "common/hash.h"
 #include "common/settings.h"
 #include "common/vector_math.h"
@@ -1153,8 +1154,7 @@ vk::Pipeline BlitHelper::MakeComputePipeline(vk::ShaderModule shader, vk::Pipeli
         result.result == vk::Result::eSuccess) {
         return result.value;
     } else {
-        LOG_CRITICAL(Render_Vulkan, "Compute pipeline creation failed!");
-        UNREACHABLE();
+        GpuFault::FailDriver("Compute pipeline", static_cast<int>(result.result));
     }
 }
 
@@ -1182,8 +1182,7 @@ vk::Pipeline BlitHelper::MakeDepthStencilBlitPipeline(vk::ShaderModule fragment_
         result.result == vk::Result::eSuccess) {
         return result.value;
     } else {
-        LOG_CRITICAL(Render_Vulkan, "Depth stencil blit pipeline creation failed!");
-        UNREACHABLE();
+        GpuFault::FailDriver("Depth stencil blit pipeline", static_cast<int>(result.result));
     }
     return VK_NULL_HANDLE;
 }
@@ -1292,8 +1291,7 @@ vk::Pipeline BlitHelper::MakeFilterPipeline(vk::ShaderModule fragment_shader,
         filter_pipeline_cache.emplace(cache_key, pipeline);
         return pipeline;
     } else {
-        LOG_CRITICAL(Render_Vulkan, "Filter pipeline creation failed!");
-        UNREACHABLE();
+        GpuFault::FailDriver("Filter pipeline", static_cast<int>(result.result));
     }
 }
 

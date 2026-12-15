@@ -29,6 +29,7 @@
 #include "video_core/renderer_vulkan/vk_render_manager.h"
 #include "video_core/renderer_vulkan/vk_shader_timing.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/perf_lab.h"
 
 namespace Vulkan {
 
@@ -402,7 +403,7 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
         if (wait_built && for_draw && !urgent_queued && urgent_worker != worker &&
             !build_claimed.test(std::memory_order_relaxed)) {
             urgent_queued = true;
-            urgent_worker->QueueWork([this] {
+            GpuFault::QueueWork(*urgent_worker, "urgent pipeline", [this] {
                 if (!build_claimed.test_and_set()) {
                     RunAheadOfOtherBuilds();
                     Build();
@@ -451,7 +452,7 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
     // of 14 and 16 ms to build after that)
     const bool waited_for = wait_built && urgent_worker != worker;
     urgent_queued = waited_for;
-    (wait_built ? urgent_worker : worker)->QueueWork([this, waited_for, wait_built] {
+    GpuFault::QueueWork(*(wait_built ? urgent_worker : worker), "pipeline build", [this, waited_for, wait_built] {
         if (build_claimed.test(std::memory_order_relaxed)) {
             return;
         }
@@ -1024,6 +1025,10 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         }
     }
     current.store(optimize ? *optimized : *pipeline, std::memory_order_release);
+#ifdef GP_PERFLAB
+    VideoCore::PerfLab::stats.Record(&VideoCore::PerfLab::Window::pipeline,
+                                     ShaderTiming::Clock::now() - create_start);
+#endif
 
     if (optimize) {
         LOG_SHADER_TIMING("Pipeline built in one piece after its parts: {:.1f} ms on core {}",
@@ -1063,7 +1068,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     // driver would take as long over that shader again for every vertex shader it meets)
     if (from_parts && rebuilds_whole && parts->optimizer &&
         !IsStandInShader(info.state.shader_ids[1])) {
-        parts->optimizer->QueueWork([this] {
+        GpuFault::QueueWork(*parts->optimizer, "pipeline optimizer", [this] {
             // The optimizer gives way to everything else at all times (PipelineCache)
             PlaceBuildWorker(true, 10);
             Build(false, false, true);

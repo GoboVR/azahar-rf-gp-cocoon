@@ -70,6 +70,8 @@ void Frames() {
     std::cout<<"Frame percentiles, threshold, pause, ring wrap and 5s window OK\n";
 }
 """
+code += (src / "common/gpu_fault.h").read_text(encoding="utf-8").replace(
+    "#pragma once", "").replace('#include "common/logging/log.h"', '#define LOG_CRITICAL(...) ((void)0)') + "\n"
 code += block(header,"struct AsyncHandle {") + ";\n"
 code += r"""
 struct Shader:AsyncHandle {

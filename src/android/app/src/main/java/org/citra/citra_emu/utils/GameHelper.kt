@@ -15,7 +15,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
-import org.citra.citra_emu.R
 import org.citra.citra_emu.model.CheapDocument
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.model.GameInfo
@@ -140,7 +139,7 @@ object GameHelper {
             mediaType,
             gameInfo?.getCompany() ?: "",
             if (isEncrypted) {
-                CitraApplication.appContext.getString(R.string.unsupported_encrypted)
+                Game.REGION_ENCRYPTED
             } else {
                 gameInfo?.getRegions()
                     ?: ""

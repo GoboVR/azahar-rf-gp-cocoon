@@ -17,6 +17,7 @@ enum class IntSetting(
     private val stepsOfOne: Int = 1
 ) : AbstractSetting<Int> {
     FRAME_LIMIT(SettingKeys.frame_limit(), CitraSettings.SECTION_RENDERER, 100),
+    UI_HD_LEVEL("gp_ui_hd_level", CitraSettings.SECTION_RENDERER, 0),
     EMULATED_REGION(SettingKeys.region_value(), CitraSettings.SECTION_SYSTEM, -1),
     SHARED_FONT_SOURCE("shared_font_source", CitraSettings.SECTION_SYSTEM, 0),
     INIT_CLOCK(SettingKeys.init_clock(), CitraSettings.SECTION_SYSTEM, 0),
@@ -153,6 +154,7 @@ enum class IntSetting(
 
     companion object {
         private val NOT_RUNTIME_EDITABLE = listOf(
+            UI_HD_LEVEL,
             EMULATED_REGION,
             SHARED_FONT_SOURCE,
             INIT_CLOCK,

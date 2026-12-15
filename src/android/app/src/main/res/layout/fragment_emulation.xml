@@ -23,6 +23,16 @@
             android:focusable="false"
             android:focusableInTouchMode="false" />
 
+        <ImageView
+            android:id="@+id/gp_bezel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:scaleType="fitXY"
+            android:importantForAccessibility="no"
+            android:clickable="false"
+            android:focusable="false"
+            android:visibility="gone" />
+
         <!-- This is the onscreen input overlay -->
         <org.citra.citra_emu.overlay.InputOverlay
             android:id="@+id/surface_input_overlay"

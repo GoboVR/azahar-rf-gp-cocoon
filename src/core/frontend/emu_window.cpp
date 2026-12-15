@@ -8,6 +8,9 @@
 #include "core/3ds.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/input.h"
+#ifdef ANDROID
+#include "core/frontend/gp_bezel.h"
+#endif
 
 namespace Frontend {
 /// We need a global touch state that is shared across the different window instances
@@ -271,6 +274,12 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
 #ifdef ANDROID
     if (is_secondary) {
         layout = Layout::AndroidSecondaryLayout(width, height);
+    } else if (stereo_option == Settings::StereoRenderOption::Off &&
+               !Settings::values.upright_screen.GetValue() &&
+               (is_portrait_mode
+                    ? portrait_layout_option == Settings::PortraitLayoutOption::PortraitCustomLayout
+                    : layout_option == Settings::LayoutOption::CustomLayout)) {
+        Bezel::Apply(layout, is_portrait_mode, Settings::values.swap_screen.GetValue());
     }
 #endif
 

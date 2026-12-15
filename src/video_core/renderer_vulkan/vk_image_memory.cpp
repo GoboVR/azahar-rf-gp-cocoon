@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <chrono>
+#ifdef __ANDROID__
+#include <unistd.h>
+#endif
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_image_memory.h"
@@ -17,7 +20,7 @@ namespace {
 
 /// Three targets of the largest kind in use fit in one (2800x1680 with four bytes a pixel is
 /// 18 MiB), and the kernel takes about a frame and a half for it where it is slow
-constexpr VkDeviceSize BLOCK_SIZE = 64ull << 20;
+constexpr VkDeviceSize BLOCK_SIZE = ImagePoolPolicy::BlockBytes;
 /// A block is asked for ahead when less than this is free in all of them together: the size of
 /// the largest image that is made here
 constexpr VkDeviceSize HEADROOM = BLOCK_SIZE / 2;
@@ -29,6 +32,22 @@ double MsSince(std::chrono::steady_clock::time_point start) {
 
 } // Anonymous namespace
 
+#ifdef GP_PERFLAB
+void ImageMemory::SampleBlocks(VkDeviceSize& used, VkDeviceSize& reserved) {
+    std::scoped_lock lock{mutex};
+    reserved = blocks.size() * BLOCK_SIZE;
+    used = reserved - free_bytes;
+    reserved += retired.size() * BLOCK_SIZE;
+    const auto now = ImagePoolPolicy::Clock::now();
+    for (const Block& block : blocks) {
+        const auto age = block.used || !low_ram ? 0 :
+            std::chrono::duration_cast<std::chrono::seconds>(now - block.empty_since).count();
+        LOG_INFO(Render_Vulkan, "[Memory2Pool] used={} idle_s={} blocks={} waits={} compact={}",
+                 block.used, age, blocks.size(), waits, compact);
+    }
+}
+#endif
+
 ImageMemory::ImageMemory(const Instance& instance_) : instance{instance_} {
     // The kind of memory the allocator gives an image that is never mapped
     const VmaAllocationCreateInfo alloc_info = {
@@ -39,6 +58,13 @@ ImageMemory::ImageMemory(const Instance& instance_) : instance{instance_} {
         LOG_WARNING(Render_Vulkan, "Image memory: no kind of memory found for it, not in use");
         return;
     }
+#ifdef __ANDROID__
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    low_ram = pages > 0 && page_size > 0 && ImagePoolPolicy::LowRam(pages, page_size);
+    LOG_INFO(Render_Vulkan, "[Memory2] pages={} page_bytes={} idle_trim={}", pages, page_size,
+             low_ram);
+#endif
     usable = true;
     // The first block, while the game starts
     growing = true;
@@ -102,11 +128,63 @@ void ImageMemory::FreeBlock(const Block& block) {
     VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(instance.GetDevice(), block.memory, nullptr);
 }
 
+// Only the pool worker retires an idle spare. No GPU wait, image eviction
+// or driver call on the render thread. Destroy() has already released every
+// suballocation. Remove the block under the same lock used by Create().
+void ImageMemory::TrimIdle(std::unique_lock<std::mutex>& lock) {
+    using namespace ImagePoolPolicy;
+    const auto now = Clock::now();
+    if (!CanTrim(blocks.size(), free_bytes, now, last_growth, next_trim,
+                 stop || growing || growth_disabled || !retired.empty())) {
+        return;
+    }
+    const auto spare = std::find_if(blocks.begin(), blocks.end(), [&](const Block& block) {
+        return !block.used && now - block.empty_since >= Idle && vmaIsVirtualBlockEmpty(block.book);
+    });
+    if (spare == blocks.end()) {
+        return;
+    }
+    VkDeviceSize largest{};
+    for (auto it = blocks.begin(); it != blocks.end(); ++it) {
+        if (it == spare) {
+            continue;
+        }
+        VmaDetailedStatistics stats{};
+        vmaCalculateVirtualBlockStatistics(it->book, &stats);
+        largest = std::max(largest, stats.unusedRangeSizeMax);
+        if (largest >= 16 * MiB) {
+            break;
+        }
+    }
+    if (!IdleBlock(spare->used, spare->empty_since, now, largest)) {
+        return;
+    }
+    const Block released = *spare;
+    blocks.erase(spare);
+    free_bytes -= BLOCK_SIZE;
+    compact = true;
+    next_trim = now + Cooldown;
+    const auto remaining = blocks.size();
+    lock.unlock();
+    FreeBlock(released);
+    LOG_INFO(Render_Vulkan, "[Memory2] released idle block, remaining={} largest_free={} KiB",
+             remaining, largest >> 10);
+    lock.lock();
+}
+
 void ImageMemory::Work() {
     Common::SetCurrentThreadName("ImageMemory");
     std::unique_lock lock{mutex};
     while (true) {
-        wake.wait(lock, [this] { return stop || growing || !retired.empty(); });
+        const auto ready = [this] { return stop || growing || !retired.empty(); };
+        if (low_ram && blocks.size() > 1 && !growth_disabled) {
+            if (!wake.wait_for(lock, std::chrono::seconds{3}, ready)) {
+                TrimIdle(lock);
+                continue;
+            }
+        } else {
+            wake.wait(lock, ready);
+        }
         if (stop) {
             // (Whoever waits for a block is not left waiting)
             growing = false;
@@ -129,8 +207,18 @@ void ImageMemory::Work() {
         const VkResult result = MakeBlock(block, "ahead of need");
         lock.lock();
         if (result == VK_SUCCESS) {
-            blocks.push_back(block);
-            free_bytes += BLOCK_SIZE;
+            try {
+                if (low_ram) {
+                    block.empty_since = last_growth = ImagePoolPolicy::Clock::now();
+                    compact = false;
+                }
+                blocks.push_back(block);
+                free_bytes += BLOCK_SIZE;
+            } catch (const std::bad_alloc&) {
+                FreeBlock(block);
+                growth_disabled = true;
+                LOG_WARNING(Render_Vulkan, "Image pool bookkeeping exhausted, using VMA");
+            }
         } else {
             growth_disabled = true;
             LOG_WARNING(Render_Vulkan, "Image pool growth disabled after allocation error {}",
@@ -254,7 +342,7 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
         made++;
         // Colour/depth targets arrive in bursts. Aim for space for the next pair,
         // bounded by one block. Keep the original headroom for smaller textures.
-        const VkDeviceSize reserve = std::min(BLOCK_SIZE, std::max(HEADROOM, 2 * need.size));
+        const VkDeviceSize reserve = ImagePoolPolicy::Reserve(need.size, compact);
         if (free_bytes < reserve && !growing && !stop && !growth_disabled) {
             growing = true;
             wake.notify_one();
@@ -287,11 +375,19 @@ void ImageMemory::Destroy(VkImage image, ImagePlace& place) {
         it->miss_size = 0;
         it->miss_alignment = 0;
         free_bytes += place.size;
+        if (low_ram && !it->used) {
+            it->empty_since = ImagePoolPolicy::Clock::now();
+        }
         // A block left empty goes back to the driver once there is a block's worth free beside
         // it and the headroom: given back sooner, it would be asked for again at the next image
         if (it->used == 0 && free_bytes >= 2 * BLOCK_SIZE + HEADROOM) {
+            try {
+                retired.push_back(it->memory);
+            } catch (const std::bad_alloc&) {
+                // Keep the empty block reusable if retirement cannot be queued.
+                break;
+            }
             vmaDestroyVirtualBlock(it->book);
-            retired.push_back(it->memory);
             blocks.erase(it);
             free_bytes -= BLOCK_SIZE;
             wake.notify_one();

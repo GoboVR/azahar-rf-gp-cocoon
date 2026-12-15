@@ -6,6 +6,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/perf_lab_io.h"
 #include <array>
 #include <fstream>
 #include <limits>
@@ -1522,6 +1523,9 @@ bool IOFile::Sync() {
 }
 
 std::size_t IOFile::ReadImpl(void* data, std::size_t length, std::size_t elem_size) {
+#ifdef GP_PERFLAB
+    const Common::PerfLab::FileTimer timer;
+#endif
     if (!IsOpen()) {
         m_good = false;
         return std::numeric_limits<std::size_t>::max();
@@ -1569,6 +1573,9 @@ static std::size_t pread(int fd, void* buf, std::size_t count, uint64_t offset) 
 #endif
 
 std::size_t IOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t offset) {
+#ifdef GP_PERFLAB
+    const Common::PerfLab::FileTimer timer;
+#endif
     if (!IsOpen()) {
         m_good = false;
         return std::numeric_limits<std::size_t>::max();
@@ -1609,6 +1616,9 @@ std::size_t IOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t o
 }
 
 std::size_t IOFile::WriteImpl(const void* data, std::size_t length, std::size_t elem_size) {
+#ifdef GP_PERFLAB
+    const Common::PerfLab::FileTimer timer;
+#endif
     if (!IsOpen()) {
         m_good = false;
         return std::numeric_limits<std::size_t>::max();

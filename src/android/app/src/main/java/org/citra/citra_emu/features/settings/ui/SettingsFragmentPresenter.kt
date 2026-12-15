@@ -872,6 +872,15 @@ class SettingsFragmentPresenter(
                 )
             )
 
+            add(
+                RunnableSetting(
+                    R.string.gp_pad_title,
+                    R.string.gp_pad_summary,
+                    true,
+                    R.drawable.ic_controls_settings,
+                    { (fragmentView as SettingsFragment).padEditor.show() }
+                )
+            )
             add(HeaderSetting(R.string.generic_buttons))
             GamepadHelper.buttonKeys.forEachIndexed { i: Int, setting: InputMappingSetting ->
                 add(InputBindingSetting(setting, editingSettings, GamepadHelper.buttonTitles[i]))
@@ -1372,6 +1381,19 @@ class SettingsFragmentPresenter(
                     R.array.textureFilterValues,
                     IntSetting.TEXTURE_FILTER.key,
                     IntSetting.TEXTURE_FILTER.defaultValue
+                )
+            )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.UI_HD_LEVEL,
+                    R.string.gp_ui_hd,
+                    R.string.gp_ui_hd_description,
+                    R.array.gp_ui_hd_modes,
+                    R.array.gp_ui_hd_values,
+                    IntSetting.UI_HD_LEVEL.key,
+                    IntSetting.UI_HD_LEVEL.defaultValue,
+                    getValue = { editingSettings.get(IntSetting.UI_HD_LEVEL).takeIf { it in 0..3 } ?: 0 }
                 )
             )
             add(

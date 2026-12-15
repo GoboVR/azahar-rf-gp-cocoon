@@ -17,6 +17,8 @@
 #include "common/rf_render_compat.h"
 #include "common/setting_keys.h"
 #include "common/settings.h"
+#include "video_core/renderer_vulkan/ui_hd.h"
+#include "video_core/renderer_vulkan/upload_capacity.h"
 #include "core/core.h"
 #include "core/hle/service/apt/bcfnt/font_override.h"
 #include "core/hle/service/cfg/cfg.h"
@@ -220,6 +222,12 @@ void Config::ReadValues() {
     ReadSetting("Renderer", Settings::values.use_limit_frames_ahead_of_gpu);
     ReadSetting("Renderer", Settings::values.use_skip_duplicate_frames);
     ReadSetting("Renderer", Settings::values.texture_filter);
+#ifdef GP_MEMORY1_EXPERIMENT
+    Vulkan::UploadCapacity::initial_mib.store(
+        GetSettingFromKey<int>("Renderer", "gp_lab_upload_buffer_mib", 512), std::memory_order_relaxed);
+#endif
+    const int ui_hd_level = GetSettingFromKey<int>("Renderer", "gp_ui_hd_level", 0);
+    Vulkan::UiHd::mode.store(Vulkan::UiHd::Resolve(ui_hd_level), std::memory_order_relaxed);
     ReadSetting("Renderer", Settings::values.texture_sampling);
     // (Per game only: the Mods screen writes them to the game's own file)
     ReadSetting("Mods", Settings::values.fps_mod);
@@ -445,14 +453,14 @@ Service::APT::FontOverride::Choice Config::SharedFontSource() {
 // APT can reboot to another title without returning to RunCitra. Read just
 // the font setting here. Constructing Config would reapply unrelated settings.
 Service::APT::FontOverride::Choice Config::SharedFontForJump(u64 title_id) {
-    if (!title_id)
-        return {};
     const auto base = FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir);
     std::ostringstream name;
     name << "custom/" << std::uppercase << std::hex << std::setw(16) << std::setfill('0')
          << title_id << ".ini";
     const auto custom_path = base + name.str();
     for (const auto& path : {custom_path, base + "config.ini"}) {
+        if (!title_id && path == custom_path)
+            continue;
         std::string data;
         FileUtil::ReadFileToString(true, path, data);
         if (data.empty())

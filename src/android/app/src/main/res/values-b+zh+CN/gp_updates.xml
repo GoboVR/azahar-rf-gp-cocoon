@@ -22,6 +22,11 @@
     <string name="update_downloading">正在下载…</string>
     <string name="update_preparing_install">正在打开系统安装界面…</string>
     <string name="update_installer_unavailable">无法打开系统安装界面。请检查安装权限，或手动安装对应的 GP 更新包。</string>
+    <string name="update_rate_limited">GitHub 暂时限制了请求，备用发布页也无法读取。请稍后再试。</string>
+    <string name="update_invalid_metadata">无法核实当前版本对应的更新包信息，请稍后重试。</string>
+    <string name="update_network_error">无法连接 GitHub，请检查网络后重试。</string>
+    <string name="update_permission_needed">请在系统设置中允许本应用安装未知来源的应用。返回后再次点击下载并安装。</string>
+    <string name="update_open_settings">前往设置</string>
     <string name="update_check_again">可用版本或更新通道已改变，请关闭弹窗后重新检查更新。</string>
     <string name="update_downloading_size">正在下载… %1$d%%（%2$s / %3$s）</string>
     <string name="update_download_failed">下载失败，%1$s</string>

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <span>
 #include <unordered_map>
+#include "common/gpu_fault.h"
 #include "common/hash.h"
 #include "common/thread_worker.h"
 #include "common/unique_function.h"
@@ -32,9 +33,11 @@ public:
         return is_done.load(std::memory_order_acquire);
     }
 
-    void WaitDone() noexcept {
+    void WaitDone() {
         std::unique_lock lock{mutex};
-        condvar.wait(lock, [this] { return is_done.load(std::memory_order_acquire); });
+        if (!GpuFault::Wait(condvar, lock, [this] { return IsDone(); })) {
+            throw GpuFault::Cancelled{};
+        }
     }
 
     void MarkDone(bool done = true) noexcept {
@@ -369,7 +372,6 @@ struct Shader : public Common::AsyncHandle {
 
     vk::ShaderModule module;
     vk::Device device;
-    std::string program;
     /// What compiles the shader and marks it done, where whoever needs it first may do that;
     /// set before the shader is given to a worker or a pipeline
     Common::UniqueFunction<void> compile;
@@ -438,6 +440,12 @@ public:
     /// that is still waiting for a worker is done on the calling thread right away: the workers
     /// can have many other pipelines to get through first. True if the calling thread built it.
     bool BuildNowOrWait();
+
+    // PipelineInfo's HashableStruct base compares every byte of the static state.
+    // The caller still binds the dynamic state of the current draw.
+    [[nodiscard]] bool MatchesStaticState(const PipelineInfo& other) const noexcept {
+        return info == other;
+    }
 
     [[nodiscard]] vk::Pipeline Handle() const noexcept {
         return vk::Pipeline{current.load(std::memory_order_acquire)};

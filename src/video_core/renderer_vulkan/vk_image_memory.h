@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 #include "common/common_types.h"
+#include "video_core/renderer_vulkan/image_pool_policy.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 VK_DEFINE_HANDLE(VmaVirtualBlock)
@@ -61,12 +62,16 @@ public:
 
     /// Destroys an image made here and frees its part of the block
     void Destroy(VkImage image, ImagePlace& place);
+#ifdef GP_PERFLAB
+    void SampleBlocks(VkDeviceSize& used, VkDeviceSize& reserved);
+#endif
 
 private:
     struct Block {
         VkDeviceMemory memory{};
         VmaVirtualBlock book{};
         VkDeviceSize used{};
+        ImagePoolPolicy::Time empty_since{};
         // A failed aligned fit stays impossible until a range in this block is freed.
         VkDeviceSize miss_size{};
         VkDeviceSize miss_alignment{};
@@ -77,6 +82,11 @@ private:
     void FreeBlock(const Block& block);
     /// The thread that asks ahead, and gives back the blocks left empty
     void Work();
+    void TrimIdle(std::unique_lock<std::mutex>& lock);
+    bool low_ram{};
+    bool compact{};
+    ImagePoolPolicy::Time last_growth{};
+    ImagePoolPolicy::Time next_trim{};
 
     const Instance& instance;
     u32 memory_type{};

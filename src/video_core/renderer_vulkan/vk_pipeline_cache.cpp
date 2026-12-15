@@ -43,6 +43,7 @@
 #include "video_core/renderer_vulkan/vk_render_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/perf_lab.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/spv_fs_shader_gen.h"
@@ -78,6 +79,42 @@ constexpr std::array<char, 8> DRIVER_CACHE_MAGIC{'A', 'Z', 'D', 'R', 'V', 'P', '
 /// switching between several drivers keeps each one's pipelines, and a driver tried once, or
 /// the version of a driver before its update, does not stay on the disk for good
 constexpr std::size_t MAX_DRIVER_CACHES = 6;
+// Driver data is optional. Bound the temporary host allocation without
+// deleting a large cache which another build may be able to use.
+constexpr u64 MAX_DRIVER_FILE = 256ull << 20;
+
+bool RecoverDriverFile(const std::string& path) {
+    if (FileUtil::Exists(path)) {
+        return true;
+    }
+    const auto backup = path + ".bak";
+    return !FileUtil::Exists(backup) || FileUtil::Rename(backup, path);
+}
+
+bool PublishDriverFile(const std::string& path, const std::string& temp) {
+    if (FileUtil::CanAtomicRename()) {
+        return FileUtil::Rename(temp, path);
+    }
+    // SAF providers may reject replacement. Save the original under a
+    // sibling name until the new file has been published.
+    if (!RecoverDriverFile(path)) {
+        return false;
+    }
+    if (!FileUtil::Exists(path)) {
+        return FileUtil::Rename(temp, path);
+    }
+    const auto backup = path + ".bak";
+    if ((FileUtil::Exists(backup) && !FileUtil::Delete(backup)) ||
+        !FileUtil::Rename(path, backup)) {
+        return false;
+    }
+    if (!FileUtil::Rename(temp, path)) {
+        RecoverDriverFile(path);
+        return false;
+    }
+    FileUtil::Delete(backup);
+    return true;
+}
 /// A file not used for this long goes whatever the count
 constexpr u64 DRIVER_CACHE_KEPT_SECONDS = 30 * 24 * 60 * 60;
 /// The time of use is renewed in a file loaded when it is older than this
@@ -351,6 +388,10 @@ std::string PipelineCache::GetLegacyDriverCachePath(u64 program_id) const {
 
 bool PipelineCache::WriteDriverCacheFile(const std::string& path,
                                          std::span<const u8> driver_data) const {
+    if (driver_identity.size() > MAX_DRIVER_FILE - sizeof(DriverCacheFileHeader) ||
+        driver_data.size() > MAX_DRIVER_FILE - sizeof(DriverCacheFileHeader) - driver_identity.size()) {
+        return false;
+    }
     DriverCacheFileHeader header{};
     header.magic = DRIVER_CACHE_MAGIC;
     header.used_at = SecondsNow();
@@ -368,13 +409,13 @@ bool PipelineCache::WriteDriverCacheFile(const std::string& path,
         if (file.WriteBytes(&header, sizeof(header)) != sizeof(header) ||
             file.WriteBytes(driver_identity.data(), driver_identity.size()) !=
                 driver_identity.size() ||
-            file.WriteBytes(driver_data.data(), driver_data.size()) != driver_data.size()) {
+            file.WriteBytes(driver_data.data(), driver_data.size()) != driver_data.size() ||
+            !file.Sync() || !file.Close()) {
             LOG_ERROR(Render_Vulkan, "Error during pipeline cache write");
             return false;
         }
     }
-    FileUtil::Delete(path);
-    if (!FileUtil::Rename(temp_path, path)) {
+    if (!PublishDriverFile(path, temp_path)) {
         LOG_ERROR(Render_Vulkan, "Unable to move the pipeline cache into place");
         return false;
     }
@@ -528,7 +569,7 @@ bool PipelineCache::SetCacheLoadFlag(u64 title_id) {
 }
 
 void PipelineCache::QueueClearCacheLoadFlag(u64 title_id) {
-    pipeline_workers.QueueWork([path = GetLoadFlagPath(title_id), disk_cache = curr_disk_cache] {
+    GpuFault::QueueWork(pipeline_workers, "pipeline cache worker", [path = GetLoadFlagPath(title_id), disk_cache = curr_disk_cache] {
         disk_cache->WaitLoadCachedPipelines();
         FileUtil::Delete(path);
     });
@@ -549,15 +590,22 @@ void PipelineCache::LoadDriverPipelineDiskCache(
         // Nothing of this title is stored yet, whatever the title before had
         std::scoped_lock lock{driver_cache_mutex};
         driver_cache_stored_size = 0;
+        driver_cache_stored_hash = 0;
+        driver_cache_writable = true;
     }
 
-    auto load_cache = [this, &cache_info, &callback](bool allow_fallback) {
+    bool accepted = false;
+    auto load_cache = [this, &cache_info, &callback, &accepted](bool allow_fallback) {
         const vk::Device device = instance.GetDevice();
         std::scoped_lock lock{driver_cache_mutex};
         try {
             driver_pipeline_cache = device.createPipelineCacheUnique(cache_info);
+            accepted = true;
         } catch (const vk::SystemError& err) {
             LOG_ERROR(Render_Vulkan, "Failed to create pipeline cache: {}", err.what());
+            if (!allow_fallback || err.code().value() == VK_ERROR_DEVICE_LOST) {
+                throw;
+            }
             if (allow_fallback) {
                 // Fall back to empty cache
                 cache_info.initialDataSize = 0;
@@ -567,6 +615,7 @@ void PipelineCache::LoadDriverPipelineDiskCache(
                 } catch (const vk::SystemError& err) {
                     LOG_ERROR(Render_Vulkan, "Failed to create fallback pipeline cache: {}",
                               err.what());
+                    throw;
                 }
             }
         }
@@ -585,19 +634,56 @@ void PipelineCache::LoadDriverPipelineDiskCache(
     // driver's identity and headed by that identity in full
     const u64 program_id = GetProgramID();
     const std::string cache_file_path = GetDriverCachePath(program_id);
-    const auto read_file = [](const std::string& path, std::vector<u8>& data) {
+    const auto read_file = [this](const std::string& path, std::vector<u8>& data, bool legacy) {
         FileUtil::IOFile file{path, "rb"};
         if (!file.IsOpen()) {
             return false;
         }
-        data.resize(file.GetSize());
-        return file.ReadBytes(data.data(), data.size()) == data.size();
+        const auto size = file.GetSize();
+        const std::size_t prefix = legacy ? 0 : sizeof(DriverCacheFileHeader) + driver_identity.size();
+        if (size > MAX_DRIVER_FILE || size < prefix + sizeof(vk::PipelineCacheHeaderVersionOne)) {
+            LOG_WARNING(Render_Vulkan, "Ignoring driver cache with unexpected size {}", size);
+            return false;
+        }
+        // Check the identity and Vulkan header before allocating the payload.
+        data.resize(prefix + sizeof(vk::PipelineCacheHeaderVersionOne));
+        if (file.ReadBytes(data.data(), data.size()) != data.size()) {
+            return false;
+        }
+        if (!legacy) {
+            const auto split = SplitDriverCacheFile(data);
+            if (!split || split->first != driver_identity) {
+                return false;
+            }
+        }
+        if (!IsCacheValid(std::span<const u8>{data}.subspan(prefix), size - prefix)) {
+            return false;
+        }
+        const auto offset = data.size();
+        try {
+            data.resize(size);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        return size == offset || file.ReadBytes(data.data() + offset, size - offset) == size - offset;
     };
 
     std::vector<u8> file_data;
     std::span<const u8> driver_data;
+    if (!RecoverDriverFile(cache_file_path)) {
+        {
+            std::scoped_lock lock{driver_cache_mutex};
+            driver_cache_writable = false;
+        }
+        load_cache(false);
+        return;
+    }
     if (FileUtil::Exists(cache_file_path)) {
-        if (!read_file(cache_file_path, file_data)) {
+        if (!read_file(cache_file_path, file_data, false)) {
+            if (FileUtil::GetSize(cache_file_path) > MAX_DRIVER_FILE) {
+                std::scoped_lock lock{driver_cache_mutex};
+                driver_cache_writable = false;
+            }
             LOG_ERROR(Render_Vulkan, "Error reading pipeline cache");
             load_cache(false);
             return;
@@ -614,7 +700,7 @@ void PipelineCache::LoadDriverPipelineDiskCache(
             return;
         }
         driver_data = split->second;
-        if (!IsCacheValid(driver_data)) {
+        if (!IsCacheValid(driver_data, driver_data.size())) {
             LOG_WARNING(Render_Vulkan, "Pipeline cache invalid, removing");
             FileUtil::Delete(cache_file_path);
             load_cache(false);
@@ -633,12 +719,12 @@ void PipelineCache::LoadDriverPipelineDiskCache(
             load_cache(false);
             return;
         }
-        if (!read_file(legacy_path, file_data)) {
+        if (!read_file(legacy_path, file_data, true)) {
             LOG_ERROR(Render_Vulkan, "Error reading pipeline cache");
             load_cache(false);
             return;
         }
-        if (!IsCacheValid(file_data)) {
+        if (!IsCacheValid(file_data, file_data.size())) {
             LOG_INFO(Render_Vulkan,
                      "The pipeline cache of title_id={:016X} from before the caches were kept "
                      "per driver is another driver's: left for it",
@@ -662,14 +748,18 @@ void PipelineCache::LoadDriverPipelineDiskCache(
     cache_info.pInitialData = driver_data.data();
     load_cache(true);
     std::scoped_lock lock{driver_cache_mutex};
-    driver_cache_stored_size = driver_data.size();
+    if (accepted) {
+        driver_cache_stored_size = driver_data.size();
+        driver_cache_stored_hash = Common::ComputeHash64(driver_data.data(), driver_data.size());
+    }
 }
 
 void PipelineCache::SaveDriverPipelineDiskCache() {
     std::scoped_lock lock{driver_cache_mutex};
 
     // Save Vulkan pipeline cache
-    if (GpuFault::Failed() || !Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
+    if (!driver_cache_writable || GpuFault::Failed() || !Settings::values.use_disk_shader_cache ||
+        !driver_pipeline_cache) {
         return;
     }
 
@@ -688,7 +778,8 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     if (GpuFault::Failed() || cache_data.empty()) {
         return;
     }
-    if (cache_data.size() == driver_cache_stored_size) {
+    const u64 hash = Common::ComputeHash64(cache_data.data(), cache_data.size());
+    if (cache_data.size() == driver_cache_stored_size && hash == driver_cache_stored_hash) {
         LOG_INFO(Render_Vulkan, "The driver's pipeline cache is as stored ({} KB): not written",
                  cache_data.size() / 1024);
         return;
@@ -708,6 +799,7 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
                  std::chrono::steady_clock::now() - write_start)
                  .count());
     driver_cache_stored_size = cache_data.size();
+    driver_cache_stored_hash = hash;
 }
 
 void PipelineCache::NoteNewPipeline() {
@@ -729,7 +821,7 @@ void PipelineCache::SaveDriverPipelineDiskCacheWhenDue() {
             LOG_INFO(Render_Vulkan,
                      "Storing the driver's pipeline cache with {} pipelines built in one piece",
                      optimized);
-            pipeline_workers.QueueWork([this] { SaveDriverPipelineDiskCache(); });
+            GpuFault::QueueWork(pipeline_workers, "pipeline cache worker", [this] { SaveDriverPipelineDiskCache(); });
         }
         return;
     }
@@ -742,7 +834,7 @@ void PipelineCache::SaveDriverPipelineDiskCacheWhenDue() {
     LOG_INFO(Render_Vulkan, "Storing the driver's pipeline cache with {} new pipelines",
              unsaved_pipelines);
     unsaved_pipelines = 0;
-    pipeline_workers.QueueWork([this] { SaveDriverPipelineDiskCache(); });
+    GpuFault::QueueWork(pipeline_workers, "pipeline cache worker", [this] { SaveDriverPipelineDiskCache(); });
 }
 
 void PipelineCache::LoadDiskCache(const std::atomic_bool& stop_loading,
@@ -1009,6 +1101,10 @@ void PipelineCache::BindFound(GraphicsPipeline* pipeline, const PipelineInfo& in
                 const bool built_here = pipeline->BuildNowOrWait();
                 const std::chrono::duration<double, std::milli> waited =
                     std::chrono::steady_clock::now() - start;
+#ifdef GP_PERFLAB
+                VideoCore::PerfLab::stats.Record(&VideoCore::PerfLab::Window::wait,
+                    std::chrono::duration_cast<VideoCore::PerfLab::Us>(waited));
+#endif
                 if (waited.count() >= 4.0) {
                     LOG_INFO(Render_Vulkan,
                              "A draw of {} vertices waited {:.1f} ms for its pipeline ({})",
@@ -1111,11 +1207,11 @@ void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
                                       const Pica::Shader::UserConfig& user,
                                       bool depth_from_viewport, bool host_scissor,
                                       bool color_unused, u32 rows_from_top, u32 flat_zero,
-                                      u32 flat_one, u32 own_pixel) {
+                                      u32 flat_one, u32 own_pixel, u8 ui_hd) {
 
     auto res = curr_disk_cache->UseFragmentShader(regs, user, depth_from_viewport, host_scissor,
                                                   color_unused, rows_from_top, flat_zero, flat_one,
-                                                  own_pixel);
+                                                  own_pixel, ui_hd);
 
     if (res.has_value()) {
         current_shaders[ProgramType::FS] = (*res).second;
@@ -1131,7 +1227,9 @@ void PipelineCache::QueryBlendEmulation(const Pica::RegsInternal& regs, bool& rg
     alpha_emulation = framebuffer_config.requested_alpha_blend.RequiresMinMaxEmulation();
 }
 
-bool PipelineCache::IsCacheValid(std::span<const u8> data) const {
+// The first read only contains the fixed header. Compare its declared length
+// with the entire Vulkan payload, excluding our per-driver file prefix.
+bool PipelineCache::IsCacheValid(std::span<const u8> data, std::size_t payload_size) const {
     if (data.size() < sizeof(vk::PipelineCacheHeaderVersionOne)) {
         LOG_ERROR(Render_Vulkan, "Pipeline cache failed validation: Invalid header");
         return false;
@@ -1139,7 +1237,7 @@ bool PipelineCache::IsCacheValid(std::span<const u8> data) const {
 
     vk::PipelineCacheHeaderVersionOne header;
     std::memcpy(&header, data.data(), sizeof(header));
-    if (header.headerSize < sizeof(header)) {
+    if (header.headerSize < sizeof(header) || header.headerSize > payload_size) {
         LOG_ERROR(Render_Vulkan, "Pipeline cache failed validation: Invalid header length");
         return false;
     }
@@ -1189,7 +1287,11 @@ bool PipelineCache::EnsureDirectories() const {
 }
 
 std::string PipelineCache::GetVulkanDir() const {
+#ifdef GP_PERFLAB
+    return FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan-perflab2" + DIR_SEP;
+#else
     return FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan" + DIR_SEP;
+#endif
 }
 
 std::string PipelineCache::GetPipelineCacheDir() const {

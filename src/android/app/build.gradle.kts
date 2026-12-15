@@ -24,6 +24,7 @@ val autoVersion = (((System.currentTimeMillis() / 1000) - 1451606400) / 10).toIn
 val abiFilter = listOf("arm64-v8a")
 // Optional side-by-side APK. The Java/JNI namespace and vanilla storage API stay unchanged.
 val gpStandalone = providers.gradleProperty("gpStandalone").orNull == "true"
+val gpPerfLab = providers.gradleProperty("gpPerfLab").orNull == "true"
 
 val downloadedJniLibsPath = "${layout.buildDirectory.get().asFile.path}/downloadedJniLibs"
 
@@ -81,10 +82,9 @@ android {
         applicationId = "org.azahar_emu.azahar"
         minSdk = 29
         targetSdk = 37
-        versionCode = maxOf(34563628, autoVersion)
-        // Set by the cocoon release workflow. Without it, a local build gets
-        // the upstream version above.
-        versionName = "${System.getenv("COCOON_VERSION") ?: "1.0.3"}-gp-cocoon"
+        versionCode = maxOf(34569418, autoVersion)
+        versionName = "1.1.0-gp-32ffb2762" + if (gpPerfLab) "-perflab2" else ""
+
         ndk {
             //noinspection ChromeOsAbiSupport
             abiFilters += abiFilter
@@ -99,6 +99,7 @@ android {
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", // Support Android 15 16KiB page
                     // sizes
                     "-DENABLE_GDBSTUB=OFF", // Disable GDB stub
+                    "-DGP_PERFLAB=" + if (gpPerfLab) "ON" else "OFF",
                     // Vulkan only: the GPU decoder thread and what is built on it need it,
                     // and a second renderer is a second path through all of that
                     "-DENABLE_OPENGL=OFF"
@@ -108,6 +109,9 @@ android {
 
         buildConfigField("String", "GIT_VERSION", "\"${getGitVersion()}\"")
         // ^ Has no suffix, unlike VERSION_NAME
+        val reportEndpoint = providers.gradleProperty("gpReportUrl").orElse("").get()
+        require(reportEndpoint.isEmpty() || reportEndpoint.matches(Regex("https://[a-z0-9.-]+/v1/report")))
+        buildConfigField("String", "GP_REPORT_URL", "\"$reportEndpoint\"")
         buildConfigField("String", "GIT_HASH", "\"${getGitHash()}\"")
         buildConfigField("String", "BRANCH", "\"${getBranch()}\"")
     }
@@ -233,10 +237,7 @@ android {
             isDefault = true
             dimension = "version"
             versionNameSuffix = if (gpStandalone) "-solo" else "-vanilla"
-            // Cocoon starts a game by package name. This is Azahar's own id, which Cocoon
-            // lists as "Azahar (New)". Azahar must be uninstalled before this build is
-            // installed, because the two APKs have different signing keys.
-            applicationId = "org.azahar_emu.azahar"
+            applicationId = if (gpStandalone) "io.github.baruabee.azahar.gp" else "io.github.rfandango.azahar"
         }
         register("googlePlay") {
             dimension = "version"

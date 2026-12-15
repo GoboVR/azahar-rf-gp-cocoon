@@ -46,6 +46,25 @@ import org.citra.citra_emu.viewmodel.CompressProgressDialogViewModel
  * with the native side of the Citra code.
  */
 object NativeLibrary {
+    external fun setBezelLayout(portrait: Boolean, coordinates: IntArray?)
+
+    @Keep
+    @JvmStatic
+    fun gameFontMode(id: Long): Int = org.citra.citra_emu.utils.GameFonts.mode(id)
+
+    @Keep
+    @JvmStatic
+    fun readGameFont(id: Long, region: Int): ByteArray? {
+        val bytes = org.citra.citra_emu.utils.GameFonts.read(id, region)
+        if (bytes == null) {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(CitraApplication.appContext,
+                    R.string.gp_font_fallback, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        return bytes
+    }
+
     external fun validateSharedFont(bytes: ByteArray): Boolean
 
     @Keep
@@ -657,8 +676,8 @@ object NativeLibrary {
                 }
 
                 CoreError.ErrorLoaderErrorEncrypted -> {
-                    title = getString(R.string.loader_error_encrypted)
-                    message = getString(R.string.loader_error_encrypted_description)
+                    title = getString(R.string.gp_decryption_failed)
+                    message = getString(R.string.gp_decryption_help)
                 }
 
                 CoreError.ErrorArticDisconnected -> {
@@ -1130,7 +1149,7 @@ object NativeLibrary {
         ErrorGetLoader(2, R.string.core_error_get_loader),
         ErrorSystemMode(3, R.string.core_error_system_mode),
         ErrorLoader(4, R.string.core_error_loader),
-        ErrorLoaderErrorEncrypted(5, R.string.core_error_loader_encrypted),
+        ErrorLoaderErrorEncrypted(5, R.string.gp_decryption_failed),
         ErrorLoaderErrorInvalidFormat(6, R.string.core_error_loader_invalid_format),
         ErrorLoaderErrorGBATitle(7, R.string.core_error_loader_gba_title),
         ErrorLoaderErrorPatches(8, R.string.core_error_loader_error_patches),

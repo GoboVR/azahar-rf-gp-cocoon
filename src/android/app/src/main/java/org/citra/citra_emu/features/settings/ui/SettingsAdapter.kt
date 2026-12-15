@@ -41,6 +41,7 @@ import org.citra.citra_emu.databinding.ListItemSettingSwitchBinding
 import org.citra.citra_emu.databinding.ListItemSettingsHeaderBinding
 import org.citra.citra_emu.features.settings.model.AbstractSetting
 import org.citra.citra_emu.features.settings.model.FloatSetting
+import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.model.InputMappingSetting
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.model.view.DateTimeSetting
@@ -471,9 +472,11 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
                 val scSetting = clickedItem as? SingleChoiceSetting
                 scSetting?.let {
                     val value = getValueForSingleChoiceSelection(it, which)
-                    // Explicitly selecting the inherited font can override a native archive.
-                    val pinFont = it.setting == IntSetting.SHARED_FONT_SOURCE &&
-                        it.settings.isPerApp() && !it.settings.hasOverride(IntSetting.SHARED_FONT_SOURCE)
+                    // Per-game font choices can explicitly pin even the inherited value.
+                    val font = it.setting
+                    val pinFont = font != null && (font == IntSetting.SHARED_FONT_SOURCE ||
+                        font == IntSetting.UI_HD_LEVEL) && it.settings.isPerApp() &&
+                        !it.settings.hasOverride(font)
                     if (it.selectedValue != value || pinFont) {
                         fragmentView?.onSettingChanged()
                     }
@@ -638,6 +641,7 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
                 for (key in InputMappingSetting.entries) {
                     settings.clearOverride(key)
                 }
+                settings.clearOverride(StringSetting.GP_PAD)
                 fragmentView.loadSettingsList()
                 fragmentView.onSettingChanged()
             }
@@ -649,6 +653,7 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
                 for (key in InputMappingSetting.entries) {
                     settings.setBySettingsContext(key, key.defaultValue)
                 }
+                settings.clearGlobal(StringSetting.GP_PAD)
                 fragmentView.loadSettingsList()
                 fragmentView.onSettingChanged()
             }

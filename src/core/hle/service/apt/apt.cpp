@@ -231,7 +231,15 @@ bool Module::LoadSharedFont() {
     u64 current_id{};
     if (session.read && system.GetAppLoader().ReadProgramId(current_id) != Loader::ResultStatus::Success)
         current_id = 0;
-    const auto choice = session.Resolve(current_id);
+    auto choice = session.Resolve(current_id);
+    if (current_id && session.read_profile) {
+        const auto profile = session.read_profile(current_id, font_region_code, choice);
+        if (!profile.empty() && profile.size() <= FontOverride::Capacity) {
+            std::memcpy(shared_font_mem->GetPointer(), profile.data(), profile.size());
+            LOG_INFO(Service_APT, "[Font2] Loaded game font for {:016X}", current_id);
+            return true;
+        }
+    }
     const auto try_override = [&](FontOverride::Phase phase) {
         int selected{};
         const auto font = session.Load(choice, phase, font_region_code == 3, selected);

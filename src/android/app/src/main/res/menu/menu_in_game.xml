@@ -18,6 +18,11 @@
         android:title="@string/emulation_overlay_options" />
 
     <item
+        android:id="@+id/menu_gp_bezel"
+        android:icon="@drawable/ic_controller"
+        android:title="@string/gp_bezel" />
+
+    <item
         android:id="@+id/menu_amiibo"
         android:icon="@drawable/ic_nfc"
         android:title="@string/menu_emulation_amiibo" />

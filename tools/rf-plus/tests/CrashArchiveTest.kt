@@ -26,6 +26,19 @@ fun main() {
     val header = saved.copyOfRange(0, saved.size - expected.size).decodeToString()
     check("interrupted (cause unknown)" in header && newer in header)
     check("title=0000000000000043" in header && "version=new" in header)
+    check("elapsedMs=" !in header)
+    val lines = "[RF-Draw] title=0000000000000043 keep_all=false\n" +
+        "Config: Renderer_UseResolutionFactor: 5\nInfo: VK_DRIVER: NVIDIA 596.21.0.0\n" +
+        "Info: VK_DEVICE: /sdcard/hidden\n"
+    recovered.finish(recovered.begin(0x43, "match"), 1003) { lines.byteInputStream() }
+    val context = recovered.reports().single { "version=match" in it.readText() }.readText()
+        .substringBefore("\n\n")
+    check("elapsedMs=" in context && "Renderer_UseResolutionFactor=5" in context)
+    check("VK_DRIVER=NVIDIA 596.21.0.0" in context && "/sdcard/" !in context)
+    recovered.finish(recovered.begin(0x44, "different"), 1003) { lines.byteInputStream() }
+    check(recovered.reports().none {
+        "version=different" in it.readText() && "VK_DRIVER=" in it.readText()
+    })
     val src = File(dir, "azahar_log.txt").apply { writeBytes(log) }
     recovered.finish(recovered.begin(1, "1"), 1001) { src.inputStream() }
     val lost = recovered.reports().single { "device lost" in it.readText().take(64) }.readBytes()

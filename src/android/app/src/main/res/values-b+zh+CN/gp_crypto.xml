@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gp_encrypted_metadata">未能读取加密游戏信息</string>
+    <string name="gp_decryption_failed">本次启动未能解密游戏</string>
+    <string name="gp_decryption_help">请检查游戏文件是否完整、模拟器用户目录是否可访问。也可能缺少所需密钥或该游戏的 Seed 数据。反馈时可在「选项」中分享本次启动的日志，请勿发送密钥文件。</string>
+</resources>

@@ -403,18 +403,18 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
                 LOG_ERROR(Render_Vulkan, "The stand-in fragment shader {} did not compile",
                           variant);
             }
-            shader->module = CompileSPV(spirv, instance.GetDevice());
+            shader->module = CompileRequiredSPV(spirv, instance.GetDevice());
             LOG_SHADER_TIMING("Stand-in fragment shader {} compiled: {:.1f} ms, {} words", variant,
                               ShaderTiming::MsSince(start), spirv.size());
             (*built_spirv)[variant] = std::move(spirv);
             shader->MarkDone();
         };
-        worker.QueueWork([shader] {
+        GpuFault::QueueWork(worker, "stand-in shader", [shader] {
             PlaceBuildWorker(true);
             shader->CompileIfUnclaimed();
         });
     }
-    worker.QueueWork([this, built_spirv, spv_cache_path] {
+    GpuFault::QueueWork(worker, "stand-in shader", [this, built_spirv, spv_cache_path] {
         PlaceBuildWorker(true);
         std::size_t total_words = 3 + NUM_VARIANTS;
         for (u32 v = 0; v < NUM_VARIANTS; v++) {
@@ -458,7 +458,7 @@ StandIn::~StandIn() {
 }
 
 void StandIn::StoreDriverCacheWhenGrown() {
-    worker.QueueWork([this] {
+    GpuFault::QueueWork(worker, "stand-in shader", [this] {
         if (GpuFault::Failed()) {
             return;
         }

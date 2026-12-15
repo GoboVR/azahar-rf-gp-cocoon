@@ -96,6 +96,8 @@ class Game(
     }
 
     companion object {
+        const val REGION_ENCRYPTED = "Encrypted metadata"
+
         val extensions: Set<String> = HashSet(
             listOf(
                 "3dsx", "app", "axf", "cci", "cxi", "elf",

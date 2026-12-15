@@ -25,6 +25,10 @@ std::vector<u32> CompileGLSL(std::string_view code, vk::ShaderStageFlagBits stag
  */
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device);
 
+// Generated modules are mandatory. Disk entries use CompileSPV so a bad
+// cached module can be discarded and rebuilt from its source configuration.
+vk::ShaderModule CompileRequiredSPV(std::span<const u32> code, vk::Device device);
+
 vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
                          std::string_view premable = "");
 

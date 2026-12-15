@@ -5,6 +5,8 @@
 package org.citra.citra_emu.features.input
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.Toast
@@ -14,150 +16,177 @@ import org.citra.citra_emu.R
 import org.citra.citra_emu.display.ScreenAdjustmentUtil
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
+import org.citra.citra_emu.features.settings.model.IntListSetting
+import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.utils.SettingsFile
-import org.citra.citra_emu.utils.ComboHelper
 import org.citra.citra_emu.utils.EmulationLifecycleUtil
 import org.citra.citra_emu.utils.Log
 import org.citra.citra_emu.utils.TurboHelper
 
 class GamepadEventHandler(
     private val screenAdjustmentUtil: ScreenAdjustmentUtil,
-    private val context: Context
+    private val context: Context,
+    private val sessionActive: () -> Boolean
 ) {
 
-    private val hotkeyButtons = Hotkey.entries.map { it.button }
-    private var hotkeyIsEnabled = false
-    var hotkeyIsPressed = false
-        private set
-    private val currentlyPressedButtons = mutableSetOf<Int>()
+    private val hotkeyButtons = Hotkey.entries.map { it.button }.toSet()
+    private data class Physical(val device: Int, val code: Int)
+    private val activeHotkeys = mutableMapOf<Physical, List<Int>>()
+    // A shared analog direction chooses its destination on deflection, before
+    // crossing the digital threshold. Keep it until the stick returns to neutral.
+    private val axisRoutes = mutableMapOf<Physical, Boolean>()
+    val hotkeyIsPressed: Boolean
+        get() = activeHotkeys.values.any { keys -> keys.any { it != Hotkey.ENABLE.button } }
 
-    /** Store which axes (outAxis, outDir) are being activated by key binds */
-    private val heldKeyAxes = HashSet<Pair<Int, Int>>()
-
-    /** Buttons that are currently being pressed by axes. This stores the (inAxis, inDir) pair. */
-    private val heldAxisButtons = HashSet<Pair<Int, Int>>()
-
+    private val heldInputs = HeldInputs()
+    private val heldKeyAxes = mutableMapOf<Int, List<Pair<Int, Int>>>()
+    private val analogByDevice = mutableMapOf<Int, Map<Int, Pair<Float, Float>>>()
     private val stickDpadSwap = StickDpadSwap()
+    private val main = Handler(Looper.getMainLooper())
+    private var profile = PadRules.EMPTY
+    private var router = createRouter(emptyList())
 
-    /** Handles the press of an input key */
+    // Ordinary buttons, combos and enhanced bindings share one output reference count.
+    private fun createRouter(rules: List<PadRules.Rule>) = PadRouter(
+        rules,
+        { button, down ->
+            val state = if (down) NativeLibrary.ButtonState.PRESSED else NativeLibrary.ButtonState.RELEASED
+            stickDpadSwap.onButton("", button, state)
+        },
+        { task, delay -> main.postDelayed(task, delay) },
+        { task -> main.removeCallbacks(task) },
+        sessionActive
+    )
+
+    private fun refreshProfile() {
+        val current = CitraSettings.activeSettings.get(StringSetting.GP_PAD)
+        if (profile == current) return
+        reset()
+        profile = current
+        router = createRouter(runCatching { PadRules.decode(current) }.getOrDefault(emptyList()))
+    }
+
+    fun onDeviceRemoved(deviceId: Int) {
+        if (!sessionActive()) {
+            reset()
+            return
+        }
+        router.removeDevice(deviceId)
+        axisRoutes.keys.removeAll { it.device == deviceId }
+        activeHotkeys.keys.filter { it.device == deviceId }.forEach { releaseHotkeys(it) }
+        heldInputs.removeDevice(deviceId) { code, owner -> releaseBinding(code, owner) }
+        analogByDevice.remove(deviceId)?.keys?.forEach { publishStick(it) }
+    }
+
+    private fun combo(down: Boolean) {
+        val buttons = CitraSettings.activeSettings.get(IntListSetting.COMBO_BUTTON_BUTTONS)
+        router.normal(-1, Int.MAX_VALUE, buttons.filter { it >= 0 }, down)
+    }
+
     fun handleKeyPress(event: KeyEvent): Boolean {
         val key = if (event.keyCode == 0) event.scanCode else event.keyCode
-        val descriptor = event.device.descriptor
-        updateStickDpadSwap(descriptor)
+        refreshProfile()
+        updateStickDpadSwap(event.device?.descriptor ?: "")
+        if (router.maps(key)) {
+            if (event.repeatCount == 0) router.input(event.deviceId, key, true)
+            return true
+        }
         val axes = InputMappingManager.getOutAxesForKey(key)
         val buttons = InputMappingManager.getOutButtonsForKey(key)
-        var handled = handleOutButtonsPress(buttons, descriptor)
-        updateAxisStateForKeyPress(axes, true)
-        handled = sendAxisState(descriptor, axes) || handled
-        return handled
+        if (buttons.isEmpty() && axes.isEmpty()) return false
+        // A repeat after focus loss must not recreate a cleared press or retrigger a hotkey.
+        if (event.repeatCount != 0) return true
+        return pressBinding(buttons, Physical(event.deviceId, key), axes)
     }
 
-    /** Given a list of 3DS buttons or hotkeys, this handles their press event */
-    fun handleOutButtonsPress(buttons: List<Int>, descriptor: String): Boolean {
-        var handled = false
-        val enableButtonMapping = InputMappingManager
-            .getMappingForButton(Hotkey.ENABLE.button)
-
-        val enableButtonMapped = enableButtonMapping != null && !enableButtonMapping.empty
-        val thisKeyIsEnableButton = buttons.contains(Hotkey.ENABLE.button)
-        val thisKeyIsHotkey =
-            !thisKeyIsEnableButton && Hotkey.entries.any { buttons.contains(it.button) }
-        hotkeyIsEnabled = hotkeyIsEnabled || !enableButtonMapped || thisKeyIsEnableButton
-
-        for (button in buttons) {
-            Log.debug("Button pressed: " + button)
-            val firstPress = currentlyPressedButtons.add(button)
-            if (button == Hotkey.ENABLE.button) {
-                handled = true
-            } else if (hotkeyButtons.contains(button)) {
-                if (hotkeyIsEnabled) {
-                    handled = handleHotkey(button, firstPress) || handled
-                }
-            } else {
-                if (!thisKeyIsHotkey || !hotkeyIsEnabled) {
-                    handled = stickDpadSwap.onButton(
-                        descriptor,
-                        button,
-                        NativeLibrary.ButtonState.PRESSED
-                    ) || handled
-                }
+    private fun hotkeysEnabled(device: Int): Boolean =
+        InputMappingManager.getMappingForButton(Hotkey.ENABLE.button)?.empty != false ||
+            activeHotkeys.any { (source, keys) ->
+                source.device == device && Hotkey.ENABLE.button in keys
             }
+
+    // Only ordinary game input is shared between controllers. A modifier or
+    // shortcut on one controller must never change the other controller's route.
+    private fun pressBinding(
+        buttons: List<Int>,
+        source: Physical,
+        axes: List<Pair<Int, Int>> = emptyList(),
+        axisHotkey: Boolean? = null
+    ): Boolean {
+        val (device, code) = source
+        if (source in activeHotkeys || heldInputs.contains(code, device)) return true
+        val enable = Hotkey.ENABLE.button
+        val modifier = enable in buttons
+        val hotkeys = if (modifier || (axisHotkey ?: hotkeysEnabled(device))) {
+            buttons.filter { it in hotkeyButtons }
+        } else emptyList()
+        val passThrough = modifier || hotkeys.isEmpty()
+        val ordinary = if (passThrough) buttons.filterNot { it in hotkeyButtons } else emptyList()
+        val hasGameInput = ordinary.isNotEmpty() || (passThrough && axes.isNotEmpty())
+        if (hasGameInput && heldInputs.press(code, device)) {
+            if (axes.isNotEmpty()) {
+                heldKeyAxes[code] = axes.toList()
+                publishKeyAxes(axes)
+            }
+            if (ordinary.isNotEmpty()) router.normal(device, code, ordinary, true)
         }
-        return handled
+        if (hotkeys.isNotEmpty()) {
+            val first = hotkeys.filter { key ->
+                key != enable && activeHotkeys.values.none { key in it }
+            }
+            activeHotkeys[source] = hotkeys
+            first.forEach { handleHotkey(it) }
+        } else if (!hasGameInput) {
+            // An unmodified hotkey-only axis still counts as a press. A later
+            // modifier must not trigger a save on the next motion sample.
+            activeHotkeys[source] = emptyList()
+        }
+        return hasGameInput || hotkeys.isNotEmpty()
     }
 
-    /** Handles the release of an input key */
     fun handleKeyRelease(event: KeyEvent): Boolean {
         val key = if (event.keyCode == 0) event.scanCode else event.keyCode
-        val descriptor = event.device.descriptor
-        updateStickDpadSwap(descriptor)
-        val buttons = InputMappingManager.getOutButtonsForKey(key)
-        val axes = InputMappingManager.getOutAxesForKey(key)
-        var handled = handleOutButtonsRelease(buttons, descriptor)
-        updateAxisStateForKeyPress(axes, false)
-        handled = sendAxisState(descriptor, axes) || handled
-        return handled
+        refreshProfile()
+        updateStickDpadSwap(event.device?.descriptor ?: "")
+        if (router.maps(key)) {
+            router.input(event.deviceId, key, false)
+            return true
+        }
+        val shortcut = releaseHotkeys(Physical(event.deviceId, key))
+        val owner = heldInputs.release(key, event.deviceId)
+        if (owner != null) {
+            releaseBinding(key, owner)
+            return true
+        }
+        return shortcut || InputMappingManager.getOutButtonsForKey(key).isNotEmpty() ||
+            InputMappingManager.getOutAxesForKey(key).isNotEmpty()
     }
 
-    /** Given a list of 3DS buttons or hotkeys this handles their release events */
-    fun handleOutButtonsRelease(buttons: List<Int>, descriptor: String): Boolean {
-        var handled = false
-        val thisKeyIsEnableButton = buttons.contains(Hotkey.ENABLE.button)
-        val thisKeyIsComboButton = buttons.contains(Hotkey.COMBO_BUTTON.button)
-        val thisKeyIsHotkey =
-            !thisKeyIsEnableButton && Hotkey.entries.any { buttons.contains(it.button) }
-        if (thisKeyIsEnableButton) {
-            handled = true
-            hotkeyIsEnabled = false
-        }
-        if (thisKeyIsComboButton) {
-            ComboHelper.comboActivate(NativeLibrary.ButtonState.RELEASED)
-            handled = true
-        }
-
-        for (button in buttons) {
-            Log.debug("Button released: " + button)
-            // this is a hotkey button
-            if (hotkeyButtons.contains(button)) {
-                currentlyPressedButtons.remove(button)
-                handleHotkeyRelease(button)
-                if (!currentlyPressedButtons.any { hotkeyButtons.contains(it) }) {
-                    // all hotkeys are no longer pressed
-                    hotkeyIsPressed = false
-                }
-            } else {
-                // if this key ALSO sends a hotkey command that we already/will handle,
-                // or if we did not register the press of this button, e.g. if this key
-                // was also a hotkey pressed after enable, but released after enable button release, then
-                // skip the normal key event
-                if ((!thisKeyIsHotkey || !hotkeyIsEnabled) && currentlyPressedButtons.contains(
-                        button
-                    )
-                ) {
-                    handled = stickDpadSwap.onButton(
-                        descriptor,
-                        button,
-                        NativeLibrary.ButtonState.RELEASED
-                    ) || handled
-                    currentlyPressedButtons.remove(button)
-                }
-            }
-        }
-        return handled
+    private fun releaseBinding(code: Int, owner: Int) {
+        router.normal(owner, code, emptyList(), false)
+        heldKeyAxes.remove(code)?.let { publishKeyAxes(it) }
     }
 
-    fun handleHotkeyRelease(bindedButton: Int): Boolean {
-        Log.debug("Handling hotkey button release: " + bindedButton)
-        if (bindedButton == Hotkey.TURBO_HOLD.button) {
-            TurboHelper.setTurboEnabled(false, false)
+    private fun releaseHotkeys(source: Physical): Boolean {
+        val keys = activeHotkeys.remove(source) ?: return false
+        for (button in keys) {
+            if (activeHotkeys.values.any { button in it }) continue
+            if (button == Hotkey.COMBO_BUTTON.button) combo(false)
+            handleHotkeyRelease(button)
         }
         return true
     }
 
-    /** [firstPress] is false for the presses that follow while a button is held down */
-    fun handleHotkey(bindedButton: Int, firstPress: Boolean = true): Boolean {
-        Log.debug("Handling hotkey button press: " + bindedButton)
-        when (bindedButton) {
+    private fun handleHotkeyRelease(button: Int) {
+        Log.debug("Handling hotkey button release: " + button)
+        if (button == Hotkey.TURBO_HOLD.button) {
+            TurboHelper.setTurboEnabled(false, false)
+        }
+    }
+
+    private fun handleHotkey(button: Int) {
+        Log.debug("Handling hotkey button press: " + button)
+        when (button) {
             Hotkey.SWAP_SCREEN.button -> screenAdjustmentUtil.swapScreen()
 
             Hotkey.CYCLE_LAYOUT.button -> screenAdjustmentUtil.cycleLayouts()
@@ -170,26 +199,24 @@ class GamepadEventHandler(
 
             Hotkey.TURBO_HOLD.button -> TurboHelper.setTurboEnabled(true, false)
 
-            Hotkey.QUICKSAVE.button -> if (firstPress) {
+            Hotkey.QUICKSAVE.button -> {
                 val accepted = NativeLibrary.saveState(NativeLibrary.QUICKSAVE_SLOT, 0L)
                 val message = if (accepted) R.string.saving else R.string.state_busy
                 Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
             }
 
-            Hotkey.QUICKLOAD.button -> if (firstPress) {
+            Hotkey.QUICKLOAD.button -> {
                 Toast.makeText(context, NativeLibrary.quickLoadMessage(), Toast.LENGTH_SHORT).show()
             }
 
             Hotkey.COMBO_BUTTON.button -> {
-                ComboHelper.comboActivate(NativeLibrary.ButtonState.PRESSED)
+                combo(true)
             }
 
-            Hotkey.SWAP_LEFT_STICK_DPAD.button -> if (firstPress) toggleStickDpadSwap()
+            Hotkey.SWAP_LEFT_STICK_DPAD.button -> toggleStickDpadSwap()
 
             else -> {}
         }
-        hotkeyIsPressed = true
-        return true
     }
 
     private fun toggleStickDpadSwap() {
@@ -214,79 +241,69 @@ class GamepadEventHandler(
         )
     }
 
-    /** takes a list of OUTPUT axes (outaxis, outdir) that are associated with an input key and tracks them */
-    private fun updateAxisStateForKeyPress(axisSet: List<Pair<Int, Int>>, pressed: Boolean) {
-        if (pressed) {
-            heldKeyAxes.addAll(axisSet)
-        } else {
-            heldKeyAxes.removeAll(axisSet)
-        }
-    }
-
-    /** Takes an INPUT axis (inAxis, inDir) and magnitude and adjusts the state of any associated output buttons */
-    private fun updateButtonsForAxisMovement(
+    private fun routeAxis(
         axisPair: Pair<Int, Int>,
+        code: Int,
         magnitude: Float,
-        descriptor: String
-    ) {
+        device: Int,
+        hasStick: Boolean
+    ): Boolean {
         val buttons = InputMappingManager.getOutButtonsForAxis(axisPair)
-        if (buttons.isEmpty()) return
-        // for now, assume all buttons mapped to the same axis have the same threshold.
-        val threshold = InputMappingManager.getMappingForButton(buttons[0])?.threshold ?: 0.5f
-        if (magnitude > threshold && heldAxisButtons.add(axisPair)) {
-            handleOutButtonsPress(buttons, descriptor)
-        } else if (magnitude <= threshold && heldAxisButtons.remove(axisPair)) {
-            handleOutButtonsRelease(buttons, descriptor)
+        if (buttons.isEmpty()) return true
+        val source = Physical(device, code)
+        val shared = hasStick && Hotkey.ENABLE.button !in buttons && buttons.any { it in hotkeyButtons }
+        val shortcut = when {
+            magnitude == 0f -> {
+                axisRoutes.remove(source)
+                null
+            }
+            shared -> axisRoutes.getOrPut(source) { hotkeysEnabled(device) }
+            else -> null
         }
+        val threshold = InputMappingManager.getMappingForButton(buttons[0])?.threshold ?: 0.5f
+        if (magnitude > threshold) {
+            pressBinding(buttons, source, axisHotkey = shortcut)
+        } else {
+            releaseHotkeys(source)
+            heldInputs.release(code, device)?.let { releaseBinding(code, it) }
+        }
+        return shortcut != true
     }
 
-    /**
-     * Update axis state on the 3DS based on currently pressed inputs
-     */
-    private fun sendAxisState(descriptor: String, affectedAxes: List<Pair<Int, Int>>): Boolean {
-        val stickAccumulator = HashMap<Int, Pair<Float, Float>>()
-        // to make sure that when both directions are released, we still get a return to 0, but only for
-        // axes that have been touched by buttons
+    private fun publishKeyAxes(axes: List<Pair<Int, Int>>) {
+        axes.mapNotNull { GamepadHelper.getJoystickComponent(it.first)?.joystickType }
+            .distinct().forEach { publishStick(it) }
+    }
 
-        // note that if one side of an axis is analog and the other is a button, this will cause issues
-        // that is a weird edge case not worth handling I think
-
-        affectedAxes.forEach { (outAxis, _) ->
-            val component = GamepadHelper.getJoystickComponent(outAxis) ?: return@forEach
-            stickAccumulator.putIfAbsent(component.joystickType, Pair(0f, 0f))
-        }
-
-        heldKeyAxes.forEach { (outAxis, outDir) ->
-            val component = GamepadHelper.getJoystickComponent(outAxis) ?: return@forEach
-            val current =
-                stickAccumulator.getOrDefault(component.joystickType, Pair(0f, 0f))
-            // if opposite directions of the same stick are held, this will let them cancel each other out
-            stickAccumulator[component.joystickType] = if (component.isVertical) {
-                Pair(current.first, current.second + outDir)
-            } else {
-                Pair(current.first + outDir, current.second)
+    // Keep a second controller's neutral samples from cancelling a held stick.
+    // Prefer one complete vector to mixing X and Y from different controllers.
+    private fun publishStick(stick: Int) {
+        var x = 0f
+        var y = 0f
+        for (values in analogByDevice.values) {
+            val (dx, dy) = values[stick] ?: continue
+            if (dx * dx + dy * dy > x * x + y * y) {
+                x = dx
+                y = dy
             }
         }
-        var handled = false
-        stickAccumulator.forEach { (joystickType, value) ->
-            handled =
-                stickDpadSwap.onStick(
-                    descriptor,
-                    joystickType,
-                    value.first,
-                    value.second
-                ) ||
-                handled
+        for (axes in heldKeyAxes.values) {
+            for ((axis, direction) in axes) {
+                val component = GamepadHelper.getJoystickComponent(axis) ?: continue
+                if (component.joystickType != stick) continue
+                if (component.isVertical) y += direction else x += direction
+            }
         }
-        return handled
+        stickDpadSwap.onStick("", stick, x, y)
     }
 
     fun handleMotionEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            reset()
+            onDeviceRemoved(event.deviceId)
             return true
         }
         val device = event.device ?: return false
+        refreshProfile()
         val descriptor = device.descriptor
         updateStickDpadSwap(descriptor)
         val stickAccumulator = HashMap<Int, Pair<Float, Float>>()
@@ -294,7 +311,7 @@ class GamepadEventHandler(
         for (range in device.motionRanges) {
             val axis = range.axis
             val origValue = event.getAxisValue(axis)
-            var value = GamepadHelper.scaleAxis(device, axis, origValue)
+            val value = GamepadHelper.scaleAxis(device, axis, origValue)
             val activeDirection = when {
                 value > 0.1f -> 1
                 value < -0.1f -> -1
@@ -308,8 +325,17 @@ class GamepadEventHandler(
                 val axisPair = Pair(axis, dir)
                 val magnitude = if (dir == activeDirection) abs(value) else 0f
 
-                // Axis to Axis mappings
-                InputMappingManager.getOutAxesForAxis(axisPair).forEach { (outAxis, outDir) ->
+                val code = PadRules.axis(axis, dir)
+                if (router.maps(code)) {
+                    if (magnitude > 0.5f || magnitude < 0.35f) {
+                        router.input(event.deviceId, code, magnitude > 0.5f)
+                    }
+                    continue
+                }
+
+                val axes = InputMappingManager.getOutAxesForAxis(axisPair)
+                if (!routeAxis(axisPair, code, magnitude, event.deviceId, axes.isNotEmpty())) continue
+                axes.forEach { (outAxis, outDir) ->
                     val component = GamepadHelper.getJoystickComponent(outAxis) ?: return@forEach
                     val current =
                         stickAccumulator.getOrDefault(component.joystickType, Pair(0f, 0f))
@@ -320,34 +346,37 @@ class GamepadEventHandler(
                         Pair(contribution + current.first, current.second)
                     }
                 }
-
-                updateButtonsForAxisMovement(axisPair, magnitude, descriptor)
             }
         }
-        stickAccumulator.forEach { (outAxis, value) ->
-            stickDpadSwap.onStick(
-                device.descriptor,
-                outAxis,
-                value.first,
-                value.second
-            )
+        val previous = analogByDevice[event.deviceId]
+        if (stickAccumulator.isNotEmpty() || previous != null) {
+            stickAccumulator.values.removeAll { it.first == 0f && it.second == 0f }
+            if (stickAccumulator.isEmpty()) analogByDevice.remove(event.deviceId)
+            else analogByDevice[event.deviceId] = stickAccumulator
+            previous?.keys?.forEach { if (it !in stickAccumulator) publishStick(it) }
+            stickAccumulator.keys.forEach { publishStick(it) }
         }
-
         return true
     }
 
-    // resets the axis->button and button->axis state
     fun reset() {
-        heldAxisButtons.forEach {
-            handleOutButtonsRelease(InputMappingManager.getOutButtonsForAxis(it), "")
+        // Discard stale activity state without delivering releases to a replacement game.
+        val release = sessionActive()
+        router.reset(release)
+        if (release) {
+            activeHotkeys.values.flatten().distinct().forEach { handleHotkeyRelease(it) }
+            val sticks = mutableSetOf<Int>()
+            analogByDevice.values.forEach { sticks.addAll(it.keys) }
+            heldKeyAxes.values.forEach { axes ->
+                axes.mapNotNullTo(sticks) { GamepadHelper.getJoystickComponent(it.first)?.joystickType }
+            }
+            sticks.forEach { stickDpadSwap.onStick("", it, 0f, 0f) }
         }
-        handleOutButtonsRelease(currentlyPressedButtons.toList(), "")
-        currentlyPressedButtons.clear()
-        heldAxisButtons.clear()
-        if (heldKeyAxes.isNotEmpty()) {
-            sendAxisState("", heldKeyAxes.toList())
-        }
+        activeHotkeys.clear()
+        axisRoutes.clear()
+        heldInputs.clear()
         heldKeyAxes.clear()
-        stickDpadSwap.reset()
+        analogByDevice.clear()
+        stickDpadSwap.reset(release)
     }
 }

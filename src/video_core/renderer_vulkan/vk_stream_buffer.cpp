@@ -9,6 +9,7 @@
 #include <numeric>
 #include <utility>
 #include "common/gpu_fault.h"
+#include "video_core/perf_lab.h"
 #include <algorithm>
 #include <limits>
 #include "common/alignment.h"
@@ -168,6 +169,12 @@ void StreamBuffer::GrowTransfer(u32 required) {
                                                        required);
     LOG_INFO(Render_Vulkan, "[Compat1] {} transfer buffer grew from {} to {} bytes",
              BufferTypeName(type), stream_buffer_size, replacement->stream_buffer_size);
+#ifdef GP_PERFLAB
+    if (type == BufferType::Upload) {
+        LOG_INFO(Render_Vulkan, "[Memory1] grow old={} new={} overlapping={} bytes",
+                 memory_size, replacement->memory_size, memory_size + replacement->memory_size);
+    }
+#endif
     std::swap(buffer, replacement->buffer);
     std::swap(memory, replacement->memory);
     std::swap(mapped, replacement->mapped);
@@ -191,6 +198,10 @@ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
     // with another in-flight reservation, even on a fallback memory heap.
     const auto padded = [&] { return Common::AlignUp<u64>(size, instance.NonCoherentAtomSize()); };
     u64 bytes = is_coherent ? size : padded();
+#ifdef GP_PERFLAB
+    const bool growing = bytes > stream_buffer_size;
+    const u32 requested = size;
+#endif
     if (bytes > stream_buffer_size) [[unlikely]] {
         const u64 required = padded(); // the replacement heap may not be coherent
         if (type == BufferType::Stream || required > std::numeric_limits<u32>::max()) {
@@ -226,6 +237,20 @@ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
 
     const u64 mapped_upper_bound = u64{offset} + size;
     WaitPendingOperations(mapped_upper_bound);
+#ifdef GP_PERFLAB
+    if (type == BufferType::Upload) {
+        const u64 completed = scheduler.GetMasterSemaphore()->KnownGpuTick();
+        auto pending = VideoCore::PerfLab::PendingSpan(current_watches, current_watch_cursor,
+                                                       mapped_upper_bound, completed);
+        if (const auto count = invalidation_mark.value_or(0)) {
+            pending += VideoCore::PerfLab::PendingSpan(previous_watches, count,
+                                                       previous_watches[count - 1].upper_bound,
+                                                       completed);
+        }
+        VideoCore::PerfLab::stats.Upload(requested, mapped_upper_bound, stream_buffer_size,
+                                         invalidate, growing, pending);
+    }
+#endif
 
     return std::make_tuple(mapped + offset, offset, invalidate);
 }
@@ -433,7 +458,15 @@ void StreamBuffer::WaitPendingOperations(u64 requested_upper_bound) {
         ++wait_cursor;
     }
     if (required_tick && !scheduler.IsFree(required_tick)) {
+#ifdef GP_PERFLAB
+        const auto start = VideoCore::PerfLab::Clock::now();
+#endif
         scheduler.Wait(required_tick);
+#ifdef GP_PERFLAB
+        if (type == BufferType::Upload) {
+            VideoCore::PerfLab::stats.UploadWait(VideoCore::PerfLab::Clock::now() - start);
+        }
+#endif
     }
 }
 

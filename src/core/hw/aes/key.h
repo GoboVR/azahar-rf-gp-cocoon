@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <istream>
+#include <optional>
 #include <vector>
 #include "common/common_types.h"
 
@@ -84,6 +85,10 @@ std::istringstream GetKeysStream();
 
 void InitKeys(bool force = false);
 
+// NCCH requests may run concurrently during library scans, launches and installs.
+bool DeriveNCCHKeys(u8 method, const AESKey& primary_y, const AESKey& secondary_y,
+                    AESKey& primary, AESKey& secondary);
+
 void SetKeyX(std::size_t slot_id, const AESKey& key);
 void SetKeyY(std::size_t slot_id, const AESKey& key);
 void SetNormalKey(std::size_t slot_id, const AESKey& key);
@@ -92,7 +97,7 @@ bool IsKeyXAvailable(std::size_t slot_id);
 bool IsNormalKeyAvailable(std::size_t slot_id);
 AESKey GetNormalKey(std::size_t slot_id);
 
-void SelectCommonKeyIndex(u8 index);
+std::optional<AESKey> GetTicketCommonKey(u8 index);
 void SelectDlpNfcKeyYIndex(u8 index);
 
 bool NfcSecretsAvailable();

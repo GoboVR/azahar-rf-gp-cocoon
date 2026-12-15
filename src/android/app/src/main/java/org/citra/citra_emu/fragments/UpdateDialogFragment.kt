@@ -6,6 +6,10 @@ package org.citra.citra_emu.fragments
 
 import android.app.Dialog
 import android.content.DialogInterface
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import android.widget.Toast
 import android.graphics.Typeface
 import android.os.Bundle
 import android.text.SpannableStringBuilder
@@ -114,6 +118,23 @@ class UpdateDialogFragment : DialogFragment() {
     /** A release candidate's download is asked about first. */
     private fun onDownload() {
         val release = release ?: return
+        val context = requireContext()
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            MaterialAlertDialogBuilder(context)
+                .setMessage(R.string.update_permission_needed)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.update_open_settings) { _, _ ->
+                    try {
+                        startActivity(Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.fromParts("package", context.packageName, null)
+                        ))
+                    } catch (_: RuntimeException) {
+                        Toast.makeText(context, R.string.update_installer_unavailable, Toast.LENGTH_LONG).show()
+                    }
+                }.show()
+            return
+        }
         if (!release.candidate) {
             UpdateChecker.startDownload(requireContext(), release)
             return

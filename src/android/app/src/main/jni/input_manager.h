@@ -124,13 +124,13 @@ void Init();
 void Shutdown();
 
 /// Gets the gamepad button device factory.
-ButtonFactory* ButtonHandler();
+std::shared_ptr<ButtonFactory> ButtonHandler();
 
 /// Gets the gamepad analog device factory.
-AnalogFactory* AnalogHandler();
+std::shared_ptr<AnalogFactory> AnalogHandler();
 
 /// Gets the NDK Motion device factory.
-NDKMotionFactory* NDKMotionHandler();
+std::shared_ptr<NDKMotionFactory> NDKMotionHandler();
 
 std::string GenerateButtonParamPackage(int type);
 

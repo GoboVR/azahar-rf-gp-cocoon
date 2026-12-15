@@ -19,6 +19,9 @@
 
 namespace InputManager {
 
+// UI callbacks race startup and teardown on the emulation thread. Take a strong
+// reference under this lock, then dispatch without holding the publication lock.
+static std::mutex factory_mutex;
 static std::shared_ptr<ButtonFactory> button;
 static std::shared_ptr<AnalogFactory> analog;
 static std::shared_ptr<NDKMotionFactory> motion;
@@ -276,12 +279,14 @@ bool AnalogFactory::MoveJoystick(int analog_id, float x, float y) {
     return analog_list->ChangeJoystickStatus(analog_id, x, y);
 }
 
-ButtonFactory* ButtonHandler() {
-    return button.get();
+std::shared_ptr<ButtonFactory> ButtonHandler() {
+    std::lock_guard lock(factory_mutex);
+    return button;
 }
 
-AnalogFactory* AnalogHandler() {
-    return analog.get();
+std::shared_ptr<AnalogFactory> AnalogHandler() {
+    std::lock_guard lock(factory_mutex);
+    return analog;
 }
 
 std::string GenerateButtonParamPackage(int button) {
@@ -316,26 +321,34 @@ std::string GenerateAnalogParamPackage(int axis_id) {
     return param.Serialize();
 }
 
-NDKMotionFactory* NDKMotionHandler() {
-    return motion.get();
+std::shared_ptr<NDKMotionFactory> NDKMotionHandler() {
+    std::lock_guard lock(factory_mutex);
+    return motion;
 }
 
 void Init() {
-    button = std::make_shared<ButtonFactory>();
-    analog = std::make_shared<AnalogFactory>();
-    motion = std::make_shared<NDKMotionFactory>();
-    Input::RegisterFactory<Input::ButtonDevice>("gamepad", button);
-    Input::RegisterFactory<Input::AnalogDevice>("gamepad", analog);
-    Input::RegisterFactory<Input::MotionDevice>("motion_emu", motion);
+    auto new_button = std::make_shared<ButtonFactory>();
+    auto new_analog = std::make_shared<AnalogFactory>();
+    auto new_motion = std::make_shared<NDKMotionFactory>();
+    Input::RegisterFactory<Input::ButtonDevice>("gamepad", new_button);
+    Input::RegisterFactory<Input::AnalogDevice>("gamepad", new_analog);
+    Input::RegisterFactory<Input::MotionDevice>("motion_emu", new_motion);
+    std::lock_guard lock(factory_mutex);
+    button = std::move(new_button);
+    analog = std::move(new_analog);
+    motion = std::move(new_motion);
 }
 
 void Shutdown() {
+    {
+        std::lock_guard lock(factory_mutex);
+        button.reset();
+        analog.reset();
+        motion.reset();
+    }
     Input::UnregisterFactory<Input::ButtonDevice>("gamepad");
     Input::UnregisterFactory<Input::AnalogDevice>("gamepad");
     Input::UnregisterFactory<Input::MotionDevice>("motion_emu");
-    button.reset();
-    analog.reset();
-    motion.reset();
 }
 
 } // namespace InputManager

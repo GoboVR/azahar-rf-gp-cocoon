@@ -1,5 +1,19 @@
 # RF Plus 桌面回归测试
 
+## GP 1.1.0 Beta 14 崩溃反馈回归
+
+- 使用 JDK 17、Gradle 自带的 Kotlin 编译器和 kotlinx-serialization-json、core 依赖，将 CrashArchive.kt、CrashReport.kt、CrashArchiveTest.kt 和 CrashReportTest.kt 一起编译。分别运行 org.citra.citra_emu.utils.CrashArchiveTestKt 与 org.citra.citra_emu.utils.CrashReportTestKt。
+- 检查同游戏二次启动早退、旧版归档、可定位文件及顺序流的长日志、16 种以上错误、严重错误优先级、系统升级后的重试、损坏回执和归档轮换。测试不上传日志。
+- 进入 tools/gp-reports 后运行 node test.mjs，验证相同时间戳下的分页、按编号查询、版本分组、清理和限额。模拟测试使用本机内存数据库。
+- 设备检查使用独立测试目录。异常退出后核对摘要和构建号，取消后重新启动，确认不重复弹窗。线上验证使用虚构记录，验证完成后按同一编号删除并复查。
+
+## GP 1.1.0 Beta 14 手柄输入回归
+
+- 在仓库根目录运行 `python tools/rf-plus/tests/pad_host.py <Gradle 安装目录>`，用 JDK 17 和 Gradle 8.14.5 自带的 Kotlin 编译器验证多设备交错输入、锁定、连发、回调失效和配置导入。普通轴映射应通过“设备一按下、设备二回中、设备一松开”用例。两个设备同时按下同一个键时，最后一个松开才发送释放事件。
+- 同一命令会将实际的 `GamepadEventHandler` 和 `StickDpadSwap` 与模拟 Android 事件、记录输出的 JNI 替身一起编译。在普通和增强配置下分别检查菜单清理、热键修饰键顺序、设备断连、事件取消、双摇杆回中、方向键互换和旧会话隔离。实体手柄的驱动事件顺序仍需上机验证。
+- 运行 `python tools/rf-plus/tests/input_shutdown.py input_shutdown.cpp`，以 C++20 编译运行生成文件，启用断言和线程支持。测试从当前源码提取工厂访问和 JNI 手柄事件处理函数，使用模拟设备验证未初始化、停止、持有旧引用和并发重建。它不覆盖真实 Android 驱动行为。
+- 设备回归时，让同一个游戏同时启用锁定和连发，分别从热键和游戏菜单退出，再启动游戏。检查进程是否存活、新游戏是否仍有旧输入，并验证切后台、断开手柄和两只手柄交错操作。
+
 ## GP 1.0.3 · Android ARM64
 
 - 在仓库根目录运行 `python tools/rf-plus/tests/bundled_mods.py mods.cpp`，用 C++20 编译运行生成的文件，保留断言。测试从当前源码提取 MOD 匹配函数，用实际配置检查扩展头优先级、解压代码摘要匹配、变体和拒绝条件。
@@ -193,3 +207,10 @@ gpu21.exe
 cache21 使用真实 Zstd 和 XXH3，文件系统和工作队列由测试代码模拟。测试覆盖中途短读、缓存损坏、短写、同步或重命名失败、备份回滚与恢复、跨读取窗口的替换和后续追加。文件写入调用次数为集中排队时的模拟值。gpu21 使用模拟时序、容器和驱动返回值测试纹理回收、并发申请、低内存回退和已有内存块的复用。测试没有连接 Android 掌机。
 
 当前结果来自桌面模拟测试。实机对照建议固定设备、驱动、倍率和测试场景，分别记录首次进入、再次进入及切后台恢复后的帧耗时与峰值内存。
+
+## GP 1.1.0 Beta15 回归
+
+- 从仓库根目录运行 `python tools/rf-plus/tests/pad_host.py <Gradle安装目录>`。快捷键测试用记录调用的 JNI 替身，检查跨设备按键、同一按键与摇杆方向共用、修饰键提前松开和拔出设备。不会写入实际存档。
+- 运行 `python tools/rf-plus/tests/driver_cache_header.py header_check.cpp`，使用 C++20 编译生成文件并加入 `externals/vulkan-headers/include` 头文件目录。运行测试程序，校验预读和完整载荷的长度边界。无需连接 GPU。
+- 运行 Kotlin 的 `CrashReportTest.kt`，并在 `tools/gp-reports` 下执行 `node test.mjs`，覆盖两端的倍率格式及无效值。
+- `python tools/rf-plus/tests/font_host.py <Gradle安装目录>` 在临时目录模拟 NAND 字库，覆盖固定地区、自动回退、文件损坏以及切换游戏和数据目录。此测试替代 Android 文件接口与原生校验，不检查实际字形。

@@ -13,9 +13,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -44,7 +41,7 @@ import org.citra.citra_emu.utils.Log
  */
 object UpdateChecker {
     private const val TAG = "[UpdateChecker]"
-    private const val TIMEOUT_MS = 15_000
+    private val transport by lazy { GpTransport(installedVersion) }
 
     /** Where the download of a release's APK is. */
     sealed interface Download {
@@ -92,11 +89,15 @@ object UpdateChecker {
         if (!BuildUtil.supportsGpUpdates || !_checking.compareAndSet(false, true)) return null
         try {
             val includeCandidates = candidatesWanted
-            return withContext(Dispatchers.IO) {
-                GpReleases.latest(
-                    read(GpReleases.API), installedVersion, BuildUtil.isGpStandalone, includeCandidates
-                )
-            }.also { _available.value = it }
+            val result = withContext(Dispatchers.IO) {
+                transport.check(BuildUtil.isGpStandalone, includeCandidates)
+            }
+            if (includeCandidates != candidatesWanted) throw ChannelChanged()
+            _available.value = result
+            return result
+        } catch (e: Exception) {
+            _available.value = null
+            throw e
         } finally {
             _checking.value = false
         }
@@ -104,7 +105,7 @@ object UpdateChecker {
 
     /**
      * The check as the games list opens: once a process, quietly (a failure is only logged).
-     * Leftover downloads go first. The release found, or null.
+     * Keep recent partial downloads for the next user-initiated attempt.
      */
     suspend fun checkAtStart(context: Context): GpRelease? {
         if (!startChecked.compareAndSet(false, true)) {
@@ -112,7 +113,12 @@ object UpdateChecker {
         }
         return try {
             if (downloadJob?.isActive != true) {
-                withContext(Dispatchers.IO) { File(context.cacheDir, "updates").deleteRecursively() }
+                withContext(Dispatchers.IO) {
+                    val expiry = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
+                    File(context.cacheDir, "updates").listFiles()?.forEach {
+                        if (it.isFile && it.lastModified() < expiry) it.delete()
+                    }
+                }
             }
             check()
         } catch (e: CancellationException) {
@@ -137,17 +143,29 @@ object UpdateChecker {
         _download.value = Download.Running(0, release.apkSize)
         downloadJob = scope.launch {
             try {
-                val apk = fetch(appContext, release) { done, total ->
-                    _download.value = Download.Running(done, total)
+                withContext(Dispatchers.IO) {
+                    val apk = transport.fetch(File(appContext.cacheDir, "updates"), release) { done, total ->
+                        _download.value = Download.Running(done, total)
+                    }
+                    try {
+                        verify(appContext, apk, release.name)
+                        withContext(Dispatchers.Main.immediate) {
+                            if (release != available.value || (release.candidate && !candidatesWanted)) {
+                                throw ChannelChanged()
+                            }
+                        }
+                        install(appContext, apk)
+                    } finally {
+                        apk.delete()
+                    }
                 }
-                install(appContext, apk)
                 _download.value = Download.HandedOver
             } catch (e: CancellationException) {
                 _download.value = Download.Idle
                 throw e
             } catch (e: Exception) {
                 Log.warning("$TAG The update to ${release.name} failed: $e")
-                _download.value = Download.Failed(e.message ?: e.javaClass.simpleName)
+                _download.value = Download.Failed(errorText(appContext, e))
             }
         }
     }
@@ -163,91 +181,16 @@ object UpdateChecker {
         }
     }
 
-    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+    private class ChannelChanged : IOException()
 
-    private fun open(url: String): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = TIMEOUT_MS
-            readTimeout = TIMEOUT_MS
-            instanceFollowRedirects = true // a release's file redirects to GitHub's file host
-            setRequestProperty("User-Agent", "Azahar-RF-GP/$installedVersion (Android)")
-        }
-
-    private fun read(url: String): String {
-        val connection = open(url)
-        connection.setRequestProperty("Accept", "application/vnd.github+json")
-        try {
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IOException("GitHub answered ${connection.responseCode}")
-            }
-            return connection.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    /**
-     * The release's APK, downloaded into the cache and checked: the file GitHub tells of, this
-     * app's package, signed as this app is, and a later build than this one. Cancelled with its
-     * coroutine.
-     */
-    private suspend fun fetch(
-        context: Context,
-        release: GpRelease,
-        progress: (Long, Long) -> Unit
-    ): File = withContext(Dispatchers.IO) {
-        val directory = File(context.cacheDir, "updates").apply {
-            deleteRecursively()
-            mkdirs()
-        }
-        val apk = File(directory, "update.apk")
-        val part = File(directory, "update.apk.part")
-        val digest = MessageDigest.getInstance("SHA-256")
-        val connection = open(release.apkUrl)
-        try {
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IOException("the download answered ${connection.responseCode}")
-            }
-            val total = release.apkSize
-            var done = 0L
-            var told = 0L
-            connection.inputStream.use { input ->
-                part.outputStream().use { output ->
-                    val buffer = ByteArray(1 shl 16)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val count = input.read(buffer)
-                        if (count < 0) {
-                            break
-                        }
-                        if (count > total - done) {
-                            throw IOException(context.getString(R.string.update_error_other_file))
-                        }
-                        output.write(buffer, 0, count)
-                        digest.update(buffer, 0, count)
-                        done += count
-                        if (done - told >= (1 shl 19)) {
-                            told = done
-                            progress(done, total)
-                        }
-                    }
-                }
-            }
-            if (done != total) {
-                throw IOException("the download stopped at $done of $total bytes")
-            }
-            progress(done, total)
-        } finally {
-            connection.disconnect()
-        }
-        if (digest.digest().toHex() != release.apkSha256) {
-            throw IOException(context.getString(R.string.update_error_other_file))
-        }
-        if (!part.renameTo(apk)) {
-            throw IOException("the download could not be kept")
-        }
-        verify(context, apk, release.name)
-        apk
+    fun errorText(context: Context, error: Exception): String = when (error) {
+        is ChannelChanged -> context.getString(R.string.update_check_again)
+        is GpTransport.RateLimited -> context.getString(R.string.update_rate_limited)
+        is GpTransport.WrongFile -> context.getString(R.string.update_error_other_file)
+        is GpReleases.InvalidRelease -> context.getString(R.string.update_invalid_metadata)
+        is java.net.SocketTimeoutException, is java.net.UnknownHostException,
+        is java.net.ConnectException -> context.getString(R.string.update_network_error)
+        else -> error.message ?: error.javaClass.simpleName
     }
 
     @Suppress("DEPRECATION")

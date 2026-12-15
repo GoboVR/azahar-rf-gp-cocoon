@@ -37,6 +37,14 @@
 #include "video_core/host_shaders/vulkan_cursor_vert.h"
 
 #include <vk_mem_alloc.h>
+#ifdef GP_PERFLAB
+#include "common/logging/backend.h"
+#include "video_core/perf_lab.h"
+#include "video_core/renderer_vulkan/vk_image_memory.h"
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+#endif
 #if defined(__APPLE__) && !defined(HAVE_LIBRETRO)
 #include "common/apple_utils.h"
 #endif
@@ -338,6 +346,60 @@ static bool IsLowRefreshRate() {
 }
 } // Anonymous namespace
 
+#ifdef GP_PERFLAB
+namespace {
+// No per-frame file I/O. Linux RSS includes shared pages and can overlap GPU allocations.
+std::int64_t ResidentBytes() {
+#if defined(__linux__)
+    if (auto* file = std::fopen("/proc/self/statm", "r")) {
+        long long pages{};
+        const int read = std::fscanf(file, "%*s %lld", &pages);
+        std::fclose(file);
+        const long page_size = sysconf(_SC_PAGESIZE);
+        if (read == 1 && page_size > 0)
+            return pages * page_size;
+    }
+#endif
+    return -1;
+}
+
+void ReportPerfLab(const Instance& instance, bool finish = false) {
+    VideoCore::PerfLab::Window w;
+    if (!VideoCore::PerfLab::stats.Sample(w, finish))
+        return;
+    VkDeviceSize pool_used{}, pool_reserved{}, vma_used{}, vma_reserved{};
+    if (auto* pool = instance.Images())
+        pool->SampleBlocks(pool_used, pool_reserved);
+    VmaBudget heaps[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(instance.GetAllocator(), heaps);
+    for (const auto& heap : heaps) {
+        vma_used += heap.statistics.allocationBytes;
+        vma_reserved += heap.statistics.blockBytes;
+    }
+    std::string frames;
+    for (size_t i = 0; i < w.size; ++i) {
+        if (i)
+            frames += ',';
+        frames += std::to_string(w.frames[i]);
+    }
+    const auto timing = [](const VideoCore::PerfLab::Timing& t) {
+        return fmt::format("{},{},{}", t.calls, t.sum, t.longest);
+    };
+    LOG_INFO(Render_Vulkan,
+             "[PerfLab2] seq={} us={} end={} rss={} pool={},{} vma={},{} fs={},{} pl={},{} "
+             "fast={} glsl={} module={} frag={} pipe={} wait={} drop={} n={} "
+             "last={} pending={} upload={},{},{},{},{},{},{},{},{} frames={}",
+             w.index, w.elapsed_us, static_cast<int>(finish), ResidentBytes(), pool_used,
+             pool_reserved, vma_used, vma_reserved, w.fs_hit, w.fs_miss, w.pl_hit, w.pl_miss,
+             w.pl_fast, timing(w.glsl), timing(w.module), timing(w.fragment), timing(w.pipeline),
+             timing(w.wait), w.dropped, w.size, w.last_frame, w.upload_pending, w.upload_calls,
+             w.upload_bytes,
+             w.upload_max, w.upload_end, w.upload_capacity, w.wraps, w.grows, w.upload_waits,
+             w.upload_wait_us, frames.empty() ? "-" : frames);
+}
+} // namespace
+#endif
+
 RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
                                Frontend::EmuWindow& window, Frontend::EmuWindow* secondary_window)
     : RendererBase{system, window, secondary_window}, memory{system.Memory()}, pica{pica_},
@@ -358,6 +420,9 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
                                          main_present_window.ImageCount()},
       present_heap{instance, scheduler.GetMasterSemaphore(), PRESENT_BINDINGS, 32},
       draw_meter{instance} {
+#ifdef GP_PERFLAB
+    VideoCore::PerfLab::stats.Begin();
+#endif
     CompileShaders();
     BuildLayouts();
     BuildPipelines();
@@ -372,6 +437,11 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
 }
 
 RendererVulkan::~RendererVulkan() {
+#ifdef GP_PERFLAB
+    ReportPerfLab(instance, true);
+    // Android can stop the process before the log writer's periodic flush.
+    Common::Log::Flush();
+#endif
     system.frame_limiter.SetPacingScale(1.0);
 
     vk::Device device = instance.GetDevice();
@@ -1116,8 +1186,7 @@ void RendererVulkan::ConfigureFramebufferTexture(TextureInfo& texture,
     VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
                                      &unsafe_image, &texture.allocation, nullptr);
     if (result != VK_SUCCESS) [[unlikely]] {
-        LOG_CRITICAL(Render_Vulkan, "Failed allocating texture with error {}", result);
-        UNREACHABLE();
+        GpuFault::FailDriver("display texture", static_cast<int>(result));
     }
     texture.image = vk::Image{unsafe_image};
 
@@ -2025,6 +2094,9 @@ void RendererVulkan::Compose() {
     system.perf_stats->EndSwap();
     rasterizer.TickFrame();
     ReportGpuTime();
+#ifdef GP_PERFLAB
+    ReportPerfLab(instance);
+#endif
 }
 
 namespace {
@@ -2349,8 +2421,14 @@ void RendererVulkan::RenderScreenshotWithStagingCopy() {
     VkResult result = vmaCreateBuffer(instance.GetAllocator(), &unsafe_buffer_info,
                                       &alloc_create_info, &unsafe_buffer, &allocation, &alloc_info);
     if (result != VK_SUCCESS) [[unlikely]] {
-        LOG_CRITICAL(Render_Vulkan, "Failed allocating texture with error {}", result);
-        UNREACHABLE();
+        if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) {
+            GpuFault::FailDriver("screenshot staging", static_cast<int>(result));
+        }
+        // The screenshot API has only an orientation callback. Complete it with
+        // a cleared frame rather than exposing uninitialised pixels or hanging RPC.
+        LOG_ERROR(Render_Vulkan, "Screenshot staging allocation failed: {}", result);
+        std::memset(settings.screenshot_bits, 0, staging_buffer_info.size);
+        return;
     }
 
     vk::Buffer staging_buffer{unsafe_buffer};

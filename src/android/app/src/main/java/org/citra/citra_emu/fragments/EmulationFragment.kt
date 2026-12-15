@@ -17,6 +17,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.system.Os
+import android.system.OsConstants
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.text.Editable
@@ -54,7 +56,10 @@ import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.slider.Slider
 import java.io.File
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.EmulationNavigationDirections
@@ -99,6 +104,9 @@ class EmulationFragment :
 
     private lateinit var emulationState: EmulationState
     private var perfStatsUpdater: Runnable? = null
+    private var memorySample: Job? = null
+    private var residentMiB: Long? = null
+    private var availableMiB: Long? = null
     private var hitchOverlayUpdater: Runnable? = null
 
     private val emulationActivity: EmulationActivity
@@ -122,6 +130,25 @@ class EmulationFragment :
     private var gameFd: Int? = null
 
     private var pendingStartupLoadNotice: Boolean = false
+    private var bezel: org.citra.citra_emu.overlay.GameBezel? = null
+    private var pendingBezel: String? = null
+    private val bezelPicker = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val request = pendingBezel
+        pendingBezel = null
+        if (request != null && uri != null) bezel?.importFile(request, uri)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("gp_bezel_request", pendingBezel)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        view?.post { bezel?.refresh() }
+    }
 
     override fun onAttach(context: Context) {
         super.onAttach(context)
@@ -135,6 +162,7 @@ class EmulationFragment :
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingBezel = savedInstanceState?.getString("gp_bezel_request")
 
         // The game should have already been resolved and parsed by the Game Activity and stored in
         // the companion object, but otherwise parse it again
@@ -220,6 +248,13 @@ class EmulationFragment :
             pendingStartupLoadNotice = false
             scheduleBundledModNoticeCheck()
         }
+        if (::game.isInitialized) {
+            bezel = org.citra.citra_emu.overlay.GameBezel(this, binding.gpBezel, game) { request ->
+                pendingBezel = request
+                val type = if (request.substringAfter('|').startsWith("ini:")) "*/*" else "image/png"
+                bezelPicker.launch(arrayOf(type))
+            }
+        }
         binding.surfaceEmulation.holder.addCallback(this)
         binding.doneControlConfig.setOnClickListener {
             binding.doneControlConfig.visibility = View.GONE
@@ -250,6 +285,7 @@ class EmulationFragment :
             }
 
             override fun onDrawerOpened(drawerView: View) {
+                emulationActivity.releaseGamepadInputs()
                 binding.drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED)
                 binding.surfaceInputOverlay.isClickable = false
                 binding.surfaceInputOverlay.isFocusable = false
@@ -329,6 +365,11 @@ class EmulationFragment :
 
                 R.id.menu_emulation_savestates -> {
                     showSavestateMenu()
+                    true
+                }
+
+                R.id.menu_gp_bezel -> {
+                    bezel?.show()
                     true
                 }
 
@@ -521,6 +562,7 @@ class EmulationFragment :
                 repeatOnLifecycle(Lifecycle.State.CREATED) {
                     emulationViewModel.emulationStarted.collectLatest { started ->
                         if (started) {
+                            bezel?.refresh()
                             ViewUtils.hideView(binding.loadingIndicator)
                             ViewUtils.showView(binding.surfaceInputOverlay)
                             binding.inGameMenu.menu.findItem(R.id.menu_emulation_savestates)
@@ -559,6 +601,7 @@ class EmulationFragment :
     override fun onResume() {
         super.onResume()
         if (!::emulationState.isInitialized) return
+        bezel?.refresh()
         if (NativeLibrary.isRunning()) {
             emulationState.unpause()
 
@@ -592,8 +635,12 @@ class EmulationFragment :
     }
 
     override fun onDestroyView() {
+        bezel?.close()
+        bezel = null
         perfStatsUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
         perfStatsUpdater = null
+        memorySample?.cancel()
+        memorySample = null
         hitchOverlayUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
         hitchOverlayUpdater = null
         super.onDestroyView()
@@ -1600,7 +1647,38 @@ class EmulationFragment :
         binding.surfaceInputOverlay.resetButtonPlacement()
     }
 
+    private fun sampleMemory(process: Boolean, available: Boolean) {
+        if ((!process && !available) || memorySample?.isActive == true) return
+        val app = context?.applicationContext ?: return
+        memorySample = viewLifecycleOwner.lifecycleScope.launch {
+            val sample = withContext(Dispatchers.IO) {
+                val rss = if (process) runCatching {
+                    val pageSize = Os.sysconf(OsConstants._SC_PAGESIZE)
+                    val pages = File("/proc/self/statm").bufferedReader().use {
+                        it.readLine()?.trim()?.split(Regex("\\s+"), limit = 3)
+                            ?.getOrNull(1)?.toLongOrNull()
+                    }
+                    if (pages != null && pages >= 0 && pageSize > 0) {
+                        Math.multiplyExact(pages, pageSize) / 1_048_576L
+                    } else null
+                }.getOrNull() else null
+                val free = if (available) runCatching {
+                    val info = ActivityManager.MemoryInfo()
+                    (app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(info)
+                    info.availMem / 1_048_576L
+                }.getOrNull() else null
+                rss to free
+            }
+            residentMiB = sample.first
+            availableMiB = sample.second
+        }
+    }
+
     fun updateShowPerformanceOverlay() {
+        memorySample?.cancel()
+        memorySample = null
+        residentMiB = null
+        availableMiB = null
         if (perfStatsUpdater != null) {
             perfStatsUpdateHandler.removeCallbacks(perfStatsUpdater!!)
         }
@@ -1650,25 +1728,16 @@ class EmulationFragment :
                         )
                     }
 
-                    if (activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_APP_RAM_USAGE)) {
+                    val process = activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_APP_RAM_USAGE)
+                    val available = activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_AVAILABLE_RAM)
+                    sampleMemory(process, available)
+                    if (process) {
                         if (sb.isNotEmpty()) sb.append(dividerString)
-                        val appRamUsage =
-                            File("/proc/self/statm").readLines()[0].split(' ')[1].toLong() * 4096 /
-                                1000000
-                        sb.append("Process\u00A0RAM:\u00A0$appRamUsage\u00A0MB")
+                        sb.append("Process\u00A0RAM:\u00A0${residentMiB ?: "—"}\u00A0MiB")
                     }
-
-                    if (activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_AVAILABLE_RAM)) {
+                    if (available) {
                         if (sb.isNotEmpty()) sb.append(dividerString)
-                        context?.let { ctx ->
-                            val activityManager =
-                                ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                            val memInfo = ActivityManager.MemoryInfo()
-                            activityManager.getMemoryInfo(memInfo)
-                            val megabyteBytes = 1048576L
-                            val availableRam = memInfo.availMem / megabyteBytes
-                            sb.append("Available\u00A0RAM:\u00A0$availableRam\u00A0MB")
-                        }
+                        sb.append("Available\u00A0RAM:\u00A0${availableMiB ?: "—"}\u00A0MiB")
                     }
 
                     if (activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_BATTERY_TEMP)) {
@@ -1808,6 +1877,7 @@ class EmulationFragment :
     private fun setInsets() {
         if (!activeSettings.get(BooleanSetting.EXPAND_TO_CUTOUT_AREA)) {
             ViewCompat.setOnApplyWindowInsetsListener(binding.surfaceEmulation, applyCutoutInsets)
+            ViewCompat.setOnApplyWindowInsetsListener(binding.gpBezel, applyCutoutInsets)
         }
         ViewCompat.setOnApplyWindowInsetsListener(binding.surfaceInputOverlay, applyCutoutInsets)
         ViewCompat.setOnApplyWindowInsetsListener(binding.statsOverlay, applyCutoutInsets)
