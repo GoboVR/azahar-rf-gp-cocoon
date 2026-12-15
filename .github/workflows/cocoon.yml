@@ -1,0 +1,301 @@
+name: cocoon
+
+# One run makes one release of Azahar-RF-GP with the Cocoon changes:
+#
+#   1. sync     merges new commits of BaruaBee/Azahar-RF-GP into `performance`, runs
+#               cocoon-apply.py again and pushes the result. A conflict opens an issue and stops
+#               the run; nothing is pushed.
+#   2. build    builds the vanilla APK for arm64, signed with the repository's key, and names it
+#               the way the in-app updater expects.
+#   3. publish  translates the upstream release notes to English with DeepL, adds the AI warning
+#               and makes a release tagged gp-v<version>, with the APK and a SHA256SUMS file.
+#
+# The workflow needs these repository secrets (Settings -> Secrets and variables -> Actions):
+#   ANDROID_KEYSTORE_B64   base64 of the keystore (JKS or PKCS#12)
+#   ANDROID_KEY_ALIAS      the key alias inside it
+#   ANDROID_KEYSTORE_PASS  the password of the keystore and of the key
+#   DEEPL_API_KEY          DeepL API key; without it the release goes out untranslated
+#
+# It runs every 6 hours, on a push to `performance`, and by hand from the Actions page.
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [performance]
+    paths:
+      - 'cocoon/**'
+      - 'src/**'
+      - '.github/workflows/cocoon.yml'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: cocoon
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: BaruaBee/Azahar-RF-GP
+  UPSTREAM_BRANCH: performance
+  TARGET_BRANCH: performance
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      new: ${{ steps.merge.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: performance
+          fetch-depth: 0
+
+      - name: Merge the upstream commits and apply the cocoon changes
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "cocoon ci"
+          git config user.email "cocoon-ci@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          merged=0
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "Upstream has nothing new since $(git rev-parse --short HEAD)."
+          else
+            echo "Upstream commits to merge:"
+            git log --oneline "HEAD..upstream/${UPSTREAM_BRANCH}" | head -40
+            if ! git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
+              git diff --name-only --diff-filter=U | tee conflicts.txt
+              git merge --abort
+              body="$(printf 'The automatic merge of %s %s conflicted in:\n\n```\n%s\n```\n\nFix the merge by hand on `%s`, run `python3 cocoon/cocoon-apply.py`, commit, then start the `cocoon` workflow again.' "$UPSTREAM" "$UPSTREAM_BRANCH" "$(cat conflicts.txt)" "$TARGET_BRANCH")"
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream merge needs a manual fix" --body "$body" || true
+              echo "The merge conflicts, so nothing was pushed."
+              exit 2
+            fi
+            merged=1
+          fi
+          if ! python3 cocoon/cocoon-apply.py; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "cocoon-apply.py failed after the upstream merge" --body "Run python3 cocoon/cocoon-apply.py on ${TARGET_BRANCH}, fix what it reports, then run the workflow again." || true
+            exit 3
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "Apply the cocoon changes"
+          fi
+          if [ "$(git rev-list --count "origin/${TARGET_BRANCH}..HEAD")" != "0" ]; then
+            git push origin "HEAD:${TARGET_BRANCH}"
+            echo new=true >> "$GITHUB_OUTPUT"
+            echo "Pushed $(git rev-parse --short HEAD) to ${TARGET_BRANCH}."
+          else
+            echo new=false >> "$GITHUB_OUTPUT"
+            echo "Nothing changed."
+          fi
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.new == 'true' || github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      apk: ${{ steps.ver.outputs.apk }}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+      TARGET: vanilla
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: performance
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Pick the version
+        id: ver
+        run: |
+          set -euo pipefail
+          version="$(python3 cocoon/version.py)"
+          echo "Version ${version} (upstream base $(cat cocoon/upstream-version.txt))"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "apk=Azahar-RF-GP-${version}-arm64.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Set up cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-android-cocoon-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-android-cocoon-
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y ccache apksigner
+          echo "y" | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "cmake;3.30.3"
+
+      - name: Build the APK
+        run: JAVA_HOME=$JAVA_HOME_17_X64 ./.ci/android.sh
+        env:
+          COCOON_VERSION: ${{ steps.ver.outputs.version }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+
+      - name: Check and name the APK
+        env:
+          APK: ${{ steps.ver.outputs.apk }}
+        run: |
+          set -euo pipefail
+          built="$(ls src/android/app/build/outputs/apk/vanilla/release/*.apk | head -1)"
+          mkdir -p dist
+          cp "$built" "dist/${APK}"
+          apksigner verify --print-certs "dist/${APK}" | head -20
+          (cd dist && sha256sum "${APK}" > SHA256SUMS)
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: performance
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: dist
+
+      - name: Read the upstream notes
+        run: |
+          set -euo pipefail
+          base="$(cat cocoon/upstream-version.txt)"
+          gh release view "gp-v${base}" --repo "$UPSTREAM" --json body --jq .body > upstream-notes.md || true
+          if [ ! -s upstream-notes.md ]; then
+            echo "No upstream release body for gp-v${base}."
+            : > upstream-notes.md
+          fi
+          wc -c upstream-notes.md
+
+      - name: Translate the notes to English
+        id: tr
+        env:
+          DEEPL_API_KEY: ${{ secrets.DEEPL_API_KEY }}
+        run: |
+          if python3 cocoon/translate.py upstream-notes.md english-notes.md; then
+            echo ok=1 >> "$GITHUB_OUTPUT"
+          else
+            echo "The translation did not run; the release will say so."
+            echo ok=0 >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write the release body
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          APK: ${{ needs.build.outputs.apk }}
+          TRANSLATED: ${{ steps.tr.outputs.ok }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+
+          version = os.environ["VERSION"]
+          apk = os.environ["APK"]
+          base = pathlib.Path("cocoon/upstream-version.txt").read_text().strip()
+          translated = os.environ.get("TRANSLATED") == "1"
+          original = pathlib.Path("upstream-notes.md").read_text(encoding="utf-8").strip()
+          english = pathlib.Path("english-notes.md").read_text(encoding="utf-8").strip() if translated else ""
+          checksums = pathlib.Path("dist/SHA256SUMS").read_text().strip()
+
+          out = []
+          out.append("> [!WARNING]")
+          out.append(
+              "> **AI-assisted.** This fork was set up by an AI coding assistant and only lightly "
+              "reviewed by a human. Its code is BaruaBee's Azahar-RF-GP with a few changes that "
+              "an automated script applies (package name, version name, update repository). "
+              "The release notes below are translated by machine (DeepL) and may be wrong. "
+              "Read the diff before you install an update."
+          )
+          out.append("")
+          out.append(f"# Azahar RF-GP Cocoon {version}")
+          out.append("")
+          out.append(f"Based on [Azahar-RF-GP](https://github.com/BaruaBee/Azahar-RF-GP) `gp-v{base}` "
+                     "(branch `performance`), with the Cocoon changes of this repository.")
+          out.append("")
+          out.append("## What this build changes against upstream")
+          out.append("")
+          out.append("- **Package name `org.azahar_emu.azahar`**, Azahar's own id, so Cocoon shows this "
+                     "app as **Azahar (New)** and can start games with it. Azahar must be uninstalled "
+                     "first, because the signing keys differ.")
+          out.append("- **The in-app updater looks at this repository**, not at Azahar-RF-GP. "
+                     "Updates come from the releases on this page.")
+          out.append("- Everything else is Azahar-RF-GP.")
+          out.append("")
+          out.append(f"**File:** `{apk}`")
+          out.append("")
+          out.append("```")
+          out.append(checksums)
+          out.append("```")
+          out.append("")
+          out.append("## English release notes (machine translation)")
+          out.append("")
+          if translated:
+              out.append("> [!CAUTION]")
+              out.append("> **Translated by machine (DeepL).** The text below is an automatic English "
+                         "translation of the Chinese notes from Azahar-RF-GP. It can be wrong or "
+                         "imprecise. The original follows and is the reference.")
+              out.append("")
+              out.append(english if english else "_The upstream release has no notes._")
+          else:
+              out.append("> [!NOTE]")
+              out.append("> The DeepL translation did not run for this release (no key, or the "
+                         "service failed). Only the original Chinese notes are included below.")
+          out.append("")
+          out.append("## Original upstream notes (Chinese)")
+          out.append("")
+          out.append(original if original else "_The upstream release has no notes._")
+          out.append("")
+          out.append("---")
+          out.append("Azahar RF-GP Cocoon is a personal, unofficial fork. It is not affiliated with "
+                     "BaruaBee, rfandango, the Azahar project or Nintendo. Licensed under GPLv3.")
+          out.append("")
+
+          pathlib.Path("notes.md").write_text("\n".join(out), encoding="utf-8")
+          print("notes.md written,", len(out), "lines")
+          PY
+
+      - name: Make the tag and the release
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          APK: ${{ needs.build.outputs.apk }}
+        run: |
+          set -euo pipefail
+          tag="gp-v${VERSION}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; nothing to do."
+            exit 0
+          fi
+          git tag "$tag"
+          git push origin "$tag"
+          gh release create "$tag" "dist/${APK}" "dist/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Azahar RF-GP Cocoon ${VERSION}" \
+            --notes-file notes.md
