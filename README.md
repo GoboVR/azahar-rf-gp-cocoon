@@ -3,7 +3,7 @@
 ![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)
 ![Platform: Android](https://img.shields.io/badge/platform-Android-green)
 ![AI-assisted: Codebuff](https://img.shields.io/badge/AI--assisted-Codebuff-blue)
-![Last commit](https://img.shields.io/github/last-commit/GoboVR/azahar-rf-plus-cocoon)
+![Last commit](https://img.shields.io/github/last-commit/GoboVR/azahar-rf-gp-cocoon)
 
 > [!WARNING]
 > **AI-assisted.** This fork was set up by an AI coding assistant and only lightly reviewed by a human.
