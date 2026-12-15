@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 the azahar-rf-plus-cocoon contributors
+# Copyright 2026 the azahar-rf-gp-cocoon contributors
 # Licensed under GPLv3 or any later version.
 
 """Prints the version of the next release, and nothing else.
