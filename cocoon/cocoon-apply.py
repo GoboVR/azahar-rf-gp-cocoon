@@ -24,7 +24,7 @@ It makes these changes:
                         matches the code.
   5. README.md   copied from cocoon/README.md, which upstream never touches, so it cannot
                         conflict during a merge. The upstream workflows are removed: their jobs
-                        belong to the upstream repository. .github/workflows/cocoon.yml stays.
+                        belong to the upstream repository. .github/workflows/cocoon-sync.yml stays.
   6. cocoon/upstream-version.txt   the version number that GP's build.gradle.kts carries, so the
                         release workflow knows which upstream version this tree is.
 """
@@ -162,7 +162,7 @@ def copy_overlay() -> None:
     if not workflows.is_dir():
         fail(".github/workflows is missing")
     for path in sorted(workflows.iterdir()):
-        if path.name == "cocoon.yml":
+        if path.name == "cocoon-sync.yml":
             continue
         if path.is_dir():
             shutil.rmtree(path)
