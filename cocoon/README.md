@@ -79,7 +79,7 @@ uninstall does not delete it. Move it like this:
    installed.
 4. **Install this APK** from [Releases](../../releases).
 5. **Pick the same user folder** on first start. Saves, system files, installed titles, per-game settings
-   and shaders come back.
+   and shaders come back from the user folder.
 
 What you keep from Azahar Plus: the system file download page (with the region choice) and the extra file
 formats (`.z3ds`, `.cci`, `.cxi`, `.3dsx`, `.cia`/`.zcia` install). What this build does not have:
@@ -108,7 +108,7 @@ and keeps the Chinese text.
 
 ### How the updates get here
 
-One workflow (`.github/workflows/cocoon.yml`) runs every 6 hours, on a push to `performance`, and by hand. It:
+One workflow (`.github/workflows/cocoon-sync.yml`) runs every 15 minutes, on a push to `performance`, and by hand. It:
 
 1. **Syncs:** merges new commits of `BaruaBee/Azahar-RF-GP` (branch `performance`) into this repository
    and applies the Cocoon changes again. If the merge conflicts, it opens an issue and stops; nothing is

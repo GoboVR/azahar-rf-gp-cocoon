@@ -108,7 +108,7 @@ and keeps the Chinese text.
 
 ### How the updates get here
 
-One workflow (`.github/workflows/cocoon.yml`) runs every 6 hours, on a push to `performance`, and by hand. It:
+One workflow (`.github/workflows/cocoon-sync.yml`) runs every 15 minutes, on a push to `performance`, and by hand. It:
 
 1. **Syncs:** merges new commits of `BaruaBee/Azahar-RF-GP` (branch `performance`) into this repository
    and applies the Cocoon changes again. If the merge conflicts, it opens an issue and stops; nothing is
