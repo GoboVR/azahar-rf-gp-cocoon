@@ -1,0 +1,31 @@
+name: deepl-check
+
+# Temporary check: calls DeepL with the repository key and prints only the HTTP status
+# and the translated text. Delete this file after the check.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call DeepL with the repository key
+        env:
+          DEEPL_API_KEY: ${{ secrets.DEEPL_API_KEY }}
+        run: |
+          set -u
+          if [ -z "${DEEPL_API_KEY:-}" ]; then echo "NO_KEY: the secret is empty or missing"; exit 1; fi
+          case "$DEEPL_API_KEY" in
+            *:fx) HOST=api-free.deepl.com ;;
+            *)    HOST=api.deepl.com ;;
+          esac
+          echo "host: $HOST"
+          code=$(curl -s -o body.json -w '%{http_code}' -X POST "https://$HOST/v2/translate" \
+            -H "Authorization: DeepL-Auth-Key $DEEPL_API_KEY" \
+            --data-urlencode "text=性能优化、双屏适配、CIA 安装恢复" \
+            --data-urlencode "target_lang=EN")
+          echo "HTTP $code"
+          cat body.json
