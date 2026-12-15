@@ -17,11 +17,11 @@ name: cocoon
 #   ANDROID_KEYSTORE_PASS  the password of the keystore and of the key
 #   DEEPL_API_KEY          DeepL API key; without it the release goes out untranslated
 #
-# It runs every 6 hours, on a push to `performance`, and by hand from the Actions page.
+# It runs every 15 minutes, on a push to `performance`, and by hand from the Actions page.
 
 on:
   schedule:
-    - cron: '23 */6 * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
   push:
     branches: [performance]
