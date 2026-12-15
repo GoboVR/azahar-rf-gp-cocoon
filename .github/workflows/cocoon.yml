@@ -36,7 +36,7 @@ permissions:
 
 concurrency:
   group: cocoon-v2
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   UPSTREAM: BaruaBee/Azahar-RF-GP
