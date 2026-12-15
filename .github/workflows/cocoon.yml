@@ -34,7 +34,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: cocoon
+  group: cocoon-v2
   cancel-in-progress: false
 
 env:
