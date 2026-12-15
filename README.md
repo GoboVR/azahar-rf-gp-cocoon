@@ -1,176 +1,144 @@
-# Azahar-RF-GP
+# Azahar RF-GP Cocoon
 
-**1.1.0 正式版 · Android 10+ · ARM64 · Vulkan**
+![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)
+![Platform: Android](https://img.shields.io/badge/platform-Android-green)
+![AI-assisted: Codebuff](https://img.shields.io/badge/AI--assisted-Codebuff-blue)
+![Last commit](https://img.shields.io/github/last-commit/GoboVR/azahar-rf-gp-cocoon)
 
-[普通版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/Azahar-RF-GP-1.1.0-arm64.apk) · [Solo 独立版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/Azahar-RF-GP-1.1.0-Solo-arm64.apk) · [SHA-256](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/GP-1.1.0-SHA256SUMS.txt)
+> [!WARNING]
+> **AI-assisted.** This fork was set up by an AI coding assistant and only lightly reviewed by a human.
+> Its code is [BaruaBee/Azahar-RF-GP](https://github.com/BaruaBee/Azahar-RF-GP) with a few changes that an
+> automated script applies (package name, version name, update repository), plus the workflows that build,
+> translate and release it. The release notes are translated by machine (DeepL) and can be wrong.
+> Read the diff and test an update before you trust it with saves you care about.
 
-[已发布版本和校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases) · [构建指南](tools/rf-plus/BUILD.md) · [回归测试](tools/rf-plus/tests) · [崩溃反馈与隐私说明](PRIVACY.md)
+Azahar RF-GP Cocoon is a personal, unofficial build of the Nintendo 3DS emulator for Android. It is
+a GitHub fork of [BaruaBee/Azahar-RF-GP](https://github.com/BaruaBee/Azahar-RF-GP), which is
+**Azahar-RF-GP** with one change that matters: the app uses **Azahar's own package name**, so the
+[Cocoon](https://cocoon-shell.com) frontend sees it as **Azahar (New)** and can start your 3DS games with it.
 
-Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android 分支，整合 [AzaharPlus](https://github.com/f4mrfaux/AzaharPlus) 的部分功能。1.1.0 延续 RF `32ffb2762` 基线，新增按游戏选择字库、HD 字体增强、游戏遮罩和手柄增强。
+It is not affiliated with BaruaBee, rfandango, the AzaharPlus project, the Azahar project or Nintendo.
 
-**从 GP 1.0.3 升级**　可以在应用内检查更新，也可以从上方下载同一系列的 APK 覆盖安装。普通版和 Solo 的包名不同，能并存，建议分别选择用户目录。不要为了升级直接卸载。
+## The 3DS emulator forks, and how they differ
 
-> **升级前请先在游戏内保存进度，并备份整个用户目录。** 普通版沿用 AOSP 公开测试签名，第三方也能签出同证书 APK。Solo 使用独立签名。请从本仓库 Releases 下载并核对 SHA-256。
+| Project | Made by | What it is | What it adds |
+|---|---|---|---|
+| **Azahar** | azahar-emu | The main emulator, a fork of Citra | Nothing extra: the official app |
+| **Azahar RF** | rfandango | An experimental Azahar for **Qualcomm Adreno** Android phones | Fast Adreno graphics (direct SPIR-V shaders, ARM64 shader JIT fix), a bundled Turnip driver, bundled per-game mods (60/120 FPS, 16:9, free camera, HD models), FPS badges, fast and safe save states |
+| **Azahar Plus** | AzaharPlus | Azahar with extra features | All game file formats, system-file download, Android 9, no SSE4.2 needed, ZipPass (StreetPass by zip), built-in cheats, amiibo generation, CIA files in the game folder |
+| **Azahar RF-GP** | BaruaBee | **This fork's base**: Azahar RF with some Azahar Plus features moved in | Azahar RF, plus AzaharPlus's file formats and system-file download page (`.z3ds`, by region), its own installer, safe instant saves, Vulkan fixes, draw compatibility switches |
+| **Azahar RF-GP Cocoon** (this repository) | GoboVR | **Azahar-RF-GP with its own package name** | Azahar-RF-GP, with the package changed to Azahar's and the updater pointed at this repository |
 
-## 1.1.0 使用指南
+Azahar-RF-GP is **not** a full merge of Azahar Plus. It takes the parts it needs (file formats and system
+files) and leaves the rest out: no ZipPass, no amiibo generation, no built-in cheat list, no CIA files in
+the game folder. Azahar Plus also does not have Azahar RF's Adreno work. (There is another fork named
+"Azahar RF+" by DokiOnjouji. It is a different project: Azahar RF with encrypted games and per-game
+fonts, and it does not have AzaharPlus features either.)
 
-### 字体模糊和缺字分别怎么处理
+## What this fork changes in Azahar-RF-GP
 
-| 现象 | 建议操作 |
-| --- | --- |
-| 提高分辨率后人物更清楚，文字边缘仍然模糊 | 找到图形设置里的 **HD 字体增强**。仅限 Vulkan，默认关闭。1.5 倍起可选轻量或均衡，2 倍及以上可试高清档。关闭纹理滤镜，采样选游戏控制或线性，重启游戏后生效。高清档可能增加 GPU 负担，部分图标也会受到影响。 |
-| 有些汉字一直显示为问号或方框 | 长按游戏 → **专属字库**。可单独选 GP 内置中文、系统字库、导入的副本或数据目录中的字库包，重启游戏。使用游戏自带字库或特殊编码的文字可能仍会缺字。 |
+Only four things. Everything else is upstream, unchanged.
 
-专属字库优先于原有游戏设置。选择“沿用原有游戏设置”可恢复原先的选择。目录字库可放在用户目录的 `字库名/sysdata/shared_font.bin` 或 `字库名/nand/` 中。标准包按主机地区自动选择，简中、繁中和韩文字库也可单独固定。切换数据目录后请重新确认字库。
+1. **The package name.** `org.azahar_emu.azahar` instead of `io.github.rfandango.azahar`. That is
+   Azahar's package, so Cocoon lists this app under its **Azahar (New)** entry.
+2. **The version name.** The release workflow gives each build a version such as `1.0.3` or `1.0.3a`,
+   tied to the Azahar-RF-GP version inside it.
+3. **The update repository.** The in-app updater checks **this** repository instead of
+   `BaruaBee/Azahar-RF-GP`. Azahar-RF-GP's APK has another package name and another signing key, so it
+   cannot install over this app; the updater must find our own APK.
+4. **The workflow files and this README.** They build, translate and publish the releases described below.
 
-### 布局和按键
+The changes are applied by [`cocoon/cocoon-apply.py`](cocoon/cocoon-apply.py). That script also stops the
+build with an error if upstream changes a line it needs, so a broken patch never ships as a silent,
+wrong APK.
 
-- **游戏遮罩**　在游戏内菜单导入 PNG，可以设为当前布局默认图、单款游戏专用图，或给多款游戏共用一个分组。支持调整不透明度。需要按图片开孔定位双屏时，请切到自定义屏幕布局，再为当前图片导入配套 INI。临时布局可以关闭。
-- **手柄增强**　在“游戏手柄 → 手柄增强”中选择实体按键，可映射到一个或多个 3DS 按键。例如让 ZL 连发 A、让 ZR 锁定某个按键，再按一次解除。增强规则优先于原有绑定和快捷键。可按游戏设置或跟随全局。导入配置会替换目标范围内的按键、摇杆和快捷键等设置，请先导出备份。
+## Install
 
-### 兼容性、内存和更新
+1. **Uninstall Azahar first**, if it is installed. This build uses Azahar's package name but has its own
+   signing key, so Android refuses to install it over the official app. Your user folder and saves stay
+   on the device, in the shared user directory.
+2. Install the APK from [Releases](../../releases).
+3. Open **Cocoon**. It lists the app as **Azahar (New)** and starts your `.3ds`, `.cci`, `.cxi`, `.zcci`,
+   `.3dsx`, `.cia` and bundle files with it.
 
-- 改进部分加密游戏与 CIA 的识别、分块读取和安装兼容性。仍需提供有权使用的内容和所需数据。安装时的取消和异常恢复保留原有保护。
-- 减少重复的 Vulkan 管线查找，检查驱动缓存长度和设备信息，遇到异常缓存时尝试重新创建。系统报告总内存不超过 4 GiB 时，满足空闲时间和剩余空间条件才会释放闲置的纹理内存块。实际回收量取决于场景。
-- GitHub API 限流或连接异常时尝试通过本仓库的发布页面检查更新。支持中断续传及重试，安装前校验文件、版本、包名和签名。两种版本分别获取自己的 APK。
+The app's own name stays **Azahar-RF-GP**, as upstream calls it.
 
-### 可选的崩溃反馈
+## Moving from Azahar or Azahar Plus
 
-出现可识别的异常退出后，可以先预览摘要。**只有点击“发送一次”才会提交。** 可以取消或在“设置 → 崩溃反馈”管理提醒。摘要可能包含设备型号、游戏 Title ID、运行配置和错误位置，通过 Cloudflare 处理，保留约 30 天。原始日志、游戏和存档不会通过此功能发送。[查看全部字段、处理方式与删除申请渠道](PRIVACY.md)
+Azahar keeps its data in a **user folder** that you pick. The app does not keep it inside itself, so an
+uninstall does not delete it. Move it like this:
 
-### 验证范围
+1. **Find your user folder.** In Azahar or Azahar Plus: Settings → General → **Select User Folder**. Note
+   the path.
+2. **If the path is inside `Android/data/...`, copy it out first.** Android deletes
+   `Android/data/<package>` when you uninstall the app. Copy the folder to a normal folder, for example
+   `Download/azahar-user`. Use a file manager that can open `Android/data` (ZArchiver), or `adb pull`.
+3. **Uninstall the old app.** This build has Azahar's package name and its own signing key, so Android
+   will not install it over Azahar or over Azahar Plus. Only the **replace** variant of Azahar Plus
+   (blue icon, "AzaharPlus") conflicts. The **coexist** variant ("+AzaharPlus+", red icon) can stay
+   installed.
+4. **Install this APK** from [Releases](../../releases).
+5. **Pick the same user folder** on first start. Saves, system files, installed titles, per-game settings
+   and shaders come back.
 
-在约 4 GB 内存的 MuMu 测试实例上，以 Vulkan 5 倍分辨率进行了《大逆转裁判》《勇者斗恶龙怪兽篇》《异度神剑》《生化危机》的短时启动与退出测试。安装恢复覆盖 94 种模拟故障，手柄覆盖 33 个输入场景。桌面及模拟器测试不能保证所有安卓真机和长时间游玩均无异常。
+What you keep from Azahar Plus: the system file download page (with the region choice) and the extra file
+formats (`.z3ds`, `.cci`, `.cxi`, `.3dsx`, `.cia`/`.zcia` install). What this build does not have:
+ZipPass, amiibo generation, the built-in cheat list, playing a CIA from the game folder without
+installing it, and Android 9 support.
 
-## 1.0.3 更新内容
+## Updates
 
-- 同步 [RF 32ffb2762](https://github.com/rfandango/azahar-rf/releases/tag/32ffb2762)。内置 MOD 优先匹配扩展头，未匹配时再核对解压后的游戏代码，改善不同封装格式的补丁识别。修改过游戏程序的汉化版仍可能无法匹配。
-- 普通版与 Solo 各自检查本仓库的同系列更新。通过「通用 → 更新通道」选择是否接收预发布版，默认只检查正式版。保留用户已有的通道设置。旧版需要先手动升级一次。
-- 关闭启动检查后仍可手动选择通道。交给系统安装器前可以取消，取消时释放未提交的安装会话。无法确认安装包签名时停止安装。
-- 保留 1.0.2a 在游戏启动、切换和即时读档异常处理方面的改动。
+- **In the app:** Settings → check for updates. The app looks at this repository's releases and installs
+  the APK it finds. Every release is signed with the same key, so updates install over each other.
+- **On the releases page:** each release is tagged `gp-v<version>` and carries
+  `Azahar-RF-GP-<version>-arm64.apk` and `SHA256SUMS`.
 
-## 1.0.2 更新内容
+### What a release contains
 
-- **汉化 CIA 安装**　修复 Android 写入完成后因只读刷新失败而中止的问题。本地游戏、更新和 DLC 允许汉化内容与原始摘要不一致。请只安装可信来源的文件，安装成功不代表游戏一定可以运行。
-- **同卡读写**　Installer 2.3 分组读取和写入，缓冲区上限 8 MiB。256 MiB 桌面模拟中，应用层读写交替从 256 轮降到 33 轮。实际耗时取决于设备和存储卡，暂无真机提速数据。安装成功后可在常规日志搜索 `[Installer2.3]` 查看分段耗时。
-- **覆盖与取消**　先回读暂存内容，提交前再检查目标和备份路径。提交前可取消，提交开始后停止仅影响后续项目。覆盖成功后，被替换的文件以 `.gp-<任务标识>-<序号>.bak` 形式留在原目录，每次覆盖可能增加空间占用。它们不包含存档，也没有一键恢复入口。
-- **验证范围**　[94 项安装与恢复测试](tools/rf-plus/tests/installer23-results.txt)通过，覆盖同步失败、取消、备份冲突与中断恢复。测试存档和扩展数据保持一致。实机断电、存储卡损坏、外部同时修改文件及不同游戏版本之间的存档兼容性仍有风险。
+Each release note has:
 
-## 1.0.1 更新内容
+- the **AI-assisted warning** at the top,
+- a short list of what this fork changes,
+- the upstream release notes **translated to English by DeepL**, under a clear
+  *translated by machine* warning,
+- the **original Chinese notes** from Azahar-RF-GP, as the reference.
 
-- **即时存档**　读档前检查文件完整性、游戏和模拟机型。覆盖时先校验临时文件，再替换目标。主档和可识别的备份可分别读取，旧版第 11 槽保留只读入口。读出备份后，建议先在空槽保存，再使用游戏内存档。
-- **Vulkan 兼容性**　按实际缓冲区容量安排绘制和纹理传输，必要时采用 CPU 顶点处理或分批绘制。修正部分设备的内存对齐、显示切换及重建交换链后沿用旧帧索引的问题。默认画质和双遍绘制开关保持原样。
-- **故障处理**　遇到已识别的设备丢失、图形管线失败或容量不足时，尝试解除等待、结束本局并显示原因。未保存的进度可能丢失。驱动内部崩溃、系统强制关闭或长时间无响应仍可能导致应用退出或卡住。
-- **日志**　主页设置中的「分享日志文件」可选择最近三次异常或中断记录，每份最多保留日志末尾 512 KiB，另附版本和游戏 ID。程序不会自动上传。强制停止也会产生中断记录，分享前请检查个人路径等信息。
+If the DeepL key is missing or DeepL fails, the release still goes out, says that it was not translated,
+and keeps the Chinese text.
 
-### 升级与验证
+### How the updates get here
 
-适用于 Android 10 及以上 ARM64 设备，使用 Vulkan。升级前请先在游戏内保存并备份用户目录。旧即时存档仍受游戏版本、补丁、机型和核心状态影响，无法保证每份都能恢复。
+One workflow (`.github/workflows/cocoon.yml`) runs every 6 hours, on a push to `performance`, and by hand. It:
 
-已通过 ARM64 构建、APK 校验及桌面模拟测试，覆盖 20 万次缓冲区映射、100 轮并发着色器测试、1,000 种三角形批量大小、即时存档恢复和日志轮换。尚未在 Android 真机上复现特定游戏闪退或测量帧率。需要回退或拆分绘制时可能短暂卡顿。
+1. **Syncs:** merges new commits of `BaruaBee/Azahar-RF-GP` (branch `performance`) into this repository
+   and applies the Cocoon changes again. If the merge conflicts, it opens an issue and stops; nothing is
+   pushed and no release is made.
+2. **Builds:** builds the arm64 APK with the repository key and gives it the next version number.
+3. **Publishes:** translates the notes, writes the release body and creates the release.
 
-## 选哪个分支
+The version numbers follow upstream: upstream `1.0.4` after `1.0.3` gives `1.0.4`. A second build of the
+same upstream version gets the next letter (`1.0.3a`, `1.0.3b`). The updater parses exactly this form.
 
-| 分支 | 内容 |
-| --- | --- |
-| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。1.1.0 的源码见 [gp-v1.1.0](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.1.0)。 |
-| [main](https://github.com/BaruaBee/Azahar-RF-GP/tree/main) | 保留 [Compat2](https://github.com/BaruaBee/Azahar-RF-Plus-Compat2/releases/tag/compat2-settings-b36570a5a) 的代码和 RF 性能策略，适合做兼容性对照。 |
-| [upstream-rf](https://github.com/BaruaBee/Azahar-RF-GP/tree/upstream-rf) | 早期性能对照使用的 RF 原始提交 `b36570a5a`。1.0.3 已同步 RF 正式版 `32ffb2762` 的增量。 |
+## Repository secrets
 
-## 相对原版 RF 的改动
+The workflow needs four secrets in **Settings → Secrets and variables → Actions → Repository secrets**:
 
-### 让当前画面先拿到需要的着色器
+| Secret | What it is |
+|---|---|
+| `ANDROID_KEYSTORE_B64` | `base64 -w0` of the keystore file (JKS or PKCS#12) that signs every APK |
+| `ANDROID_KEY_ALIAS` | The alias of the key inside that keystore |
+| `ANDROID_KEYSTORE_PASS` | The password of the keystore. The key uses the same password |
+| `DEEPL_API_KEY` | DeepL API key for the translation. A free key ends with `:fx` and uses the free endpoint |
 
-RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式和写入时机。
+Without the three Android secrets the build falls back to the debug key: it installs, but every build has
+a different signature, so no update can install over an old one and the in-app updater cannot work.
 
-- **当前绘制优先**。当前帧急需的管线可以优先处理，减少被后台准备任务挡住的机会。顶点与片元着色器的独立工作可重叠执行，同一任务只由一个线程领取。遇到必须等编译结果的首次绘制仍会停顿。
-- **合并缓冲区等待**。合并同一次 GPU 提交内相邻的占用记录。环形缓冲区回绕后，找出本次映射需要等到的提交进度，减少逐条调用调度器的开销。覆盖旧数据前仍需确认 GPU 已完成相关工作。
-- **减少小写入**。排队的缓存记录最多合并 4 条，以 64 KiB 为批量阈值。队列排空就写出，单条记录无需等到凑满一批。
-- **损坏后恢复**。检查记录长度、条数和文件尾。能确认损坏时保留有效部分，必要时将异常文件隔离为 `.bad`。遇到读写状态不明或替换失败时保留可恢复文件，暂停有风险的追加。重建缓存可能带来一次新的编译开销。
+Never commit the keystore or the keys to this repository.
 
-### 减少 Vulkan 纹理回收与显存分配开销
+## License
 
-纹理回收时复用已完成的 GPU 进度，减少重复查询和帧缓冲遍历。显存池扩容失败后保留已有块供复用，并走备用分配路径，避免连续申请失败。实际峰值显存仍取决于游戏、分辨率、驱动和可用内存。
+GPL-3.0, the same as Azahar, Azahar RF, Azahar RF-GP and Azahar Plus. This repository keeps the commit
+history and the license files of Azahar-RF-GP. See `LICENSE.txt`.
 
-**双屏掌机**可以先试「双屏适配」，按下屏实际画面尺寸限制倍率。还想降低负载时再试「双屏节能」，将适配倍率乘以 75%，向上取整到 0.25 倍。两项仅用于 Vulkan 且上下屏分开显示的情况。下屏倍率不超过上屏，未分屏时跟随上屏。小字变糊时请切回适配或跟随上屏。
-
-### 按需解决画面闪烁
-
-在 **设置 → 图形 → 渲染器** 中调整，退出并重启游戏。两项默认关闭，任何游戏都可以使用。
-
-| 现象 | 建议 | 代价 |
-| --- | --- | --- |
-| 法庭人物闪烁、动作后有残影 | 先开「保留双遍绘制」 | 绘制量增加，帧率可能下降 |
-| 模型或贴图仍会短暂消失 | 再试「关闭绘制跳过优化」，已包含前一项效果 | 可能明显降低性能 |
-
-例如《大逆转裁判》两作可以在同一段法庭对白前后对照。画面正常时建议保留默认设置。
-
-### 批量安装、取消与卸载
-
-1. **选择文件夹**。递归查找授权目录及所有可访问子目录中的 CIA 和 ZCIA，预览本体、更新和 DLC。遇到版本冲突或多个候选时先确认选择。
-2. **覆盖前暂存**。新内容先写入暂存区，校验后再切换。请为暂存内容保留额外空间。旧版未开始的队列若缺少清单指纹，需要重新扫描。
-3. **停止有边界**。提交前可取消，已进入切换阶段的项目先完成或恢复。安装回执用于识别已经提交的项目，停止不会撤销此前已安装的游戏。关联项目与其他游戏分开处理。
-4. **中断后恢复**。按游戏 ID 检查未完成的替换记录。恢复状态不明确时阻止该游戏的冲突操作，避免卸载或清理破坏恢复所需文件。安装期间限制会同时改写数据的操作。请留意卸载确认中单独选择的删除内容。
-5. **息屏期间**使用 Android 前台任务并显示进度。系统省电、强制停止、存储断开或权限失效仍可能打断安装。重新打开应用后先检查结果，保留异常目录和日志。
-
-### Plus 功能、共享字体与日志
-
-- 移植 [AzaharPlus 文件与系统组件支持](https://github.com/BaruaBee/Azahar-RF-GP/commit/340913ad0615b03edd42628f1d09e831358396d1)，补充 `.z3ds` 识别和内容加载逻辑。在系统文件页面可按地区选择最小系统、旧版或新版 3DS 组件。系统组件安装中断时已完成的组件会保留。请仅使用有权使用的内容。
-- 遇到部分汉字显示为问号，可以**长按该游戏 → 专属字库 → GP 内置中文**。重启后从游戏内存档读档。内置字库有 12,585 个字符，其中 11,450 个汉字，覆盖 GB 2312 的全部 6,763 个汉字。保留原有 7,479 个字符的排版前进宽度与行距，修正特殊符号边缘裁剪。自带字库或自定义编码的游戏仍可能缺字。
-- 支持校验后导入共享字体，导入副本由各游戏共用，保留原机 NAND 文件。只想修复一款游戏时优先用单独设置。[字库来源、许可与回退顺序](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.2/tools/font1/README.md)
-- 分享日志时生成可供接收应用读取的快照。排查字体问题可搜索 `[Font1]`，其中 `loaded=bundled-zh` 表示游戏已请求并收到内置字库。公开日志前请检查个人路径等信息。
-
-## 性能数据怎么读
-
-**首版尚无同机 RF 与 GP 的帧率、功耗、温度或显存实测对照。** 下表来自桌面固定负载的算法回归，统计的是操作次数。各行比较不同阶段的改动，降幅不能相加，也不能换算成 FPS 提升。
-
-| 测试与指标 | 对照逻辑 | 对照次数 | GP 次数 | 减少 |
-| --- | --- | ---: | ---: | ---: |
-| 20 万次缓冲映射，跟踪记录 | RF 与 Perf2.1 相同的逐条记录逻辑 | 200,000 | 31,724 | 84.1% |
-| 同一负载，调用 `scheduler.Wait` | RF 与 Perf2.1 相同的逐条等待逻辑 | 193,874 | 11,009 | 94.3% |
-| 25,000 组纹理回收，查询 GPU 进度 | Perf1 | 166,957 | 24,222 | 85.5% |
-| 同一负载，访问帧缓冲条目 | Perf1 | 4,977,031 | 1,176,039 | 76.4% |
-| 513 条集中排队的缓存记录，写入调用 | Perf1 | 513 | 129 | 74.9% |
-
-缓冲测试包含 10,667 次回绕，每次映射所需的完成进度均与旧逻辑相同。等待调用包含已经完成、可立即返回的检查。缓存测试的输出逐字节一致，新旧读写可交叉验证。[RF 缓冲区实现](https://github.com/rfandango/azahar-rf/blob/b36570a5ad88ab60a60714a3f1634e0df85a6371/src/video_core/renderer_vulkan/vk_stream_buffer.cpp) · [测试方法](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.2/tools/rf-plus/tests/README.md) · [原始记录](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.2/tools/rf-plus/tests/stability1-results.txt)
-
-### 理想条件下能省多少
-
-| 适用条件 | 可计算的收益 | 限制 |
-| --- | --- | --- |
-| 连续排队，每 4 条小记录刚好合并写出 | 4 次变 1 次，写入调用减少 75% | 零散写入可能没有收益，写入字节数基本不变 |
-| 双屏节能将下屏从 4× 降到 3× | 1280 × 960 降到 960 × 720，下屏目标像素减少 43.75% | 上屏不变，实际帧率还受 CPU 和其他绘制步骤限制 |
-
-### 掌机验证目标 · 尚待实测
-
-以 RP Duo Lite Plus 默认驱动为首轮测试环境。以下数字是希望达到的验收目标，供复测时参考。
-
-| 场景 | 相对原版 RF 的目标 |
-| --- | --- |
-| 冷缓存进入同一场景 | P95 帧间隔缩短至少 10%，P99 缩短至少 15% |
-| 首次播放同一段动画 | 每分钟超过 50 ms 的帧数减少至少 20%，基线为零时保持零 |
-| 热缓存连续游玩 | 平均 FPS 降幅不超过 3%，检查画面、音频和存档是否正常 |
-
-两版使用相同游戏版本、存档、相机路线、驱动、性能模式和倍率，关闭额外绘制开关，下屏先跟随上屏。分开准备测试目录，分别做冷缓存首次进入与热缓存重复进入，交替测试至少 5 组，每段 60 秒。用同一工具采集两版完整帧间隔，分别计算每轮指标后取中位数，同时记录峰值内存与温度。P99 表示 99% 的帧间隔不超过该值。GP 的 Perf3 统计最多显示最近 5 秒内的 120 帧，适合现场定位卡顿，整段统计应使用完整采样。双屏节能另做一组画质与功耗对照。
-
-### 稳定性回归
-
-- 40 个模拟覆盖安装、取消、崩溃和回滚用例通过，测试存档及扩展数据摘要保持一致。另测卸载互斥、恢复失败与其他游戏隔离。
-- 模拟扫描 20,001 个目录，覆盖循环目录、取消、版本与 DLC 冲突。缓存测试覆盖 3,000 个截断尾部、20 组替换异常以及读写失败、重命名失败等情况。
-- 桌面测试无法覆盖特定 Android 文件提供器、系统杀后台和设备断电行为。重要游戏请始终保留独立备份。
-
-## 安装与构建
-
-普通版包名为 `io.github.rfandango.azahar`，Solo 为 `io.github.baruabee.azahar.gp`。请下载与原安装版本对应的 APK。若同时使用两种版本，请给 Solo 分配单独的用户目录。系统通常拒绝降级，若提示签名冲突，请先核对来源并备份，避免直接卸载。
-
-```powershell
-Get-FileHash .\Azahar-RF-GP-1.1.0*arm64.apk -Algorithm SHA256
-```
-
-两个发行包的内部版本号、签名证书和文件摘要见[版本与依赖清单](tools/rf-plus/baseline.json)。为延续此前的即时存档兼容性，发行包沿用了 1.0.2a 的原生核心修订标识 `b36570a5a`。自行编译时版本号、核心修订标识与签名可能不同。
-
-[构建和同步上游](tools/rf-plus/BUILD.md) · [RF 原始说明](README-RF.md)
-
-## 来源与许可
-
-感谢 [Citra 与 Azahar](https://github.com/azahar-emu/azahar)、[rfandango 的 Azahar RF](https://github.com/rfandango/azahar-rf/tree/b36570a5ad88ab60a60714a3f1634e0df85a6371) 和 [f4mrfaux 的 AzaharPlus](https://github.com/f4mrfaux/AzaharPlus/tree/d9e6c5cb0b74d966a2ebcbd0e1f066ee5b85d256) 的作者和贡献者。此 fork 保留 RF 提交历史与上游版权声明。请参阅 [许可证](LICENSE.txt)，字体、子模块与其他第三方组件各自遵循随附许可。
+Thanks to the Citra and Azahar authors, rfandango (Azahar RF), BaruaBee (Azahar RF-GP), the AzaharPlus
+authors, and the DeepL translation service.
