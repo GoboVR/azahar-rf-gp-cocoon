@@ -103,7 +103,10 @@ android {
                     "-DGP_PERFLAB=" + if (gpPerfLab) "ON" else "OFF",
                     // Vulkan only: the GPU decoder thread and what is built on it need it,
                     // and a second renderer is a second path through all of that
-                    "-DENABLE_OPENGL=OFF"
+                    "-DENABLE_OPENGL=OFF",
+                    // Cocoon: the Android test executable does not link the Android frontend code,
+                    // so the core symbols it needs are undefined. Build only the app.
+                    "-DENABLE_TESTS=OFF"
                 )
             }
         }
