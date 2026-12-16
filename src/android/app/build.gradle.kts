@@ -83,8 +83,9 @@ android {
         minSdk = 29
         targetSdk = 37
         versionCode = maxOf(34569418, autoVersion)
-        versionName = "1.1.1-gp-333d9c782" + if (gpPerfLab) "-perflab2" else ""
-
+        // Set by the cocoon release workflow. Without it, a local build gets
+        // the upstream version above.
+        versionName = "${System.getenv("COCOON_VERSION") ?: "1.1.1"}-gp-cocoon"
         ndk {
             //noinspection ChromeOsAbiSupport
             abiFilters += abiFilter
@@ -237,7 +238,10 @@ android {
             isDefault = true
             dimension = "version"
             versionNameSuffix = if (gpStandalone) "-solo" else "-vanilla"
-            applicationId = if (gpStandalone) "io.github.baruabee.azahar.gp" else "io.github.rfandango.azahar"
+            // Cocoon starts a game by package name. This is Azahar's own id, which Cocoon
+            // lists as "Azahar (New)". Azahar must be uninstalled before this build is
+            // installed, because the two APKs have different signing keys.
+            applicationId = "org.azahar_emu.azahar"
         }
         register("googlePlay") {
             dimension = "version"
