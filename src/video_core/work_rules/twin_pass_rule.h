@@ -76,6 +76,9 @@ public:
     void OnFrameEnd(const FrameFacts& facts) override;
     void OnGameAccess(PAddr from, PAddr to, bool write) override;
     void OnSettle() override;
+    void Reset() override {
+        *this = TwinPassRule{std::move(host_copy), verify};
+    }
 
 private:
     enum class Phase : u8 {

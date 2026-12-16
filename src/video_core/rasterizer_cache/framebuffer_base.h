@@ -132,6 +132,13 @@ public:
         if (flip_rect) {
             scissor_rect = scissor_rect.VerticalMirror(height);
         }
+        using Mode = Pica::RasterizerRegs::ScissorMode;
+        const auto mode = regs.scissor_test.mode.Value();
+        const Common::Rectangle<s32> bounds = draw_rect;
+        unclipped = mode == Mode::Disabled ||
+                    (mode == Mode::Include && scissor_rect.left <= bounds.left &&
+                     scissor_rect.bottom <= bounds.bottom && scissor_rect.right >= bounds.right &&
+                     scissor_rect.top >= bounds.top);
     }
 
     ~FramebufferHelper() {
@@ -141,7 +148,10 @@ public:
             const SurfaceInterval interval = surface.GetSubRectInterval(draw_rect_unscaled, level);
             const PAddr addr = boost::icl::first(interval);
             const u32 size = boost::icl::length(interval);
-            res_cache->InvalidateRegion(addr, size, surface_id);
+            // Tiled invalidation rounds a partial viewport up to whole tiles.
+            // Retain the unrounded bounds for late-read continuity checks.
+            res_cache->InvalidateRegion(addr, size, surface_id,
+                                        unclipped ? &draw_rect_unscaled : nullptr);
         };
         if (fb->color_id && color_written) {
             invalidate(fb->color_id, fb->color_level);
@@ -199,6 +209,7 @@ public:
     /// rectangle (what is put back there without drawing, see RasterizerInterface)
     void SetDrawRect(const Common::Rectangle<u32>& rect) noexcept {
         draw_rect = rect;
+        unclipped = false; // Restored list results are copies, not fresh draws.
     }
 
     Common::Rectangle<s32> Scissor() const noexcept {
@@ -217,6 +228,7 @@ private:
     bool flipped{};
     Common::Rectangle<s32> scissor_rect;
     Common::Rectangle<u32> draw_rect;
+    bool unclipped{};
     bool color_written{true};
     bool depth_written{true};
     ViewportInfo viewport;

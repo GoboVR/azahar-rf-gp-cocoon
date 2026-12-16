@@ -108,6 +108,9 @@ Thread* ThreadManager::GetCurrentThread() const {
 }
 
 void Thread::Stop() {
+    // Break the thread -> callback -> request -> thread cycle before removing
+    // the timeout. The worker may already have posted a cross-thread wakeup.
+    wakeup_callback.reset();
     // Cancel any outstanding wakeup events for this thread
     thread_manager.kernel.timing.UnscheduleEvent(thread_manager.ThreadWakeupEventType, thread_id);
     thread_manager.wakeup_callback_table.erase(thread_id);
@@ -303,11 +306,11 @@ void ThreadManager::TerminateProcessThreads(std::shared_ptr<Process> process) {
 }
 
 void ThreadManager::ThreadWakeupCallback(u64 thread_id, s64 cycles_late) {
-    std::shared_ptr<Thread> thread = SharedFrom(wakeup_callback_table.at(thread_id));
-    if (thread == nullptr) {
-        LOG_CRITICAL(Kernel, "Callback fired for invalid thread {:08X}", thread_id);
-        return;
+    const auto it = wakeup_callback_table.find(thread_id);
+    if (it == wakeup_callback_table.end()) {
+        return; // Late cross-thread wakeup for a terminated client.
     }
+    const auto thread = SharedFrom(it->second);
 
     if (thread->status == ThreadStatus::WaitSynchAny ||
         thread->status == ThreadStatus::WaitSynchAll || thread->status == ThreadStatus::WaitArb ||

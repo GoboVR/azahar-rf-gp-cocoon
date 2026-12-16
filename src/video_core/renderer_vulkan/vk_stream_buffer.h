@@ -45,6 +45,10 @@ public:
     /// processor. Called once the GPU is done writing it; nothing to do in coherent memory.
     void Invalidate(u32 offset, u32 size, const u8* address);
 
+    void AbandonDownload(u32 at, const u8* address) noexcept;
+    bool FitsDownload(u32 size) const;
+    void ReleaseReadbacks();
+
     u64 Capacity() const noexcept { return stream_buffer_size; }
     u64 UsableBytes() const noexcept;
 
@@ -61,8 +65,7 @@ private:
 
     /// Creates Vulkan buffer handles committing the required the required memory.
     void CreateBuffers(u64 preferred_size, u64 minimum);
-    void GrowTransfer(u32 required);
-    void ReleaseReadbacks();
+    void GrowTransfer(u32 required, bool rotate = false);
 
     /// Increases the amount of watches available.
     void ReserveWatches(std::vector<Watch>& watches, std::size_t grow_size);
@@ -86,7 +89,13 @@ private:
     u32 mapped_size{};  ///< Size reserved for the current copy.
     // Late readbacks can reference the old mapping until decoded by the CPU.
     std::unique_ptr<StreamBuffer> prior_download;
-    u64 pending_downloads{};
+    struct DownloadSpan {
+        u32 offset;
+        u32 size;
+    };
+    std::vector<DownloadSpan> pending_downloads;
+    u64 DownloadOffset(u64 start, u64 bytes, u64 alignment) const;
+    void ReleaseSpan(u32 at) noexcept;
     bool is_coherent{}; ///< True if the buffer is coherent
 
     std::vector<Watch> current_watches;           ///< Watches recorded in the current iteration.

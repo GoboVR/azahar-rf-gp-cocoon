@@ -273,6 +273,8 @@ public:
     /// What the GPU drew is about to be written to memory as it is and its surfaces dropped (a
     /// state is saved): nothing may stay put off
     virtual void OnSettle() {}
+    /// Discard decisions and deferred work without touching discarded surfaces.
+    virtual void Reset() {}
 };
 
 /// The rules, asked one after the other
@@ -302,6 +304,7 @@ public:
     void GameAccess(PAddr from, PAddr to, bool write);
     /// Before the GPU's surfaces are written out and dropped (WorkRule::OnSettle)
     void Settle();
+    void Reset();
 
     /// Why the last piece of work asked about is left out (WorkRule::Why of the first rule
     /// that voted for it)

@@ -12,33 +12,17 @@ import org.citra.citra_emu.utils.EmulationSession
 class EmulationViewModel : ViewModel() {
     internal var session: EmulationSession? = null
 
-    val emulationStarted get() = _emulationStarted.asStateFlow()
     private val _emulationStarted = MutableStateFlow(false)
+    val emulationStarted = _emulationStarted.asStateFlow()
 
-    val shaderProgress get() = _shaderProgress.asStateFlow()
-    private val _shaderProgress = MutableStateFlow(0)
+    // The count, limit and label belong to the same native callback.
+    data class ShaderProgress(val message: String, val current: Int, val total: Int)
 
-    val totalShaders get() = _totalShaders.asStateFlow()
-    private val _totalShaders = MutableStateFlow(0)
-
-    val shaderMessage get() = _shaderMessage.asStateFlow()
-    private val _shaderMessage = MutableStateFlow("")
-    fun setShaderProgress(progress: Int) {
-        _shaderProgress.value = progress
-    }
-
-    fun setTotalShaders(max: Int) {
-        _totalShaders.value = max
-    }
-
-    fun setShaderMessage(msg: String) {
-        _shaderMessage.value = msg
-    }
+    private val _shaderProgress = MutableStateFlow(ShaderProgress("", 0, 0))
+    val shaderProgress = _shaderProgress.asStateFlow()
 
     fun updateProgress(msg: String, progress: Int, max: Int) {
-        setShaderMessage(msg)
-        setShaderProgress(progress)
-        setTotalShaders(max)
+        _shaderProgress.value = ShaderProgress(msg, progress, max)
     }
 
     fun setEmulationStarted(started: Boolean) {

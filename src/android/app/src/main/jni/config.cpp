@@ -26,6 +26,7 @@
 #include "input_common/main.h"
 #include "input_common/udp/client.h"
 #include "jni/camera/ndk_camera.h"
+#include "common/android_session.h"
 #include "jni/config.h"
 #include "jni/default_ini.h"
 #include "jni/input_manager.h"
@@ -171,6 +172,7 @@ Type Config::GetSettingFromKey(const std::string& group, const std::string& key,
 }
 
 void Config::ReadValues() {
+    std::scoped_lock lock{AndroidSession::config_mutex};
     // Controls - Always use the default_buttons and default_analogs on the native side, don't
     // actually read the INI file. It is only used by Kotlin, which will correctly dispatch
     // the codes as needed.
@@ -484,7 +486,6 @@ void Config::LoadPerGameConfig(u64 title_id) {
     if (name.empty()) {
         per_game_config.reset();
         per_game_config_loc.clear();
-        ReadValues();
         return;
     }
 
@@ -501,7 +502,4 @@ void Config::LoadPerGameConfig(u64 title_id) {
     } else {
         per_game_config.reset();
     }
-
-    // Re-apply values so that per-game overrides (if any) take effect immediately.
-    ReadValues();
 }

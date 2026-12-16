@@ -20,12 +20,13 @@ using jlong = long long;
 using JNIEnv = void;
 using jobject = void*;
 std::mutex paused_mutex;
+std::atomic_bool settings_requested{};
 std::atomic<bool> pause_emulation{false};
 std::condition_variable running_cv;
 std::condition_variable_any surface_cv;
 LaunchControl launches;
 auto& stop_run = launches.stopped;
-namespace Core { struct System {enum class ResultStatus {Success, ShutdownRequested, ErrorCoreExceptionRaised};}; }
+namespace Core { struct System {enum class ResultStatus {Success, ShutdownRequested, ErrorSavestate, ErrorCoreExceptionRaised};}; }
 using R = Core::System::ResultStatus;
 namespace GpuFault { bool Failed() {return false;} }
 namespace InputManager {
@@ -36,7 +37,7 @@ bool shown;
 bool HandleCoreError(LaunchControl::Ticket, R, const std::string&) {shown=true; return false;}
 #define LOG_ERROR(...)
 """
-code += part("static void WakeStoppedLaunch()", "namespace Font1")
+code += part("static void WakeStoppedLaunch()", "\n}\n") + "\n}\n"
 code += part("void Java_org_citra_citra_1emu_NativeLibrary_stopEmulation(",
              "jboolean Java_org_citra_citra_1emu_NativeLibrary_isRunning(")
 code += r"""
@@ -47,13 +48,22 @@ struct Sim {
     bool interrupt;
     R result;
     std::string details;
-    R RunLoop() {if (interrupt) stop(ticket); return result;}
+    int* saves = nullptr;
+    void ApplySettings() {}
+    bool SaveFailed() const {return saves && result == R::ErrorSavestate;}
+    bool HasPendingSave() const {return saves && *saves == 0;}
+    R RunLoop() {
+        if (HasPendingSave()) ++*saves;
+        if (interrupt) stop(ticket);
+        return result;
+    }
     const std::string& GetStatusDetails() {return details;}
 };
+void ApplyQueuedSettings(Sim& s){s.ApplySettings();}
 R run(Sim system, int& diagnostic) {
     const auto ticket = system.ticket;
 """
-code += part("    while (!stop_run) {", "        } else {\n            // Ensure no audio")
+code += part("    while (!stop_run || system.HasPendingSave()) {", "        } else {\n            // Ensure no audio")
 code += r"""
         }
     }
@@ -82,6 +92,20 @@ int main() {
     shown=false;
     int clean=0;
     run({id,true,R::Success,""},clean);
+    assert(!shown && clean==0);
+    int saves = 0;
+    pause_emulation = true;
+    run({id,false,R::Success,"",&saves},clean);
+    assert(saves == 1 && !shown && clean == 0);
+    for (auto detail : {"disk full", "replace failed", "async timeout"}) {
+        int attempted=0, notice=0;
+        const auto result=run({id,false,R::ErrorSavestate,detail,&attempted},notice);
+        assert(result==R::ErrorSavestate && attempted==1 && !shown && notice==1103);
+    }
+    const auto loading=start();
+    assert(launches.Activate(loading));
+    pause_emulation=false;
+    run({loading,true,R::ErrorSavestate,"load failed"},clean);
     assert(!shown && clean==0);
     std::cout<<"JNI delayed stop, restore/core failure concurrent with stop, ordinary cancellation OK\n";
 }

@@ -7,6 +7,7 @@
 
 #if defined(ENABLE_VULKAN) && CITRA_ARCH(arm64)
 
+#include <string_view>
 #include <vector>
 #include <dlfcn.h>
 #include <fmt/format.h>
@@ -17,7 +18,7 @@
 #include "common/common_types.h"
 #include "common/scope_exit.h"
 
-bool ProbeTurnipDriver(void* vulkan_library, std::string& description) {
+bool ProbeVulkanDriver(void* vulkan_library, bool require_turnip, std::string& description) {
     const auto get_proc =
         reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(vulkan_library, "vkGetInstanceProcAddr"));
     if (!get_proc) {
@@ -63,8 +64,8 @@ bool ProbeTurnipDriver(void* vulkan_library, std::string& description) {
             destroy_instance(instance, nullptr);
         }
     });
-    if (!enumerate_devices || !get_properties || !get_queue_families || !create_device ||
-        !destroy_device) {
+    if (!destroy_instance || !enumerate_devices || !get_properties || !get_queue_families ||
+        !create_device || !destroy_device) {
         description = "lacks functions";
         return false;
     }
@@ -85,7 +86,7 @@ bool ProbeTurnipDriver(void* vulkan_library, std::string& description) {
         .pNext = &driver,
     };
     get_properties(physical_device, &properties);
-    if (driver.driverID != VK_DRIVER_ID_MESA_TURNIP) {
+    if (require_turnip && driver.driverID != VK_DRIVER_ID_MESA_TURNIP) {
         description = fmt::format("was not taken: {} answers", properties.properties.deviceName);
         return false;
     }
@@ -120,7 +121,21 @@ bool ProbeTurnipDriver(void* vulkan_library, std::string& description) {
         description = fmt::format("cannot make a device ({})", static_cast<int>(result));
         return false;
     }
+    // A loader may return a valid device from the vendor partition instead
+    // of the imported ICD. A loader trampoline alone is inconclusive.
+    const auto device_proc =
+        reinterpret_cast<PFN_vkGetDeviceProcAddr>(get_proc(instance, "vkGetDeviceProcAddr"));
+    const auto pipeline = device_proc ? device_proc(device, "vkCreateGraphicsPipelines") : nullptr;
+    Dl_info origin{};
+    const bool vendor_fallback =
+        pipeline && dladdr(reinterpret_cast<const void*>(pipeline), &origin) && origin.dli_fname &&
+        (std::string_view{origin.dli_fname}.starts_with("/vendor/") ||
+         std::string_view{origin.dli_fname}.starts_with("/system/vendor/"));
     destroy_device(device, nullptr);
+    if (!pipeline || vendor_fallback) {
+        description = vendor_fallback ? "system vendor driver answered" : "missing pipeline entry";
+        return false;
+    }
     description = fmt::format("{}, {} {}", properties.properties.deviceName, driver.driverName,
                               driver.driverInfo);
     return true;
@@ -128,7 +143,7 @@ bool ProbeTurnipDriver(void* vulkan_library, std::string& description) {
 
 #else
 
-bool ProbeTurnipDriver(void*, std::string& description) {
+bool ProbeVulkanDriver(void*, bool, std::string& description) {
     description = "not for this kind of device";
     return false;
 }

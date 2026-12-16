@@ -27,7 +27,6 @@ jmethodID GetDisplayAlertPrompt();
 jmethodID GetAlertPromptButton();
 jmethodID GetLandscapeScreenLayout();
 jmethodID GetPortraitScreenLayout();
-jmethodID GetExitEmulationActivity();
 jmethodID GetRequestCameraPermission();
 jmethodID GetRequestMicPermission();
 jmethodID GetAddNetPlayMessage();

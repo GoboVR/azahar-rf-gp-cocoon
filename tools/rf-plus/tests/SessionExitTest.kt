@@ -6,6 +6,8 @@ import java.nio.file.Files
 fun main() {
     val dir = Files.createTempDirectory("gp-stability2-").toFile()
     val archive = CrashArchive(dir)
+    val saveFailure = SessionExit(1103, 16)
+    check(saveFailure.saveFailed && saveFailure.diagnostic == 0 && saveFailure.activityResult == 16)
     for (code in 0..18) {
         val result = SessionExit(code, 16)
         check(result.activityResult == code && result.diagnostic == 0)

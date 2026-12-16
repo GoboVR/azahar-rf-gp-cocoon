@@ -108,6 +108,11 @@ public:
                            Scheduler& scheduler, bool low_refresh_rate);
     ~PresentWindow();
 
+    // The frontend owns the swapchain and presentation thread.
+    bool TakeRedrawRequest() const { return false; }
+    void PrepareShutdown() {}
+    void StopPresentation() {}
+
     /// Waits for all queued frames to finish presenting.
     void WaitPresent();
 

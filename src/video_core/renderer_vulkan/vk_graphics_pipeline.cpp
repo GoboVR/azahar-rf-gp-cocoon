@@ -96,12 +96,13 @@ Shader::~Shader() {
 }
 
 GraphicsPipeline::GraphicsPipeline(const Instance& instance_, RenderManager& renderpass_cache_,
-                                   const PipelineInfo& info_, vk::PipelineCache pipeline_cache_,
+                                   const PipelineInfo& info_, const vk::UniquePipelineCache& pipeline_cache_,
                                    vk::PipelineLayout layout_, std::array<Shader*, 3> stages_,
                                    Common::ThreadWorker* worker_, PipelineParts* parts_,
-                                   Common::ThreadWorker* urgent_worker_)
+                                   Common::ThreadWorker* urgent_worker_,
+                                   PipelineCompletion* completed_)
     : instance{instance_}, renderpass_cache{renderpass_cache_}, worker{worker_},
-      urgent_worker{urgent_worker_ ? urgent_worker_ : worker_}, parts{parts_},
+      urgent_worker{urgent_worker_ ? urgent_worker_ : worker_}, parts{parts_}, completed{completed_},
       pipeline_layout{layout_}, pipeline_cache{pipeline_cache_}, info{info_}, stages{stages_} {}
 
 GraphicsPipeline::~GraphicsPipeline() = default;
@@ -802,7 +803,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         instance.IsPipelineCreationCacheControlSupported()) {
         vk::GraphicsPipelineCreateInfo whole_info = pipeline_info;
         whole_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
-        auto whole = instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, whole_info);
+        auto whole = instance.GetDevice().createGraphicsPipelineUnique(*pipeline_cache, whole_info);
         if (whole.result == vk::Result::eSuccess) {
             pipeline = std::move(whole.value);
             found_whole = true;
@@ -873,7 +874,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
                 // are identical across every title: keeping both in the shared stand-in driver
                 // cache lets WarmStandIn and StandInOnCpu hit the driver cache synchronously on
                 // frame 0 of a cold title.
-                vk::PipelineCache part_cache = pipeline_cache;
+                vk::PipelineCache part_cache = *pipeline_cache;
                 const bool is_shared_trivial_vs =
                     subset == Subset::ePreRasterizationShaders && info.state.shader_ids[0] <= 1 &&
                     info.state.shader_ids[2] == 0;
@@ -1003,7 +1004,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
             linked_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
         }
         auto result =
-            instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, linked_info);
+            instance.GetDevice().createGraphicsPipelineUnique(*pipeline_cache, linked_info);
         if (result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
             return false;
         }
@@ -1015,7 +1016,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         stage_feedbacks[1].duration = static_cast<u64>(fragment_ms * 1e6);
     } else {
         auto result =
-            instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+            instance.GetDevice().createGraphicsPipelineUnique(*pipeline_cache, pipeline_info);
         if (result.result == vk::Result::eSuccess) {
             (optimize ? optimized : pipeline) = std::move(result.value);
         } else if (result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
@@ -1063,6 +1064,14 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     }
 #endif
 
+    // A writer can snapshot the driver cache while this job is still queued.
+    // Publish only successful runtime builds, excluding cache probes and preload.
+    if (completed && !fail_on_compile_required) {
+        // Start the next batch here even if a previous snapshot is still being written.
+        std::chrono::steady_clock::time_point empty{};
+        completed->compare_exchange_strong(empty, std::chrono::steady_clock::now(),
+                                           std::memory_order_release, std::memory_order_relaxed);
+    }
     MarkDone();
     // (Not one with the stand-in fragment shader: it is drawn with for a few frames, and the
     // driver would take as long over that shader again for every vertex shader it meets)

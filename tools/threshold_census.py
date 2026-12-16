@@ -20,6 +20,9 @@ DEFAULT_PATHS = [
     "src/video_core/heuristics/late_readback_policy.h",
     "src/video_core/heuristics/pacing_policy.h",
     "src/video_core/heuristics/resolution_policy.h",
+    "src/video_core/heuristics/presentation_policy.h",
+    "src/video_core/heuristics/secondary_output_policy.h",
+    "src/video_core/heuristics/font_atlas_policy.h",
     "src/video_core/heuristics/scale_policy.h",
     "src/video_core/heuristics/subpixel_cull_policy.h",
     "src/video_core/liveness/column_use.h",
@@ -37,6 +40,7 @@ DEFAULT_PATHS = [
     "src/video_core/renderer_vulkan/vk_depth_first_policy.h",
     "src/video_core/renderer_vulkan/vk_draw_reuse_policy.h",
     "src/video_core/renderer_vulkan/vk_render_pass_policy.h",
+    "src/video_core/renderer_vulkan/vk_resource_pool_policy.h",
     "src/video_core/renderer_vulkan/vk_rasterizer_stand_in.cpp",
     "src/video_core/gpu.cpp",
 ]

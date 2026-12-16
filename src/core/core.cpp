@@ -31,8 +31,8 @@
 #ifdef CITRA_NCE
 #include "core/arm/nce/arm_nce.h"
 #include "core/arm/nce/nce_session.h"
-#include "core/arm/nce/nce_support.h"
 #endif
+#include "core/arm/nce/nce_support.h"
 #if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #endif
@@ -63,6 +63,7 @@
 #include "core/hle/service/apt/apt.h"
 #include "core/hle/service/cam/cam.h"
 #include "core/hle/service/fs/archive.h"
+#include "core/hle/service/fs/fs_user.h"
 #include "core/hle/service/gsp/gsp.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
 #include "core/hle/service/ir/ir_rst.h"
@@ -231,6 +232,7 @@ SliceTally& Tally() {
 #endif
 
 System::ResultStatus System::RunLoop(bool tight_loop) try {
+    save_failed = false;
     if (GpuFault::Failed()) [[unlikely]] {
         return ResultStatus::ErrorCoreExceptionRaised;
     }
@@ -260,14 +262,20 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
     u32 param{};
     {
         std::scoped_lock lock{signal_mutex};
-        if (current_signal != Signal::None) {
+        // A guest shutdown/reset must not discard a save waiting for IPC.
+        // Leave the lifecycle signal queued until the save completes or times out.
+        if (current_signal != Signal::None &&
+            save_state_request_status != SaveStateStatus::SAVING) {
             signal = current_signal;
             param = signal_param;
             if (signal == Signal::Load || signal == Signal::Save) {
                 save_state_request_status = signal == Signal::Load ? SaveStateStatus::LOADING
                                                                   : SaveStateStatus::SAVING;
             }
-            current_signal = Signal::None;
+            if (signal == Signal::Reset || signal == Signal::Shutdown)
+                changing_title = true;
+            current_signal = after_save;
+            after_save = Signal::None;
         }
     }
     // The request stays claimed while waiting for guest I/O and during the operation.
@@ -331,6 +339,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
             System::SaveState(slot, expected_save_state);
             LOG_INFO(Core, "Save completed");
         } catch (const std::exception& e) {
+            save_failed = true;
             LOG_ERROR(Core, "Error saving: {}", e.what());
             status_details = e.what();
             return ResultStatus::ErrorSavestate;
@@ -340,6 +349,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
     } else if (save_state_request_status != SaveStateStatus::NONE &&
                (std::chrono::steady_clock::now() - save_state_request_time) >
                    std::chrono::seconds(5)) {
+        save_failed = save_state_request_status == SaveStateStatus::SAVING;
         finish_request();
         LOG_ERROR(Core, "Cannot perform save state operation due to pending async operations");
         status_details = "Cannot perform save state operation due to pending async operations";
@@ -559,14 +569,27 @@ void System::NotifyPendingWork() {
     pending_work_event.Set();
 }
 
-bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state) {
+bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state, u64 generation) {
     std::scoped_lock lock{signal_mutex};
+    return SendSignalLocked(signal, param, expected_state, generation);
+}
+
+bool System::SendSignalLocked(Signal signal, u32 param, u64 expected_state, u64 generation) {
     if (signal == Signal::Save || signal == Signal::Load) {
-        if (!ValidStateRequest(param, signal == Signal::Save) || current_signal != Signal::None ||
+        if (changing_title || (generation && generation != state_generation) ||
+            current_signal != Signal::None ||
+            !ValidStateRequest(param, signal == Signal::Save) ||
             save_state_request_status != SaveStateStatus::NONE) {
             LOG_WARNING(Core, "[SaveFix1] Ignoring busy or invalid state request for slot {}", param);
             return false;
         }
+    }
+    if (current_signal == Signal::Save &&
+        (signal == Signal::Reset || signal == Signal::Shutdown)) {
+        if (after_save != Signal::None && after_save != signal)
+            return false;
+        after_save = signal;
+        return true;
     }
     if (current_signal != signal && current_signal != Signal::None) {
         LOG_ERROR(Core, "Unable to {} as {} is ongoing", signal, current_signal);
@@ -578,6 +601,11 @@ bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state) {
     current_signal = signal;
     signal_param = param;
     return true;
+}
+
+bool System::HasPendingSave() {
+    std::scoped_lock lock{signal_mutex};
+    return current_signal == Signal::Save || save_state_request_status == SaveStateStatus::SAVING;
 }
 
 System::ResultStatus System::SingleStep() {
@@ -595,7 +623,8 @@ static constexpr bool ValidMemoryLayout(Kernel::MemoryMode mode, bool new_3ds) {
 }
 
 System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
-                                  Frontend::EmuWindow* secondary_window) {
+                                  Frontend::EmuWindow* secondary_window,
+                                  const LoadProgress& progress, std::optional<u8> reboot_mode) {
     GpuFault::reason.store(GpuFault::Reason::None);
     Settings::ResetTemporaryFrameLimit();
     FileUtil::SetCurrentRomPath(filepath);
@@ -626,10 +655,9 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
     bool used_default_mem_mode = false;
     Kernel::New3dsHwCapabilities app_n3ds_hw_capabilities;
 
-    if (m_mem_mode) {
+    if (reboot_mode) {
         // Use memory mode set by the FIRM launch parameters
-        system_mem_mode = static_cast<Kernel::MemoryMode>(m_mem_mode.value());
-        m_mem_mode = {};
+        system_mem_mode = static_cast<Kernel::MemoryMode>(*reboot_mode);
     } else {
         // Use default memory mode based on the n3ds setting
         system_mem_mode = Settings::values.is_new_3ds.GetValue() ? Kernel::MemoryMode::NewProd
@@ -709,7 +737,8 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
     if (Settings::values.is_new_3ds) {
         num_cores = 4;
     }
-    ResultStatus init_result{Init(emu_window, secondary_window, system_mem_mode, num_cores)};
+    ResultStatus init_result{
+        Init(emu_window, secondary_window, system_mem_mode, num_cores, progress)};
     if (init_result != ResultStatus::Success) {
         LOG_CRITICAL(Core, "Failed to initialize system (Error {})!",
                      static_cast<u32>(init_result));
@@ -717,6 +746,9 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
         return init_result;
     }
 
+    if (progress) {
+        progress(LoadStage::Application);
+    }
     kernel->UpdateCPUAndMemoryState(program_id, app_mem_mode, app_n3ds_hw_capabilities);
 
     // Restore any parameters that should be carried through a reset.
@@ -799,8 +831,12 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
     m_filepath = filepath;
 
     // Reset counters and set time origin to current frame
-    [[maybe_unused]] const PerfStats::Results result = GetAndResetPerfStats();
-    perf_stats->BeginSystemFrame();
+    StartPerfInterval();
+    {
+        std::scoped_lock lock{signal_mutex};
+        ++state_generation;
+        changing_title = false;
+    }
     return status;
 }
 
@@ -815,13 +851,30 @@ void System::PrepareReschedule() {
     curr_core_reschedule_pending = true;
 }
 
+void System::StartPerfInterval() {
+    std::scoped_lock lock{perf_mutex};
+    if (perf_stats && timing) {
+        published_time = timing->GetGlobalTimeUs();
+        perf_stats->GetAndResetStats(*published_time, true);
+        perf_stats->BeginSystemFrame();
+    }
+}
+
+void System::PublishFrameTime(std::chrono::microseconds time) {
+    std::scoped_lock lock{perf_mutex};
+    if (published_time) {
+        published_time = time;
+    }
+}
+
 PerfStats::Results System::GetAndResetPerfStats() {
-    return (perf_stats && timing) ? perf_stats->GetAndResetStats(timing->GetGlobalTimeUs())
-                                  : PerfStats::Results{};
+    std::scoped_lock lock{perf_mutex};
+    return published_time ? perf_stats->GetAndResetStats(*published_time) : PerfStats::Results{};
 }
 
 PerfStats::Results System::GetLastPerfStats() {
-    return perf_stats ? perf_stats->GetLastStats() : PerfStats::Results{};
+    std::scoped_lock lock{perf_mutex};
+    return published_time ? perf_stats->GetLastStats() : PerfStats::Results{};
 }
 
 double System::GetStableFrameTimeScale() {
@@ -890,18 +943,9 @@ void System::LoadAMTitles() {
 
 System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                                   Frontend::EmuWindow* secondary_window,
-                                  Kernel::MemoryMode memory_mode, u32 num_cores) {
+                                  Kernel::MemoryMode memory_mode, u32 num_cores,
+                                  const LoadProgress& progress) {
     const bool reusing_hw = memory && timing && gpu && dsp_core && custom_tex_manager;
-    // Notification for system initialization (only when GPU/surface recreation will happen).
-    if (!reusing_hw && on_init_callback) {
-        on_init_callback(true);
-    }
-    SCOPE_EXIT({
-        if (!reusing_hw && on_init_callback) {
-            on_init_callback(false);
-        }
-    });
-
     LOG_DEBUG(HW_Memory, "initialized OK");
 
     if (reusing_hw) {
@@ -917,6 +961,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         *memory, *timing, [this] { PrepareReschedule(); }, memory_mode, num_cores,
         movie.GetOverrideInitTime());
 
+    if (progress) {
+        progress(LoadStage::Cpu);
+    }
     exclusive_monitor = MakeExclusiveMonitor(*memory, num_cores);
     cpu_cores.reserve(num_cores);
     if (Settings::values.use_cpu_jit) {
@@ -1009,6 +1056,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                       Settings::values.output_device.GetValue());
     dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());
 
+    if (progress) {
+        progress(LoadStage::Services);
+    }
     const bool loading_state = save_state_status == SaveStateStatus::LOADING;
     service_manager = std::make_unique<Service::SM::ServiceManager>(*this);
     archive_manager = std::make_unique<Service::FS::ArchiveManager>(*this, !loading_state);
@@ -1033,6 +1083,14 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
     if (reusing_hw) {
         gpu->RebindTiming();
     } else {
+        // The Android activity can have been replaced during service initialization.
+        // Refresh its native windows before the renderer reads them.
+        if (on_init_callback) {
+            on_init_callback(WindowPhase::BeforeRenderer);
+        }
+        if (progress) {
+            progress(LoadStage::Renderer);
+        }
         custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
         gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
     }
@@ -1053,6 +1111,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
     LOG_DEBUG(Core, "Initialized OK");
 
     is_powered_on = true;
+    if (on_init_callback) {
+        on_init_callback(WindowPhase::Ready);
+    }
 
 #ifdef ENABLE_SCRIPTING
     // Started last and stopped first in Shutdown, so requests never see a partially built system
@@ -1159,8 +1220,25 @@ void System::Shutdown(bool is_deserializing) {
     rpc_server.reset();
 #endif
 
-    // Shutdown emulation session
+    if (on_init_callback) {
+        on_init_callback(WindowPhase::Detach);
+    }
+    // Stop publishing before any timers or statistics can be replaced.
     is_powered_on = false;
+    {
+        std::scoped_lock lock{perf_mutex};
+        published_time.reset();
+    }
+    if (kernel && kernel->AreAsyncOperationsPending()) {
+        kernel->DrainAsyncRequests();
+    }
+    // Sessions can keep FS_USER alive past the service manager. Drain while its
+    // archive manager, guest memory and timing queues are all still valid.
+    if (service_manager) {
+        if (auto fs = service_manager->GetService<Service::FS::FS_USER>("fs:USER")) {
+            fs->DrainRequests();
+        }
+    }
 
     // On save-state loads, keep host hardware objects alive (Vulkan device/swapchains/shader
     // caches, Cubeb audio sink, 274 MiB SharedBacking, Timing, CustomTexManager) so loading a
@@ -1182,7 +1260,10 @@ void System::Shutdown(bool is_deserializing) {
     if (!is_deserializing) {
         {
             std::scoped_lock lock{signal_mutex};
-            current_signal = Signal::None;
+            current_signal = after_save = Signal::None;
+            changing_title = true;
+            m_chainloadpath.clear();
+            m_mem_mode.reset();
             save_state_request_status = SaveStateStatus::NONE;
             save_state_status = SaveStateStatus::NONE;
         }
@@ -1263,16 +1344,23 @@ void System::Reset() {
 
     restore_ipc_recorder = std::move(kernel->BackupIPCRecorder());
 
+    std::string path;
+    std::optional<u8> mode;
+    {
+        std::scoped_lock lock{signal_mutex};
+        path.swap(m_chainloadpath);
+        mode = m_mem_mode;
+        m_mem_mode.reset();
+    }
     Shutdown();
 
-    if (!m_chainloadpath.empty()) {
-        m_filepath = m_chainloadpath;
-        m_chainloadpath.clear();
+    if (!path.empty()) {
+        m_filepath = std::move(path);
     }
 
     // Reload the system with the same setting
     [[maybe_unused]] const System::ResultStatus result =
-        Load(*m_emu_window, m_filepath, m_secondary_window);
+        Load(*m_emu_window, m_filepath, m_secondary_window, {}, mode);
 }
 
 void System::ApplySettings() {
@@ -1522,6 +1610,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         if (reused_hw) {
             dsp_hle->FinishStateLoad();
         }
+        StartPerfInterval();
         const auto t_post = SteadyClock::now();
         LOG_INFO(Core,
                  "LoadState phases (reuse_hw={}): shutdown {} ms, init {} ms, cores {} ms, "

@@ -25,8 +25,6 @@ namespace {
 
 /// A frame with more steps than this is not looked at
 constexpr std::size_t MAX_STEPS = 4096;
-/// Cap on distinct display-target addresses retained in FrameLiveness's shown-places table.
-constexpr std::size_t MAX_SHOWN_PLACES = 16;
 /// Times the same copy, transfer or fill is told apart between two images put up for display
 constexpr u32 MAX_OCCURRENCES = 255;
 
@@ -1144,7 +1142,7 @@ void FrameLiveness::NotePlace(Places& places, const MemoryRange& place) const {
         places, [&place](const ShownPlace& other) { return other.range == place; });
     if (known != places.end()) {
         known->last_frame = frame;
-    } else if (places.size() < MAX_SHOWN_PLACES) {
+    } else if (places.size() < LivenessGraphSolver::Thresholds::MAX_SHOWN_PLACES) {
         places.push_back(ShownPlace{place, frame});
     } else {
         *std::ranges::min_element(places, {}, &ShownPlace::last_frame) = ShownPlace{place, frame};
@@ -1234,7 +1232,7 @@ void FrameLiveness::Mispredicted(const char* reader, const MemoryRange& range) {
     events++;
 }
 
-void FrameLiveness::LookAtLastFrames() {
+void FrameLiveness::LookAtLastFrames(u64 current_hash) {
     if (too_many_steps || previous_too_many_steps) {
         trust_policy.ResetStreaks();
         return;
@@ -1249,7 +1247,6 @@ void FrameLiveness::LookAtLastFrames() {
         explained = true;
         Explain();
     }
-    const u64 current_hash = LivenessGraphSolver::HashSteps(current);
     const auto result = solver.Solve(previous, previous_hash, current, current_hash, shown_places);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     if (!result.from_cache && current != previous) {
@@ -1270,7 +1267,8 @@ void FrameLiveness::EndFrame() {
     }
     frame++;
     events++;
-    LookAtLastFrames();
+    const u64 current_hash = LivenessGraphSolver::HashSteps(current);
+    LookAtLastFrames(current_hash);
 
     constexpr auto index = [](Kind kind) { return static_cast<std::size_t>(kind); };
     const u32 total_left_out = left_out[index(Kind::Draw)] + left_out[index(Kind::Copy)] +
@@ -1347,7 +1345,7 @@ void FrameLiveness::EndFrame() {
         }
     }
 
-    previous_hash = LivenessGraphSolver::HashSteps(current);
+    previous_hash = current_hash;
     previous.swap(current);
     current.clear();
 #ifdef CITRA_ENABLE_TRACE_MARKERS

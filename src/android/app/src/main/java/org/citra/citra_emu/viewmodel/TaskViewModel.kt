@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class TaskViewModel : ViewModel() {
     val result: StateFlow<Any> get() = _result
@@ -24,30 +25,23 @@ class TaskViewModel : ViewModel() {
     val cancelled: StateFlow<Boolean> get() = _cancelled
     private val _cancelled = MutableStateFlow(false)
 
-    lateinit var task: () -> Any
-
-    fun clear() {
-        _result.value = Any()
-        _isComplete.value = false
-        _isRunning.value = false
-        _cancelled.value = false
-    }
-
     fun setCancelled(value: Boolean) {
         _cancelled.value = value
     }
 
-    fun runTask() {
-        if (isRunning.value) {
+    fun runTask(work: (suspend () -> Any)?, interrupted: String) {
+        if (isRunning.value || isComplete.value) return
+        // Rotation keeps the ViewModel. Process restoration keeps only the dialog arguments.
+        if (work == null) {
+            _result.value = interrupted
+            _isComplete.value = true
             return
         }
         _isRunning.value = true
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val res = task()
-            _result.value = res
-            _isComplete.value = true
+        viewModelScope.launch {
+            _result.value = withContext(Dispatchers.IO) { work() }
             _isRunning.value = false
+            _isComplete.value = true
         }
     }
 }

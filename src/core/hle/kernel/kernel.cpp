@@ -49,6 +49,17 @@ KernelSystem::KernelSystem(Memory::MemorySystem& memory, Core::Timing& timing,
     next_thread_id = 1;
 }
 
+void KernelSystem::DrainAsyncRequests() {
+    for (const auto& manager : thread_managers) {
+        for (const auto& thread : manager->GetThreadList()) {
+            auto& callback = thread->wakeup_callback;
+            if (callback && !callback->SupportsSerialization()) {
+                callback.reset();
+            }
+        }
+    }
+}
+
 /// Shutdown the kernel
 KernelSystem::~KernelSystem() {
     ResetThreadIDs();

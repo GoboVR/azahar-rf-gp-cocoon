@@ -45,6 +45,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.HomeNavigationDirections
 import org.citra.citra_emu.NativeLibrary
@@ -444,7 +445,6 @@ class GameAdapter(
                 )
             ) {
                 IndeterminateProgressDialogFragment.newInstance(
-                    activity,
                     R.string.uninstalling,
                     false,
                     uninstallAction
@@ -560,18 +560,25 @@ class GameAdapter(
         }
 
         val loadStateButton = bottomSheetView.findViewById<MaterialButton>(R.id.load_state)
-        val savestates = if (game.titleId != 0L) {
-            NativeLibrary.getSavestateInfoForTitle(game.titleId)?.filter { it.isReadable }?.sortedBy { it.slot }
-        } else {
-            null
-        }
-        if (savestates.isNullOrEmpty()) {
-            loadStateButton.alpha = 0.38f
-            loadStateButton.setOnClickListener {
-                Toast.makeText(context, R.string.no_savestates, Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            loadStateButton.setOnClickListener {
+        loadStateButton.setOnClickListener {
+            loadStateButton.isEnabled = false
+            activity.lifecycleScope.launch {
+                val all = try {
+                    withContext(Dispatchers.IO) {
+                        NativeLibrary.getSavestateInfoForTitle(game.titleId).orEmpty()
+                    }
+                } finally {
+                    loadStateButton.isEnabled = true
+                }
+                if (!bottomSheetDialog.isShowing || !view.isAttachedToWindow) return@launch
+                val savestates = all.filter { it.isReadable }.sortedBy { it.slot }
+                if (savestates.isEmpty()) {
+                    val message = if (all.any { it.buildMismatch }) {
+                        R.string.core_error_savestate_build_mismatch
+                    } else R.string.no_savestates
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
                 val labels = savestates.map { it.label(context) }.toTypedArray()
 
                 MaterialAlertDialogBuilder(context)
@@ -579,11 +586,11 @@ class GameAdapter(
                     .setItems(labels) { _, which ->
                         val chosen = savestates[which]
                         preferences.edit()
-                            .putLong(holder.game.keyLastPlayedTime, System.currentTimeMillis())
+                            .putLong(game.keyLastPlayedTime, System.currentTimeMillis())
                             .apply()
                         bottomSheetDialog.dismiss()
                         val action = HomeNavigationDirections.actionGlobalEmulationActivity(
-                            holder.game,
+                            game,
                             chosen.slot
                         )
                         view.findNavController().navigate(action)

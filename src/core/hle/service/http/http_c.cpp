@@ -6,13 +6,18 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
+#include <span>
 #include <tuple>
 #include <unordered_map>
 #include <boost/algorithm/string/replace.hpp>
 #include <cryptopp/aes.h>
 #include <cryptopp/modes.h>
 #include <fmt/format.h>
+#ifdef ANDROID
+#include "common/android_session.h"
+#endif
 #include "common/archives.h"
 #include "common/assert.h"
 #include "common/file_util.h"
@@ -163,8 +168,14 @@ static void SerializeChunkedMultipartPostData(httplib::DataSink& sink,
     sink.os << httplib::detail::serialize_multipart_formdata_finish(boundary);
 }
 
+// The client ignores the header writer's return value. Unwind before it flushes
+// its local header buffer if close raced with connection establishment.
+struct TransferCancelled {};
+
 std::size_t Context::HandleHeaderWrite(std::vector<Context::RequestHeader>& pending_headers,
                                        httplib::Stream& strm, httplib::Headers& httplib_headers) {
+    if (IsCancelled())
+        throw TransferCancelled{};
     std::vector<Context::RequestHeader> final_headers;
     std::vector<Context::RequestHeader>::iterator it_pending_headers;
     httplib::Headers::iterator it_httplib_headers;
@@ -239,11 +250,23 @@ std::string Context::ParseMultipartFormData() {
 
 Context::~Context() {
     Cancel();
+    StopTransfer();
 
     // Wait for the request thread to exit.
     if (request_future.valid()) {
         request_future.wait();
     }
+}
+
+void Context::StopTransfer() {
+    // httplib may take the socket lock during connect. Never hold body_mutex here.
+    std::function<void()> stop;
+    {
+        std::scoped_lock lock{body_mutex};
+        stop.swap(stop_transfer);
+    }
+    if (stop)
+        stop();
 }
 
 void Context::Cancel() {
@@ -264,6 +287,8 @@ void Context::Cancel() {
 bool Context::OnResponseHeaders() {
     {
         std::scoped_lock lock(body_mutex);
+        if (cancelled)
+            return false;
         headers_received = true;
     }
     body_cv.notify_all();
@@ -308,15 +333,40 @@ void Context::FinishTransfer() {
     body_cv.notify_all();
 }
 
-bool Context::WaitForResponseHeaders(std::optional<std::chrono::nanoseconds> timeout) {
-    std::unique_lock lock(body_mutex);
-    const auto ready = [this] { return headers_received || transfer_finished || cancelled; };
-
-    if (timeout) {
-        return body_cv.wait_for(lock, *timeout, ready);
+// Stop joins the IPC worker. Do not require a response from a remote server
+// (or another guest thread supplying POST data) in order to terminate the client.
+static bool WaitForResponse(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
+                            const Kernel::HLERequestContext& request,
+                            std::optional<std::chrono::nanoseconds> timeout, auto ready) {
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    while (!ready()) {
+#ifdef ANDROID
+        if (AndroidSession::Stopped())
+            return false;
+#endif
+        if (request.IsCancelled()) {
+            return false;
+        }
+        nanoseconds slice = milliseconds(100);
+        if (timeout) {
+            const auto elapsed = duration_cast<nanoseconds>(steady_clock::now() - start);
+            if (elapsed >= *timeout) {
+                return false;
+            }
+            slice = std::min(slice, *timeout - elapsed);
+        }
+        cv.wait_for(lock, slice);
     }
-    body_cv.wait(lock, ready);
     return true;
+}
+
+bool Context::WaitForResponseHeaders(std::optional<std::chrono::nanoseconds> timeout,
+                                     const Kernel::HLERequestContext& request) {
+    std::unique_lock lock(body_mutex);
+    return WaitForResponse(body_cv, lock, request, timeout, [this] {
+        return headers_received || transfer_finished || cancelled;
+    });
 }
 
 bool Context::ResponseHeadersAvailable() {
@@ -326,7 +376,8 @@ bool Context::ResponseHeadersAvailable() {
 
 Context::ReceiveResult Context::ReceiveBody(std::size_t size,
                                             std::optional<std::chrono::nanoseconds> timeout,
-                                            std::vector<u8>& out) {
+                                            std::vector<u8>& out,
+                                            const Kernel::HLERequestContext& request) {
     ReceiveResult result;
     std::unique_lock lock(body_mutex);
 
@@ -338,17 +389,13 @@ Context::ReceiveResult Context::ReceiveBody(std::size_t size,
         return cancelled || transfer_finished || (body_buffer.size() - body_buffer_pos) > size;
     };
 
-    if (timeout) {
-        if (!body_cv.wait_for(lock, *timeout, ready)) {
-            requested_body_size = 0;
-            body_cv.notify_all();
-            result.timed_out = true;
-            return result;
-        }
-    } else {
-        body_cv.wait(lock, ready);
-    }
+    const bool received = WaitForResponse(body_cv, lock, request, timeout, ready);
     requested_body_size = 0;
+    if (!received) {
+        body_cv.notify_all();
+        result.timed_out = true;
+        return result;
+    }
 
     const std::size_t available = body_buffer.size() - body_buffer_pos;
     const std::size_t to_copy = std::min(size, available);
@@ -476,18 +523,48 @@ void Context::MakeRequest() {
     }
 }
 
+template <class Client>
+static bool SendWithCancellation(Context& context, const std::shared_ptr<Client>& client,
+                                 httplib::Request& request, httplib::Error& error) {
+    // Limit the connect phase, during which httplib serializes stop() with connect().
+    client->set_connection_timeout(15);
+    {
+        std::scoped_lock lock{context.body_mutex};
+        if (context.cancelled) {
+            error = httplib::Error::Canceled;
+            return false;
+        }
+        context.stop_transfer = [weak = std::weak_ptr<Client>{client}] {
+            if (auto active = weak.lock())
+                active->stop();
+        };
+    }
+    SCOPE_EXIT({
+        std::scoped_lock lock{context.body_mutex};
+        context.stop_transfer = {};
+    });
+    try {
+        if (!context.IsCancelled())
+            return client->send(request, context.response, error);
+    } catch (const TransferCancelled&) {
+        // The connection opened after the close worker had already called stop().
+    }
+    error = httplib::Error::Canceled;
+    return false;
+}
+
 void Context::MakeRequestNonSSL(httplib::Request& request, const Common::URLInfo& url_info,
                                 std::vector<Context::RequestHeader>& pending_headers) {
     httplib::Error error{-1};
-    std::unique_ptr<httplib::Client> client =
-        std::make_unique<httplib::Client>(url_info.host, url_info.port);
+    std::shared_ptr<httplib::Client> client =
+        std::make_shared<httplib::Client>(url_info.host, url_info.port);
 
     client->set_header_writer(
         [this, &pending_headers](httplib::Stream& strm, httplib::Headers& httplib_headers) {
             return HandleHeaderWrite(pending_headers, strm, httplib_headers);
         });
 
-    if (!client->send(request, response, error)) {
+    if (!SendWithCancellation(*this, client, request, error)) {
         LOG_ERROR(Service_HTTP, "Request failed: {}: {}", error, httplib::to_string(error));
         state = RequestState::Completed;
     } else {
@@ -528,13 +605,13 @@ void Context::MakeRequestSSL(httplib::Request& request, const Common::URLInfo& u
         key_size = static_cast<long>(client_cert->private_key.size());
     }
 
-    std::unique_ptr<httplib::SSLClient> client;
+    std::shared_ptr<httplib::SSLClient> client;
     if (cert_data && key_data) {
         cert = d2i_X509(nullptr, &cert_data, cert_size);
         key = d2i_PrivateKey(EVP_PKEY_RSA, nullptr, &key_data, key_size);
-        client = std::make_unique<httplib::SSLClient>(url_info.host, url_info.port, cert, key);
+        client = std::make_shared<httplib::SSLClient>(url_info.host, url_info.port, cert, key);
     } else {
-        client = std::make_unique<httplib::SSLClient>(url_info.host, url_info.port);
+        client = std::make_shared<httplib::SSLClient>(url_info.host, url_info.port);
     }
 
     // TODO(B3N30): Check for SSLOptions-Bits and set the verify method accordingly
@@ -547,7 +624,7 @@ void Context::MakeRequestSSL(httplib::Request& request, const Common::URLInfo& u
             return HandleHeaderWrite(pending_headers, strm, httplib_headers);
         });
 
-    if (!client->send(request, response, error)) {
+    if (!SendWithCancellation(*this, client, request, error)) {
         LOG_ERROR(Service_HTTP, "Request failed: {}: {}", error, httplib::to_string(error));
         state = RequestState::Completed;
     } else {
@@ -559,9 +636,10 @@ void Context::MakeRequestSSL(httplib::Request& request, const Common::URLInfo& u
 }
 
 bool Context::ContentProvider(size_t offset, size_t length, httplib::DataSink& sink) {
-    if (!post_data_raw.empty()) {
-        sink.write(post_data_raw.data() + offset, length);
-    }
+    if (IsCancelled())
+        return false;
+    if (!post_data_raw.empty() && !sink.write(post_data_raw.data() + offset, length))
+        return false;
 
     // This state is set after sending the request, even if it hasn't received a response yet
     state = RequestState::ReceivingResponse;
@@ -570,6 +648,8 @@ bool Context::ContentProvider(size_t offset, size_t length, httplib::DataSink& s
 
 bool Context::ChunkedContentProvider(size_t offset, httplib::DataSink& sink) {
     finish_post_data.Wait();
+    if (IsCancelled())
+        return false;
 
     switch (post_data_type) {
     case PostDataType::AsciiForm:
@@ -581,6 +661,8 @@ bool Context::ChunkedContentProvider(size_t offset, httplib::DataSink& sink) {
     // Write the data values
     case PostDataType::Raw:
         for (const auto& data : post_data) {
+            if (IsCancelled())
+                return false;
             sink.os << data.second.value;
         }
         break;
@@ -749,83 +831,57 @@ void HTTP_C::ReceiveDataTimeout(Kernel::HLERequestContext& ctx) {
     ReceiveDataImpl(ctx, true);
 }
 
+static std::optional<std::chrono::nanoseconds> PopTimeout(IPC::RequestParser& rp, bool timeout) {
+    if (!timeout) {
+        return std::nullopt;
+    }
+    const auto nanos = rp.Pop<u64>();
+    LOG_DEBUG(Service_HTTP, "Response timeout={} ns", nanos);
+    return std::chrono::nanoseconds(nanos);
+}
+
 void HTTP_C::ReceiveDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
     IPC::RequestParser rp(ctx);
-
-    struct AsyncData {
-        // Input
-        u64 timeout_nanos = 0;
-        bool timeout;
-        Context::Handle context_handle;
-        u32 buffer_size;
-        Kernel::MappedBuffer* buffer;
-        // Output
-        std::vector<u8> received_data;
-        bool completed = false;
-        Result async_res = ResultSuccess;
-    };
-    std::shared_ptr<AsyncData> async_data = std::make_shared<AsyncData>();
-    async_data->timeout = timeout;
-    async_data->context_handle = rp.Pop<u32>();
-    async_data->buffer_size = rp.Pop<u32>();
-
-    if (timeout) {
-        async_data->timeout_nanos = rp.Pop<u64>();
-        LOG_DEBUG(Service_HTTP, "called, timeout={}", async_data->timeout_nanos);
-    } else {
-        LOG_DEBUG(Service_HTTP, "called");
-    }
-    async_data->buffer = &rp.PopMappedBuffer();
-
-    if (!PerformStateChecks(ctx, rp, async_data->context_handle)) {
+    const auto handle = rp.Pop<u32>();
+    const auto size = rp.Pop<u32>();
+    const auto limit = PopTimeout(rp, timeout);
+    auto* buffer = &rp.PopMappedBuffer();
+    if (!PerformStateChecks(ctx, rp, handle)) {
         return;
     }
 
+    struct Body {
+        std::vector<u8> bytes;
+        Context::ReceiveResult result;
+    };
+    const auto body = std::make_shared<Body>();
+    const auto owner = contexts.at(handle);
     ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            Context& http_context = GetContext(async_data->context_handle);
-
-            const auto res = http_context.ReceiveBody(
-                async_data->buffer_size,
-                async_data->timeout
-                    ? std::optional(std::chrono::nanoseconds(async_data->timeout_nanos))
-                    : std::nullopt,
-                async_data->received_data);
-
-            if (res.timed_out) {
-                async_data->async_res = ErrorTimeout;
-            } else {
-                async_data->completed = res.completed;
-            }
-
+        [owner, body, size, limit](Kernel::HLERequestContext& request) {
+            body->result = owner->ReceiveBody(size, limit, body->bytes, request);
             return 0;
         },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            IPC::RequestBuilder rb(ctx, static_cast<u16>(ctx.CommandHeader().command_id.Value()), 1,
-                                   0);
-            if (async_data->async_res != ResultSuccess) {
-                rb.Push(async_data->async_res);
+        [this, owner, body, buffer, handle, size](Kernel::HLERequestContext& request) {
+            if (!CanDeliver(request, handle, owner)) {
                 return;
             }
-
-            Context& http_context = GetContext(async_data->context_handle);
-
-            if (!async_data->received_data.empty()) {
-                async_data->buffer->Write(async_data->received_data.data(), 0,
-                                          async_data->received_data.size());
+            IPC::RequestBuilder rb(request, 1, 0);
+            if (body->result.timed_out) {
+                rb.Push(ErrorTimeout);
+                return;
             }
-            http_context.current_copied_data += async_data->received_data.size();
-
-            if (async_data->completed) {
-                http_context.state = RequestState::Completed;
+            if (!body->bytes.empty()) {
+                buffer->Write(body->bytes.data(), 0, body->bytes.size());
+            }
+            owner->current_copied_data += body->bytes.size();
+            if (body->result.completed) {
+                owner->state = RequestState::Completed;
                 rb.Push(ResultSuccess);
             } else {
                 rb.Push(ErrorBufferSmall);
             }
-
             LOG_DEBUG(Service_HTTP, "Receive: buffer_size={}, total_copied={}, total_body={}",
-                      async_data->buffer_size, http_context.current_copied_data,
-                      http_context.total_download_size_bytes.load());
+                      size, owner->current_copied_data, owner->total_download_size_bytes.load());
         });
 }
 
@@ -948,8 +1004,12 @@ void HTTP_C::CloseContext(Kernel::HLERequestContext& ctx) {
 
     ctx.RunAsync(
         [async_data](Kernel::HLERequestContext& ctx) {
-            // Destroying the Context may block due to the wait in the
-            // Context destructor.
+            // Other callbacks may pin this context. Keep the request wait off their thread.
+            async_data->context->StopTransfer();
+            auto& future = async_data->context->request_future;
+            if (future.valid()) {
+                future.wait();
+            }
             async_data->context.reset();
             return 0;
         },
@@ -1566,84 +1626,58 @@ void HTTP_C::GetResponseDataTimeout(Kernel::HLERequestContext& ctx) {
     GetResponseDataImpl(ctx, true);
 }
 
-void HTTP_C::GetResponseDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
-    IPC::RequestParser rp(ctx);
-
-    struct AsyncData {
-        // Input
-        u32 context_handle;
-        bool timeout;
-        u64 timeout_nanos;
-        u32 data_max_len;
-        Kernel::MappedBuffer* data_buffer;
-        // Output
-        Result async_res = ResultSuccess;
-    };
-    std::shared_ptr<AsyncData> async_data = std::make_shared<AsyncData>();
-
-    async_data->timeout = timeout;
-    async_data->context_handle = rp.Pop<u32>();
-    async_data->data_max_len = rp.Pop<u32>();
-    if (timeout) {
-        async_data->timeout_nanos = rp.Pop<u64>();
-    }
-    async_data->data_buffer = &rp.PopMappedBuffer();
-
-    if (!PerformStateChecks(ctx, rp, async_data->context_handle)) {
+template <typename Reply>
+void HTTP_C::WithResponseHeaders(Kernel::HLERequestContext& ctx, IPC::RequestParser& rp,
+                                 Context::Handle handle,
+                                 std::optional<std::chrono::nanoseconds> timeout, Reply reply) {
+    if (!PerformStateChecks(ctx, rp, handle)) {
         return;
     }
-
+    const auto owner = contexts.at(handle);
+    const auto ready = std::make_shared<bool>(false);
     ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            Context& http_context = GetContext(async_data->context_handle);
-
-            if (!http_context.WaitForResponseHeaders(
-                    async_data->timeout
-                        ? std::optional(std::chrono::nanoseconds(async_data->timeout_nanos))
-                        : std::nullopt)) {
-                async_data->async_res = ErrorTimeout;
-            }
-
+        [owner, ready, timeout](Kernel::HLERequestContext& request) {
+            *ready = owner->WaitForResponseHeaders(timeout, request);
             return 0;
         },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            IPC::RequestBuilder rb(ctx, 2, 0);
-            if (async_data->async_res != ResultSuccess) {
-                rb.Push(async_data->async_res);
+        [this, handle, owner, ready, reply](Kernel::HLERequestContext& request) {
+            // RunAsync joins the worker before delivery. A close or cancellation
+            // during the wait takes precedence over a timeout.
+            if (!CanDeliver(request, handle, owner)) {
                 return;
             }
-
-            Context& http_context = GetContext(async_data->context_handle);
-            auto& headers = http_context.response.headers;
-            std::vector<u8> out;
-
-            if (async_data->timeout) {
-                LOG_DEBUG(Service_HTTP, "timeout={}", async_data->timeout_nanos);
-            } else {
-                LOG_DEBUG(Service_HTTP, "");
+            if (!*ready) {
+                LOG_DEBUG(Service_HTTP, "Timed out waiting for response headers");
+                IPC::RequestBuilder rb(request, 1, 0);
+                rb.Push(ErrorTimeout);
+                return;
             }
-
-            // httplib does not keep the raw HTTP header data, so we need to reconstruct it.
-            // Sadly, the order of headers is lost, but for now it's good enough.
-            std::string hdr =
-                fmt::format("{} {} {}\r\n", http_context.response.version,
-                            http_context.response.status, http_context.response.reason);
-            out.insert(out.end(), hdr.begin(), hdr.end());
-
-            for (auto& h : headers) {
-                hdr = fmt::format("{}: {}\r\n", h.first, h.second);
-                out.insert(out.end(), hdr.begin(), hdr.end());
-            }
-
-            hdr = "\r\n";
-            out.insert(out.end(), hdr.begin(), hdr.end());
-
-            size_t write_size = std::min(out.size(), async_data->data_buffer->GetSize());
-            async_data->data_buffer->Write(out.data(), 0, write_size);
-
-            rb.Push(ResultSuccess);
-            rb.Push(static_cast<u32>(write_size));
+            reply(request, *owner);
         });
+}
+
+void HTTP_C::GetResponseDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
+    IPC::RequestParser rp(ctx);
+    const auto handle = rp.Pop<u32>();
+    rp.Pop<u32>(); // The mapped buffer supplies the actual output capacity.
+    const auto limit = PopTimeout(rp, timeout);
+    auto* buffer = &rp.PopMappedBuffer();
+    WithResponseHeaders(ctx, rp, handle, limit,
+                        [buffer](Kernel::HLERequestContext& request, Context& context) {
+        IPC::RequestBuilder rb(request, 2, 0);
+        // httplib keeps parsed headers, so reconstruct the status line and fields.
+        const auto& response = context.response;
+        std::string out = fmt::format("{} {} {}\r\n", response.version, response.status,
+                                      response.reason);
+        for (const auto& [name, value] : response.headers) {
+            fmt::format_to(std::back_inserter(out), "{}: {}\r\n", name, value);
+        }
+        out += "\r\n";
+        const auto written = std::min(out.size(), buffer->GetSize());
+        buffer->Write(out.data(), 0, written);
+        rb.Push(ResultSuccess);
+        rb.Push(static_cast<u32>(written));
+    });
 }
 
 void HTTP_C::GetResponseHeader(Kernel::HLERequestContext& ctx) {
@@ -1656,95 +1690,36 @@ void HTTP_C::GetResponseHeaderTimeout(Kernel::HLERequestContext& ctx) {
 
 void HTTP_C::GetResponseHeaderImpl(Kernel::HLERequestContext& ctx, bool timeout) {
     IPC::RequestParser rp(ctx);
-
-    struct AsyncData {
-        // Input
-        u32 context_handle;
-        u32 name_len;
-        u32 value_max_len;
-        bool timeout;
-        u64 timeout_nanos;
-        std::span<const u8> header_name;
-        Kernel::MappedBuffer* value_buffer;
-        // Output
-        Result async_res = ResultSuccess;
-    };
-    std::shared_ptr<AsyncData> async_data = std::make_shared<AsyncData>();
-
-    async_data->timeout = timeout;
-    async_data->context_handle = rp.Pop<u32>();
-    async_data->name_len = rp.Pop<u32>();
-    async_data->value_max_len = rp.Pop<u32>();
-    if (timeout) {
-        async_data->timeout_nanos = rp.Pop<u64>();
-    }
-    async_data->header_name = rp.PopStaticBuffer();
-    async_data->value_buffer = &rp.PopMappedBuffer();
-
-    if (!PerformStateChecks(ctx, rp, async_data->context_handle)) {
-        return;
-    }
-
-    ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            Context& http_context = GetContext(async_data->context_handle);
-
-            if (!http_context.WaitForResponseHeaders(
-                    async_data->timeout
-                        ? std::optional(std::chrono::nanoseconds(async_data->timeout_nanos))
-                        : std::nullopt)) {
-                async_data->async_res = ErrorTimeout;
+    const auto handle = rp.Pop<u32>();
+    const auto name_len = rp.Pop<u32>();
+    rp.Pop<u32>(); // The mapped buffer supplies the actual output capacity.
+    const auto limit = PopTimeout(rp, timeout);
+    const std::span<const u8> name = rp.PopStaticBuffer();
+    auto* buffer = &rp.PopMappedBuffer();
+    WithResponseHeaders(ctx, rp, handle, limit,
+                        [name, name_len, buffer](Kernel::HLERequestContext& request, Context& context) {
+        IPC::RequestBuilder rb(request, 2, 2);
+        std::string key(reinterpret_cast<const char*>(name.data()),
+                        std::min<std::size_t>(name_len, name.size()));
+        Common::TruncateString(key);
+        const auto& headers = context.response.headers;
+        const auto header = headers.find(key);
+        if (header == headers.end()) {
+            LOG_DEBUG(Service_HTTP, "header={} not found", key);
+            rb.Push(ErrorHeaderNotFound);
+            rb.Push(0);
+        } else {
+            // Report the full size even when the guest buffer only fits a prefix.
+            const auto& value = header->second;
+            if (const auto capacity = buffer->GetSize()) {
+                const auto text = value.substr(0, capacity - 1);
+                buffer->Write(text.c_str(), 0, text.size() + 1);
             }
-
-            return 0;
-        },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            IPC::RequestBuilder rb(ctx, static_cast<u16>(ctx.CommandHeader().command_id.Value()), 2,
-                                   2);
-            if (async_data->async_res != ResultSuccess) {
-                rb.Push(async_data->async_res);
-                return;
-            }
-
-            std::string header_name_str(
-                reinterpret_cast<const char*>(async_data->header_name.data()),
-                async_data->name_len);
-            Common::TruncateString(header_name_str);
-
-            Context& http_context = GetContext(async_data->context_handle);
-
-            auto& headers = http_context.response.headers;
-            u32 copied_size = 0;
-
-            if (async_data->timeout) {
-                LOG_DEBUG(Service_HTTP, "header={}, max_len={}, timeout={}", header_name_str,
-                          async_data->value_buffer->GetSize(), async_data->timeout_nanos);
-            } else {
-                LOG_DEBUG(Service_HTTP, "header={}, max_len={}", header_name_str,
-                          async_data->value_buffer->GetSize());
-            }
-
-            auto header = headers.find(header_name_str);
-            if (header != headers.end()) {
-                std::string header_value = header->second;
-                copied_size = static_cast<u32>(header_value.size());
-                if (header_value.size() >= async_data->value_buffer->GetSize()) {
-                    header_value.resize(async_data->value_buffer->GetSize() - 1);
-                }
-                header_value.push_back('\0');
-                async_data->value_buffer->Write(header_value.data(), 0, header_value.size());
-            } else {
-                LOG_DEBUG(Service_HTTP, "header={} not found", header_name_str);
-                rb.Push(ErrorHeaderNotFound);
-                rb.Push(0);
-                rb.PushMappedBuffer(*async_data->value_buffer);
-                return;
-            }
-
             rb.Push(ResultSuccess);
-            rb.Push(copied_size);
-            rb.PushMappedBuffer(*async_data->value_buffer);
-        });
+            rb.Push(static_cast<u32>(value.size()));
+        }
+        rb.PushMappedBuffer(*buffer);
+    });
 }
 
 void HTTP_C::GetResponseStatusCode(Kernel::HLERequestContext& ctx) {
@@ -1757,62 +1732,16 @@ void HTTP_C::GetResponseStatusCodeTimeout(Kernel::HLERequestContext& ctx) {
 
 void HTTP_C::GetResponseStatusCodeImpl(Kernel::HLERequestContext& ctx, bool timeout) {
     IPC::RequestParser rp(ctx);
-
-    struct AsyncData {
-        // Input
-        Context::Handle context_handle;
-        bool timeout;
-        u64 timeout_nanos = 0;
-        // Output
-        Result async_res = ResultSuccess;
-    };
-    std::shared_ptr<AsyncData> async_data = std::make_shared<AsyncData>();
-
-    async_data->context_handle = rp.Pop<u32>();
-    async_data->timeout = timeout;
-
-    if (timeout) {
-        async_data->timeout_nanos = rp.Pop<u64>();
-        LOG_INFO(Service_HTTP, "called, timeout={}", async_data->timeout_nanos);
-    } else {
-        LOG_INFO(Service_HTTP, "called");
-    }
-
-    if (!PerformStateChecks(ctx, rp, async_data->context_handle)) {
-        return;
-    }
-
-    ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            Context& http_context = GetContext(async_data->context_handle);
-
-            if (!http_context.WaitForResponseHeaders(
-                    async_data->timeout
-                        ? std::optional(std::chrono::nanoseconds(async_data->timeout_nanos))
-                        : std::nullopt)) {
-                LOG_DEBUG(Service_HTTP, "Status code: {}", "timeout");
-                async_data->async_res = ErrorTimeout;
-            }
-            return 0;
-        },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            if (async_data->async_res != ResultSuccess) {
-                IPC::RequestBuilder rb(
-                    ctx, static_cast<u16>(ctx.CommandHeader().command_id.Value()), 1, 0);
-                rb.Push(async_data->async_res);
-                return;
-            }
-
-            Context& http_context = GetContext(async_data->context_handle);
-
-            const u32 response_code = http_context.response.status;
-            LOG_DEBUG(Service_HTTP, "Status code: {}, response_code={}", "good", response_code);
-
-            IPC::RequestBuilder rb(ctx, static_cast<u16>(ctx.CommandHeader().command_id.Value()), 2,
-                                   0);
-            rb.Push(ResultSuccess);
-            rb.Push(response_code);
-        });
+    const auto handle = rp.Pop<u32>();
+    const auto limit = PopTimeout(rp, timeout);
+    WithResponseHeaders(ctx, rp, handle, limit,
+                        [](Kernel::HLERequestContext& request, Context& context) {
+        const u32 status = context.response.status;
+        LOG_DEBUG(Service_HTTP, "Status code: {}", status);
+        IPC::RequestBuilder rb(request, 2, 0);
+        rb.Push(ResultSuccess);
+        rb.Push(status);
+    });
 }
 
 void HTTP_C::AddTrustedRootCA(Kernel::HLERequestContext& ctx) {
@@ -2276,6 +2205,24 @@ bool HTTP_C::PerformStateChecks(Kernel::HLERequestContext& ctx, IPC::RequestPars
     }
 
     return EnsureContextExists(rp, context_handle);
+}
+
+bool HTTP_C::CanDeliver(Kernel::HLERequestContext& ctx, Context::Handle handle,
+                        const std::shared_ptr<Context>& owner) {
+    // The service map is only examined on the emulation thread.
+    const auto current = contexts.find(handle);
+    if (current == contexts.end() || current->second != owner || ctx.IsCancelled()) {
+        IPC::RequestBuilder rb(ctx, 1, 0);
+        rb.Push(ErrorContextNotFound);
+        return false;
+    }
+    std::scoped_lock lock{owner->body_mutex};
+    if (owner->cancelled) {
+        IPC::RequestBuilder rb(ctx, 1, 0);
+        rb.Push(ErrorStateError);
+        return false;
+    }
+    return true;
 }
 
 bool HTTP_C::EnsureContextExists(IPC::RequestParser rp, Context::Handle context_handle) {

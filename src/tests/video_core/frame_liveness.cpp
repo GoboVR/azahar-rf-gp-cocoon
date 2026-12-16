@@ -127,6 +127,67 @@ TEST_CASE("LivenessGraphSolver: two-frame liveness, dead eye drop, and KeepForLa
     CHECK(solver.LooksMade() == 1);
 }
 
+TEST_CASE("Liveness cache follows display ranges without keying on frame numbers",
+          "[video_core][liveness]") {
+    constexpr PAddr source = 0x18000000;
+    constexpr PAddr output = 0x18400000;
+    constexpr u32 pitch = 240 * 4;
+    constexpr u32 rows = 400;
+    constexpr u32 bytes = pitch * rows;
+    std::vector<LivenessStep> frame(3);
+    for (u32 i = 0; i < 2; ++i) {
+        auto& fill = frame[i];
+        fill.key = i + 1;
+        fill.kind = LivenessKind::Fill;
+        fill.writes[0] = {source + i * bytes, source + (i + 1) * bytes};
+        fill.replaces = fill.renews = true;
+    }
+    auto& transfer = frame[2];
+    transfer.key = 3;
+    transfer.kind = LivenessKind::Transfer;
+    transfer.shown = transfer.is_image = transfer.replaces = transfer.renews = true;
+    transfer.writes[0] = {output, output + 2 * bytes};
+    transfer.last_row = 2 * rows;
+    transfer.row_bytes[0] = pitch;
+    transfer.buffer_start[0] = output;
+    transfer.reads.push_back({source, source + 2 * bytes});
+    transfer.links.push_back({.how = LivenessLink::How::Mapped,
+                              .scale = 1.f,
+                              .row_bytes = pitch,
+                              .rows = 2 * rows});
+
+    LivenessGraphSolver solver;
+    const u64 hash = LivenessGraphSolver::HashSteps(frame);
+    std::vector<LivenessShownPlace> shown{{{output, output + bytes}, 1}};
+    const auto solve = [&] { return solver.Solve(frame, hash, frame, hash, shown); };
+    const auto check = [&](bool cached, bool first, bool second) {
+        const auto result = solve();
+        REQUIRE(result.converged);
+        CHECK(result.from_cache == cached);
+        const auto* a = FindOutcome(result.outcomes, 1);
+        const auto* b = FindOutcome(result.outcomes, 2);
+        REQUIRE(a);
+        REQUIRE(b);
+        CHECK(a->needed == first);
+        CHECK(b->needed == second);
+    };
+    check(false, true, false);
+    ++shown[0].last_frame;
+    check(true, true, false);
+    shown.push_back({{output + bytes, output + 2 * bytes}, 2});
+    check(false, true, true);
+    shown.erase(shown.begin());
+    check(false, false, true);
+    check(true, false, true);
+    solver.Reset();
+    check(false, false, true);
+
+    // A caller with more ranges than the bounded snapshot must bypass caching.
+    shown.resize(LivenessGraphSolver::Thresholds::MAX_SHOWN_PLACES + 1);
+    check(false, false, true);
+    check(false, false, true);
+}
+
 TEST_CASE("LivenessGraphSolver: dual-eye row-mapped buffer and gapped copy line replacement",
           "[video_core][liveness]") {
     LivenessGraphSolver solver;

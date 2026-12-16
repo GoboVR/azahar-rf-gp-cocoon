@@ -25,9 +25,9 @@ private:
     inline static std::map<std::string, std::string> default_android_values;
 
     bool LoadINI(const std::string& default_contents = "", bool retry = true);
-    void ReadValues();
-
 public:
+    // Construction parses the files only. Publish on the owner thread.
+    void ReadValues();
     Config(u64 title_id = 0L);
     ~Config();
     static void AddDefaultSettingValue(const std::string& key, const std::string& value);

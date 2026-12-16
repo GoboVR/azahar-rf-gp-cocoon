@@ -72,6 +72,10 @@ struct Frame {
 
 class PresentWindow final {
 public:
+    bool TakeRedrawRequest() {
+        return redraw_requested.exchange(false);
+    }
+
     explicit PresentWindow(Frontend::EmuWindow& emu_window, const Instance& instance,
                            Scheduler& scheduler, bool low_refresh_rate);
     ~PresentWindow();
@@ -162,6 +166,7 @@ public:
     }
 
 private:
+    bool Interrupted() const;
     void PresentThread(std::stop_token token);
 
     void CopyToSwapchain(Frame* frame);
@@ -283,6 +288,7 @@ private:
         bool valid{};
     } image_shape{};
     std::atomic_bool closing{};
+    std::atomic_bool redraw_requested{};
     /// For the log: frames that got their image late, and for how long the render thread waited
     std::atomic<u32> late_count{};
     std::atomic<u64> late_wait_ns{};

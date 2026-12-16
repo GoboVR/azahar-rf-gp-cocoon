@@ -899,7 +899,7 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
                 chunk = decrypted.data();
             }
 
-            if (output_size && (do_signature_checks || check_replacement) &&
+            if (output_size && (do_signature_checks || check_content_hash) &&
                 i < verification_state->content_hash.size()) {
                 verification_state->content_hash[i].Update(chunk, output_size);
             }
@@ -934,9 +934,9 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
             LOG_DEBUG(Service_AM, "Wrote {} to content {}, total {}", available_to_write, i,
                       content_written[i]);
 
-            // Keep the RF digest check for non-game replacements. For local games
-            // compare staged bytes with the actual output, not a pre-patch hash.
-            if (check_replacement && !do_signature_checks && content_written[i] == size) {
+            // Non-game replacements and recovered lengths require the TMD digest.
+            // Ordinary local patches may retain the pre-patch digest.
+            if (check_content_hash && !do_signature_checks && content_written[i] == size) {
                 std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest{};
                 verification_state->content_hash[i].Final(digest.data());
                 if (digest != tmd.GetContentHashByIndex(i)) {
@@ -1079,13 +1079,13 @@ Result CIAFile::ApplyContentPreparation(PreparedTitleMetadata&& prepared) {
     content_file_paths = std::move(prepared.content_paths);
 
     if (read_back) verification_state->staged_hash.resize(content_count);
-    check_replacement = transaction && is_update && !from_cdn && !plus_game;
+    check_content_hash |= transaction && is_update && !from_cdn && !plus_game;
     if ((transaction || do_signature_checks) &&
         container.GetTicket().GetTitleID() != tmd.GetTitleID()) {
         LOG_ERROR(Service_AM, "Ticket and title metadata are for different titles.");
         return ResultESInvalidArgument;
     }
-    if (do_signature_checks || check_replacement) {
+    if (do_signature_checks || check_content_hash) {
         verification_state->content_hash.clear();
         verification_state->content_hash.resize(content_count);
     }
@@ -1792,7 +1792,8 @@ InstallStatus InstallFromNus(u64 title_id, int version) {
 }
 
 // Limit allocations before loading a document selected from an untrusted directory.
-static bool ReadInstallInfo(FileUtil::IOFileBase* file, FileSys::CIAContainer& cia) {
+static bool ReadInstallInfo(FileUtil::IOFileBase* file, FileSys::CIAContainer& cia,
+                            bool compressed, bool& recovered_length) {
     FileSys::CIAHeader header{};
     if (!file || !file->IsOpen() || !file->IsGood() ||
         file->ReadAtBytes(&header, sizeof(header), 0) != sizeof(header) ||
@@ -1805,16 +1806,41 @@ static bool ReadInstallInfo(FileUtil::IOFileBase* file, FileSys::CIAContainer& c
     const auto& tmd = cia.GetTitleMetadata();
     const u64 size = file->GetSize();
     if (size > (1ULL << 40) || !tmd.GetTitleID() || tmd.GetTitleID() != cia.GetTicket().GetTitleID() ||
-        !tmd.GetContentCount() || HasOversizedContent(tmd) || cia.GetContentOffset() > size ||
-        cia.GetTotalContentSize() > size - cia.GetContentOffset()) {
+        !tmd.GetContentCount() || HasOversizedContent(tmd) ||
+        cia.GetContentOffset() > size) {
         return false;
     }
     u64 included = 0;
     for (std::size_t i = 0; i < tmd.GetContentCount(); ++i) {
         included += cia.GetContentSize(i);
     }
-    return included && included == cia.GetTotalContentSize() &&
-           included <= size - cia.GetContentOffset() && file->Seek(0, SEEK_SET);
+    const u64 available = size - cia.GetContentOffset();
+    const u64 declared = cia.GetTotalContentSize();
+    if (!included || included > available) {
+        return false;
+    }
+    recovered_length = declared != included;
+    if (recovered_length) {
+        // Some rebuilt base games retain a larger pre-patch length. Only recover
+        // a complete, sequential, unencrypted CIA payload ending exactly at EOF.
+        // Installation also verifies every TMD digest before committing.
+        if (compressed || (tmd.GetTitleID() >> 32) != 0x00040000 || cia.GetMetadataSize() ||
+            declared <= included || declared > (1ULL << 40) || included != available ||
+            tmd.HasEncryptedContent(nullptr)) {
+            return false;
+        }
+        FileSys::CIAHeader expected{};
+        for (std::size_t i = 0; i < tmd.GetContentCount(); ++i) {
+            if (!cia.GetContentSize(i) || tmd.GetContentIndex(i) != i) {
+                return false;
+            }
+            expected.SetContentPresent(static_cast<u16>(i));
+        }
+        if (expected.content_present != cia.GetHeader()->content_present) {
+            return false;
+        }
+    }
+    return file->Seek(0, SEEK_SET);
 }
 
 // The compressed reader allocates its metadata buffer during construction.
@@ -1867,6 +1893,7 @@ static std::string DescribeInstall(const FileSys::CIAContainer& cia, u64 bytes) 
         }
     };
     add(cia.GetTicket().GetTicketID());
+    add(cia.GetTotalContentSize());
     manifest(cia.GetTitleMetadata(), true);
     if (installed >= 0) manifest(old, false);
     std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest{};
@@ -1950,14 +1977,16 @@ std::string InspectCIA(const std::string& path) {
     if (!file->IsOpen()) {
         return {};
     }
-    if (FileUtil::Z3DSReadIOFile::GetUnderlyingFileMagic(file.get())) {
+    const bool compressed = FileUtil::Z3DSReadIOFile::GetUnderlyingFileMagic(file.get()).has_value();
+    if (compressed) {
         if (!ValidCompressedInput(*file)) {
             return {};
         }
         file = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(file));
     }
     FileSys::CIAContainer cia;
-    if (!ReadInstallInfo(file.get(), cia)) {
+    bool recovered_length = false;
+    if (!ReadInstallInfo(file.get(), cia, compressed, recovered_length)) {
         return {};
     }
     return DescribeInstall(cia, file->GetSize());
@@ -2037,7 +2066,8 @@ InstallStatus InstallCIA(const std::string& path,
         }
 
         FileSys::CIAContainer container;
-        if (control ? ReadInstallInfo(in_file.get(), container)
+        bool recovered_length = false;
+        if (control ? ReadInstallInfo(in_file.get(), container, is_compressed, recovered_length)
                     : container.Load(in_file.get()) == Loader::ResultStatus::Success) {
             if (control && control->expected != DescribeInstall(container, in_file->GetSize())) {
                 control->error("changed");
@@ -2080,7 +2110,10 @@ InstallStatus InstallCIA(const std::string& path,
                     control->error("journal");
                     return InstallStatus::ErrorAborted;
                 }
-                installFile.StageInstall(batch, local_game, replacing);
+                installFile.StageInstall(batch, local_game, replacing, recovered_length);
+                if (recovered_length) {
+                    LOG_INFO(Service_AM, "Verifying rebuilt CIA with stale content length");
+                }
                 LOG_INFO(Service_AM, "[Installer2.2] title={:016X} plus={} replacing={}",
                          title_id, local_game, replacing);
             }
@@ -2176,7 +2209,7 @@ InstallStatus InstallCIA(const std::string& path,
 
             const auto copied = Clock::now();
             InstallStatus install_res = InstallStatus::Success;
-            if (local_game && replacing) {
+            if (local_game && (replacing || recovered_length)) {
                 bool stopped = false;
                 if (!installFile.CheckStagedFiles(container, [&] {
                         stopped = !poll();
@@ -2190,9 +2223,8 @@ InstallStatus InstallCIA(const std::string& path,
                 }
             }
             const auto checked = Clock::now();
-            // A replacement must still provide a usable main program before the
-            // previous game is moved. A first import uses the Plus loader policy.
-            bool require_game = replacing && (title_id >> 32) == 0x00040000;
+            // A recovered length requires a usable main program even on first install.
+            bool require_game = (replacing || recovered_length) && (title_id >> 32) == 0x00040000;
             for (auto result : installFile.GetInstallResults()) {
                 if (result.type != CIAFile::InstallResult::Type::APP || result.result.IsError()) {
                     continue;

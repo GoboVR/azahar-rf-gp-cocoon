@@ -45,6 +45,6 @@ struct StateBuildMismatch : std::runtime_error {
 };
 
 std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id,
-                                          bool include_recovery = false);
+                                          bool include_recovery = false, bool quick_only = false);
 
 } // namespace Core

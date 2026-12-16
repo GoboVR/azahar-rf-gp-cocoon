@@ -4,6 +4,11 @@
 
 package org.citra.citra_emu
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.Manifest.permission
 import android.app.Dialog
 import android.content.Context
@@ -64,6 +69,11 @@ object NativeLibrary {
         }
         return bytes
     }
+
+    @Keep
+    @JvmStatic
+    fun drawHdGlyphs(text: String, width: Int, height: Int): ByteArray? =
+        org.citra.citra_emu.utils.HdGlyphs.render(text, width, height)
 
     external fun validateSharedFont(bytes: ByteArray): Boolean
 
@@ -227,11 +237,16 @@ object NativeLibrary {
             activity.emulationViewModel.session !== owner ||
             activity.supportFragmentManager.isStateSaved
         ) return
-        val result = owner.takeExit()
-        if (result != 0) {
-            exitEmulationActivity(result)
-        } else if (owner.takeReady()) {
-            activity.onEmulationStarted()
+        owner.takeStateError()?.let {
+            val notice = Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString()
+            android.widget.Toast.makeText(activity, notice, android.widget.Toast.LENGTH_LONG).show()
+        }
+        when (val result = owner.takeExit()) {
+            0 -> if (owner.takeReady()) activity.onEmulationStarted()
+            CoreError.ShutdownRequested.value -> activity.finish()
+            else -> EmulationErrorDialogFragment.newInstance(result, owner.id).showNow(
+                activity.supportFragmentManager, EmulationErrorDialogFragment.TAG
+            )
         }
     }
 
@@ -334,15 +349,18 @@ object NativeLibrary {
     /**
      * Opens Vulkan with the given driver in place of the system's, if there is one. With
      * [probeCustomDriver] that driver has to show that it works on this device first.
-     * @return Whether the given driver was taken; the system's is used otherwise.
+     * @return DriverTrial result for the library actually opened, including system fallback.
      */
     external fun initializeGpuDriver(
         hookLibDir: String?,
         customDriverDir: String?,
         customDriverName: String?,
         fileRedirectDir: String?,
-        probeCustomDriver: Boolean
-    ): Boolean
+        probeCustomDriver: Boolean,
+        requireTurnip: Boolean
+    ): Int
+
+    external fun lastVulkanDevice(): String
 
     external fun areKeysAvailable(): Boolean
 
@@ -416,14 +434,17 @@ object NativeLibrary {
         }
     }
 
-    private fun onCoreErrorImpl(launch: Long, title: String, message: String, canContinue: Boolean) {
-        val activity = sEmulationActivity.get()
-        if (!EmulationSession.accepts(launch) || activity == null || activity.isFinishing ||
-            activity.isDestroyed || activity.emulationViewModel.session?.id != launch ||
+    private fun onCoreErrorImpl(
+        launch: Long, title: String, message: String, canContinue: Boolean, stateError: Boolean
+    ) {
+        val activity = sEmulationActivity.get()?.takeIf {
+            EmulationSession.accepts(launch) && !it.isFinishing && !it.isDestroyed
+        }
+        if (activity == null || activity.emulationViewModel.session?.id != launch ||
             activity.supportFragmentManager.isStateSaved
         ) {
-            finishCoreAlert(launch, canContinue && EmulationSession.accepts(launch) &&
-                activity != null && !activity.isFinishing && !activity.isDestroyed)
+            val deferred = stateError && EmulationSession.deferStateError(launch, "$title<br/>$message")
+            finishCoreAlert(launch, deferred || (canContinue && activity != null))
             return
         }
         val fragment = CoreErrorDialogFragment.newInstance(launch, title, message, canContinue)
@@ -438,9 +459,9 @@ object NativeLibrary {
     @JvmStatic
     fun onCoreError(launch: Long, error: CoreError?, details: String): Boolean {
         if (!EmulationSession.accepts(launch)) return false
-        val emulationActivity = sEmulationActivity.get()
-        if (emulationActivity == null) {
-            Log.error("[NativeLibrary] EmulationActivity not present")
+        val emulationActivity = sEmulationActivity.get() ?: if (error == CoreError.ErrorSavestate) {
+            CitraApplication.appContext
+        } else {
             return false
         }
         val title: String
@@ -521,7 +542,9 @@ object NativeLibrary {
             if (!EmulationSession.accepts(launch)) return false
             pendingAlertLaunch = launch
             coreErrorAlertResult = false
-            emulationActivity.runOnUiThread { onCoreErrorImpl(launch, title, message, canContinue) }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                onCoreErrorImpl(launch, title, message, canContinue, error == CoreError.ErrorSavestate)
+            }
             try {
                 while (pendingAlertLaunch == launch) coreErrorAlertLock.wait()
             } catch (_: InterruptedException) {
@@ -620,35 +643,6 @@ object NativeLibrary {
                 fragment.arguments = args
                 return fragment
             }
-        }
-    }
-
-    @Keep
-    @JvmStatic
-    fun exitEmulationActivity(resultCode: Int) {
-        val emulationActivity = sEmulationActivity.get()
-        if (emulationActivity == null) {
-            Log.warning("[NativeLibrary] EmulationActivity is null, can't exit.")
-            return
-        }
-
-        if (resultCode == CoreError.ShutdownRequested.value) {
-            emulationActivity.finish()
-            return
-        }
-
-        emulationActivity.runOnUiThread {
-            if (emulationActivity.isFinishing || emulationActivity.isDestroyed ||
-                emulationActivity.supportFragmentManager.isStateSaved
-            ) {
-                emulationActivity.finish()
-                return@runOnUiThread
-            }
-            val session = emulationActivity.emulationViewModel.session ?: return@runOnUiThread
-            EmulationErrorDialogFragment.newInstance(resultCode, session.id).showNow(
-                emulationActivity.supportFragmentManager,
-                EmulationErrorDialogFragment.TAG
-            )
         }
     }
 
@@ -844,20 +838,58 @@ object NativeLibrary {
     const val SAVESTATE_SLOT_COUNT = 11
     const val QUICKSAVE_SLOT = 0
 
-    external fun getSavestateInfo(): Array<SaveStateInfo>?
+    external fun getSavestateInfo(quickOnly: Boolean = false): Array<SaveStateInfo>?
 
     external fun getSavestateInfoForTitle(titleId: Long): Array<SaveStateInfo>?
 
-    // True means the core accepted this request. Actual I/O runs on its emulation thread.
-    external fun saveState(slot: Int, expected: Long): Boolean
-    external fun loadState(slot: Int): Boolean
+    external fun getStateGeneration(): Long
 
-    fun quickLoadMessage(): Int {
-        val states = getSavestateInfo() ?: return R.string.state_busy
+    // True means the core accepted this request. Actual I/O runs on its emulation thread.
+    private external fun nativeSaveState(slot: Int, expected: Long, generation: Long): Boolean
+    private external fun nativeLoadState(slot: Int, generation: Long): Boolean
+
+    // Menu commands and shortcut intents share the reservation made by the gamepad.
+    fun saveState(slot: Int, expected: Long, generation: Long = 0L): Boolean =
+        quickLoadOwner?.active != true && nativeSaveState(slot, expected, generation)
+
+    fun loadState(slot: Int, generation: Long = 0L): Boolean =
+        quickLoadOwner?.active != true && nativeLoadState(slot, generation)
+
+    // All access to this token runs on the main thread. A new session never
+    // waits for an old, cancelled storage query to finish.
+    private var quickLoadOwner: EmulationSession? = null
+
+    fun requestQuickLoad() {
+        val activity = sEmulationActivity.get() ?: return
+        val owner = activity.emulationViewModel.session ?: return
+        if (quickLoadOwner === owner || !owner.canAcceptRequests || !isRunning()) return
+        val generation = getStateGeneration()
+        val title = getRunningTitleId()
+        if (generation == 0L || title == 0L) return
+        activity.lifecycleScope.launch {
+            if (quickLoadOwner === owner || !owner.canAcceptRequests) return@launch
+            quickLoadOwner = owner
+            try {
+                val states = withContext(Dispatchers.IO) { getSavestateInfo(quickOnly = true) }
+                if (!owner.canAcceptRequests || sEmulationActivity.get() !== activity ||
+                    activity.emulationViewModel.session !== owner || activity.isFinishing ||
+                    !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                    !isRunning() || getRunningTitleId() != title || getStateGeneration() != generation
+                ) return@launch
+                android.widget.Toast.makeText(activity, quickLoadMessage(states, generation),
+                    android.widget.Toast.LENGTH_SHORT).show()
+            } finally {
+                if (quickLoadOwner === owner) quickLoadOwner = null
+            }
+        }
+    }
+
+    private fun quickLoadMessage(states: Array<SaveStateInfo>?, generation: Long): Int {
+        if (states == null) return R.string.state_busy
         return when {
             states.any { it.isReadable && it.slot == QUICKSAVE_SLOT } ->
-                if (loadState(QUICKSAVE_SLOT)) R.string.loading else R.string.state_busy
-            states.any { it.isRecovery && it.baseSlot == QUICKSAVE_SLOT } ->
+                if (nativeLoadState(QUICKSAVE_SLOT, generation)) R.string.loading else R.string.state_busy
+            states.any { it.isReadable && it.isRecovery && it.baseSlot == QUICKSAVE_SLOT } ->
                 R.string.state_backup_available
             states.any { it.slot == QUICKSAVE_SLOT } -> R.string.state_slot_changed
             else -> R.string.quickload_not_found
@@ -1252,10 +1284,11 @@ object NativeLibrary {
         var slot = 0
         var token = 0L
         var unavailable = false
+        var buildMismatch = false
         var time: Date? = null
         val baseSlot get() = slot and 0xff
         val isRecovery get() = slot != baseSlot
-        val isReadable get() = !unavailable && baseSlot <= SAVESTATE_SLOT_COUNT && (slot ushr 8) in 0..2
+        val isReadable get() = !unavailable && !buildMismatch && baseSlot <= SAVESTATE_SLOT_COUNT && (slot ushr 8) in 0..2
 
         fun label(context: Context): String {
             val text = if (baseSlot == QUICKSAVE_SLOT) {

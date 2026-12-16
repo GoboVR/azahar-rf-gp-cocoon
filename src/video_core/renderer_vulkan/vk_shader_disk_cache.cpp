@@ -691,14 +691,13 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
             parent.UseTrivialGeometryShader();
         }
         it.value() = std::make_unique<GraphicsPipeline>(
-            parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
+            parent.instance, parent.renderpass_cache, info, parent.driver_pipeline_cache,
             *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers, Parts(),
-            &parent.urgent_pipeline_workers);
+            &parent.urgent_pipeline_workers, &parent.first_unsaved_pipeline);
     }
 
     if (known_graphic_pipelines.emplace(hash).second) {
         LOG_NEW_OBJECT(Render_Vulkan, "New Pipeline {:016X}", hash);
-        parent.NoteNewPipeline();
 
         PLConfigEntry entry{
             .version = PLConfigEntry::EXPECTED_VERSION,
@@ -2342,7 +2341,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
 
             auto [it_pl, _] = graphics_pipelines.try_emplace(pl_hash_opt);
             it_pl.value() = std::make_unique<GraphicsPipeline>(
-                parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
+                parent.instance, parent.renderpass_cache, info, parent.driver_pipeline_cache,
                 *parent.pipeline_layout, shaders, &parent.pipeline_workers, Parts(),
                 &parent.urgent_pipeline_workers);
 

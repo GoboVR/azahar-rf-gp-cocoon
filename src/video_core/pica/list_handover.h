@@ -27,6 +27,9 @@ namespace Pica {
  */
 class ListHandover {
 public:
+    /// Bound the per-list search to 32 distinct target ranges, above typical frame usage.
+    static constexpr std::size_t MAX_TARGETS = 32;
+
     /// A list another list jumps to, as it was when the first was handed over.
     struct CalledListCopy {
         PAddr addr;

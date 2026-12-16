@@ -53,6 +53,8 @@ endforeach()
 if (ENABLE_FREECAM)
     set(COMBINED "${COMBINED}ENABLE_FREECAM")
 endif()
+# Regenerate the disk cache key on incremental shader edits as well as clean builds.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HASH_FILES})
 string(MD5 SHADER_CACHE_VERSION "${COMBINED}")
 
 # The recompiler keeps the machine code it makes between runs (core/arm/dynarmic/jit_code_cache).

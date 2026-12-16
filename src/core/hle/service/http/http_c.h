@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -363,15 +364,22 @@ public:
     void FinishTransfer();
 
     void Cancel();
+    void StopTransfer();
+    bool IsCancelled() {
+        std::scoped_lock lock{body_mutex};
+        return cancelled;
+    }
+    std::function<void()> stop_transfer; // Protected by body_mutex.
 
     /// Blocks until the response headers are available, the request fails or timeout.
-    bool WaitForResponseHeaders(std::optional<std::chrono::nanoseconds> timeout);
+    bool WaitForResponseHeaders(std::optional<std::chrono::nanoseconds> timeout,
+                                const Kernel::HLERequestContext& request);
     bool ResponseHeadersAvailable();
 
     /// Gets up to size bytes out of the receive buffer into out, blocking until either
     /// that many bytes are available, the full body has been received or timeout.
     ReceiveResult ReceiveBody(std::size_t size, std::optional<std::chrono::nanoseconds> timeout,
-                              std::vector<u8>& out);
+                              std::vector<u8>& out, const Kernel::HLERequestContext& request);
 };
 
 struct SessionData : public Kernel::SessionRequestHandler::SessionDataBase {
@@ -945,6 +953,13 @@ private:
     [[nodiscard]] bool PerformStateChecks(Kernel::HLERequestContext& ctx, IPC::RequestParser rp,
                                           Context::Handle context_handle);
 
+    template <typename Reply>
+    void WithResponseHeaders(Kernel::HLERequestContext& ctx, IPC::RequestParser& rp,
+                             Context::Handle handle, std::optional<std::chrono::nanoseconds> timeout,
+                             Reply reply);
+
+    [[nodiscard]] bool CanDeliver(Kernel::HLERequestContext& ctx, Context::Handle handle,
+                                  const std::shared_ptr<Context>& owner);
     [[nodiscard]] bool EnsureContextExists(IPC::RequestParser rp, Context::Handle context_handle);
 
     std::shared_ptr<Kernel::SharedMemory> shared_memory = nullptr;

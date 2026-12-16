@@ -440,9 +440,44 @@ TEST_CASE("TwinPassRule: learns twin pass, defers copy, verifies before second p
         CHECK(blend);
     }
 
+    SECTION("Save settles a pending copy once, load discards it without touching memory") {
+        for (u64 i = 0; i < 4; ++i) {
+            auto d = make_scene_draw(500 + i, 0.0f);
+            REQUIRE(rule.OnDraw(d) == Vote::Carry);
+        }
+        auto cp = make_copy_quad();
+        REQUIRE(rule.OnDraw(cp) == Vote::Redundant);
+        const auto before = carried_copies.size();
+        SECTION("Save") {
+            rule.OnSettle();
+            rule.Reset();
+            rule.OnOtherWork();
+            CHECK(carried_copies.size() == before + 1);
+        }
+        SECTION("Title switch") {
+            rule.OnSettle();
+            rule.Reset();
+            rule.OnSettle();
+            CHECK(carried_copies.size() == before + 1);
+        }
+        SECTION("Load") {
+            rule.Reset();
+            rule.OnOtherWork();
+            CHECK(carried_copies.size() == before);
+        }
+        int skipped = 0;
+        bool deferred = false;
+        bool blend = false;
+        run_frame(skipped, deferred, blend);
+        CHECK(skipped == 0);
+        CHECK_FALSE(deferred);
+        CHECK_FALSE(blend);
+        return;
+    }
+
     // Verify frame: keeps COPY_SRC *before* second pass, draws second pass & blend, calls Apart
-    verify.due_result = true;
-    {
+    SECTION("Verify") {
+        verify.due_result = true;
         int skipped = 0;
         bool deferred = false;
         bool blend = false;

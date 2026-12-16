@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include "common/assert.h"
 #include "common/diagnostics.h"
 #include "common/hitch_tracker.h"
 #include "common/logging/log.h"
@@ -189,11 +190,6 @@ void RendererBase::UpdateCurrentFramebufferLayout(bool is_portrait_mode) {
 
 namespace {
 
-/// VBlanks without a known change after which an image is presented at every VBlank again. A
-/// game that stopped swapping buffers may be drawing into the ones on display, and what else
-/// goes into the image (settings, for one) is not followed either.
-constexpr u32 MAX_UNCHANGED_VBLANKS = 6;
-
 bool SameLayout(const Layout::FramebufferLayout& a, const Layout::FramebufferLayout& b) {
     return a.width == b.width && a.height == b.height &&
            a.top_screen_enabled == b.top_screen_enabled &&
@@ -207,26 +203,30 @@ bool SameLayout(const Layout::FramebufferLayout& a, const Layout::FramebufferLay
 
 } // Anonymous namespace
 
-bool RendererBase::ShouldPresentImage() {
-    const bool screen_changed = screen_revision != presented_revision;
-    presented_revision = screen_revision;
-    unchanged_vblanks = screen_changed ? 0 : unchanged_vblanks + 1;
+bool RendererBase::IsSecondaryWindowVisible() const {
+#ifdef ANDROID
+    return secondary_window && secondary_window->IsVisible();
+#else
+    const bool separate =
+        Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows;
+    ASSERT(!separate || secondary_window);
+    return separate && secondary_window;
+#endif
+}
 
+bool RendererBase::ShouldPresentImage(bool skip_duplicates, bool secondary_visible) {
     const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
     bool layout_changed = !SameLayout(layout, presented_layout);
     presented_layout = layout;
     if (secondary_window) {
-#ifdef ANDROID
         // A hidden display contributes no image. A transition back to a visible
         // one needs a fresh frame even if the guest did not swap its buffers.
-        if (!secondary_window->IsVisible()) {
+        if (!secondary_visible) {
             if (presented_secondary_layout.width != 0) {
                 layout_changed = true;
                 presented_secondary_layout.width = 0;
             }
-        } else
-#endif
-        {
+        } else {
             const auto& secondary = secondary_window->GetFramebufferLayout();
             layout_changed |= !SameLayout(secondary, presented_secondary_layout);
             presented_secondary_layout = secondary;
@@ -235,8 +235,7 @@ bool RendererBase::ShouldPresentImage() {
 
     const bool requested = settings.screenshot_requested || settings.bg_color_update_requested ||
                            settings.shader_update_requested;
-    return screen_changed || layout_changed || requested ||
-           unchanged_vblanks >= MAX_UNCHANGED_VBLANKS;
+    return presentation.ShouldPresent(skip_duplicates, layout_changed, requested);
 }
 
 void RendererBase::EndFrame() {
@@ -293,7 +292,9 @@ void RendererBase::EndFrameParts(bool emulation, bool gpu) {
         {
             CITRA_TRACE_SCOPE("FrameLimiter");
             CITRA_HITCH_SCOPE_ABSORB(Limiter);
-            system.frame_limiter.DoFrameLimiting(system.CoreTiming().GetGlobalTimeUs());
+            const auto time = system.CoreTiming().GetGlobalTimeUs();
+            system.PublishFrameTime(time);
+            system.frame_limiter.DoFrameLimiting(time);
         }
         system.CoreTiming().GovernProcessorClock(
             system.frame_limiter.LastIntervalEmulated(), system.frame_limiter.LastIntervalWork(),

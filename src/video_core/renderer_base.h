@@ -9,6 +9,7 @@
 #include <optional>
 #include "common/common_types.h"
 #include "common/resolution_scale.h"
+#include "video_core/heuristics/presentation_policy.h"
 #include "video_core/heuristics/resolution_policy.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/rasterizer_interface.h"
@@ -137,7 +138,11 @@ public:
     /// Something that shows on a screen changed: a buffer swap, a write into a buffer on
     /// display, a display register.
     void NotifyScreenChanged() {
-        screen_revision++;
+        presentation.NotifyChange();
+    }
+
+    void ResetPresentation() {
+        presentation.Reset();
     }
 
     /// Returns true if a screenshot is being processed
@@ -167,9 +172,12 @@ protected:
         return std::nullopt;
     }
 
+    /// Sample once per composition. Android may hide its secondary surface between frames.
+    bool IsSecondaryWindowVisible() const;
+
     /// Whether the image composed at this VBlank can differ from the one composed last. To be
     /// called once per VBlank.
-    bool ShouldPresentImage();
+    bool ShouldPresentImage(bool skip_duplicates, bool secondary_visible);
 
 public:
     /// Whether the model of the console's GPU time is left to make the game miss VBlanks
@@ -222,9 +230,7 @@ private:
     /// Isolated dynamic resolution & GPU-model pacing controller (heuristics/resolution_policy.h).
     ResolutionPolicy resolution_policy;
 
-    u32 screen_revision = 1;    /// Counts the changes NotifyScreenChanged was told about
-    u32 presented_revision = 0; /// Its value at the last VBlank
-    u32 unchanged_vblanks = 0;  /// VBlanks since the last change
+    PresentationPolicy presentation;
     Layout::FramebufferLayout presented_layout{};
     Layout::FramebufferLayout presented_secondary_layout{};
 };

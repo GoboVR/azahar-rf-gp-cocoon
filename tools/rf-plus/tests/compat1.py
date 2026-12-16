@@ -24,6 +24,8 @@ code = r"""
 #include <cstdint>
 #include <condition_variable>
 #include <iostream>
+#include <functional>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <limits>
@@ -50,7 +52,10 @@ code += part("vk_scheduler.cpp", "void Scheduler::CommandChunk::ExecuteAll",
 code += r"""
 enum class BufferType { Stream, Upload, Download };
 struct StreamBuffer {
-    struct Device {u64 NonCoherentAtomSize() const {return 16;}} instance;
+    struct Device {
+        u64 NonCoherentAtomSize() const {return 16;}
+        u64 StorageMinAlignment() const {return 16;}
+    } instance;
     bool is_coherent=true;
     BufferType type=BufferType::Stream;
     u64 stream_buffer_size=64, bound=0;
@@ -59,9 +64,13 @@ struct StreamBuffer {
     u32 wait_cursor=0,wait_bound=0;
     u8 mapped[128]{};
     std::unique_ptr<StreamBuffer> prior_download;
-    u64 pending_downloads=0;
+"""
+code += part("vk_stream_buffer.h", "    struct DownloadSpan {", "    bool is_coherent")
+code += r"""
+    void AbandonDownload(u32,const u8*) noexcept;
+    bool FitsDownload(u32) const;
     void ReleaseReadbacks();
-    void GrowTransfer(u32 n){assert(n<=128); stream_buffer_size=n;}
+    void GrowTransfer(u32 n,bool rotate=false){assert(!rotate && n<=128); stream_buffer_size=n;offset=0;}
     void WaitPendingOperations(u64 n){bound=n;assert(n<=stream_buffer_size);}
     std::tuple<u8*,u32,bool> Map(u32,u64);
     void Commit(u32);
@@ -119,7 +128,7 @@ struct Swapchain {
     bool needs_recreation=false,reuse_surface=false;
     int swapchain=0, image_acquired[1]={0};
     u32 frame_index=0, image_index=0;
-    bool AcquireNextImage(const std::atomic_bool&);
+    bool AcquireNextImage(const std::function<bool()>&);
 };
 """
 code += part("vk_swapchain.cpp","bool Swapchain::AcquireNextImage(","std::optional<u32> Swapchain::Acquire(")
@@ -130,10 +139,10 @@ void acquire_test(){
         Swapchain s;
         s.instance.device.value=result;
         std::atomic_bool closed{true};
-        assert(!s.AcquireNextImage(closed));
+        assert(!s.AcquireNextImage([&]{return closed.load();}));
         closed=false;
         bool ok=false;
-        GpuFault::Guard("acquire",[&]{ok=s.AcquireNextImage(closed);});
+        GpuFault::Guard("acquire",[&]{ok=s.AcquireNextImage([&]{return closed.load();});});
         assert(ok==(result==eSuccess || result==eSuboptimalKHR));
         assert(s.needs_recreation==(result==eErrorSurfaceLostKHR || result==eErrorOutOfDateKHR));
         assert(s.reuse_surface==(result==eErrorOutOfDateKHR));
@@ -280,13 +289,13 @@ int main(){
     std::cout<<"Noncoherent atom padding, compound alignment and coherent path OK\n";
     b.prior_download=std::make_unique<StreamBuffer>();
     auto* pending=b.prior_download.get();
-    pending->pending_downloads=1;
+    pending->pending_downloads.push_back({0,16});
     pending->prior_download=std::make_unique<StreamBuffer>();
     b.Map(1,1);
     assert(b.prior_download.get()==pending && !pending->prior_download);
-    pending->pending_downloads=0;
-    b.Map(1,1);assert(!b.prior_download);
-    std::cout<<"Retired mapping held while pending and released on next map OK\n";
+    b.AbandonDownload(0,pending->mapped);
+    assert(!b.prior_download);
+    std::cout<<"Retired mapping held while pending and released on abandonment OK\n";
     b.stream_buffer_size=UINT32_MAX;b.offset=UINT32_MAX-1;
     assert(std::get<2>(b.Map(17,1)) && b.offset==0 && b.bound==17);
     b.offset=UINT32_MAX-1;

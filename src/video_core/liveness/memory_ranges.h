@@ -84,13 +84,16 @@ struct LinePattern {
 };
 
 /// Takes the memory of `range` out of `pieces`, each of which has its range where `range_of` says.
+/// Returns whether any piece was changed, split or removed.
 template <typename Pieces, typename Projection>
-void CutOutRange(Pieces& pieces, const MemoryRange& range, Projection range_of) {
+bool CutOutRange(Pieces& pieces, const MemoryRange& range, Projection range_of) {
+    bool changed = false;
     for (auto it = pieces.begin(); it != pieces.end();) {
         if (!std::invoke(range_of, *it).Overlaps(range)) {
             ++it;
             continue;
         }
+        changed = true;
         const auto old = *it;
         const MemoryRange& was = std::invoke(range_of, old);
         if (was.start < range.start && was.end > range.end) {
@@ -110,6 +113,7 @@ void CutOutRange(Pieces& pieces, const MemoryRange& range, Projection range_of) 
             it = pieces.erase(it);
         }
     }
+    return changed;
 }
 
 /// Pieces of guest memory, kept sorted and merged per layout

@@ -8,6 +8,18 @@
 
 namespace VideoCore {
 
+// Byte range through the last byte of a texture copy, excluding a final gap.
+// Width, gap and size are in bytes. Hardware ignores sub-16-byte tails.
+constexpr u32 TextureCopyExtent(u32 size, u32 row, u32 gap) {
+    const u32 payload = size & ~15u;
+    if (!gap || !payload)
+        return payload;
+    if (!row)
+        return 0;
+    const u64 extent = payload + u64{(payload - 1) / row} * gap;
+    return extent <= 0xffffffffULL ? static_cast<u32>(extent) : 0;
+}
+
 // 8x8 Z-Order coordinate from 2D coordinates
 static constexpr u32 MortonInterleave(u32 x, u32 y) {
     constexpr u32 xlut[] = {0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15};

@@ -9,7 +9,6 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -126,24 +125,6 @@ u64 SecondsNow() {
                                 .count());
 }
 
-/// The identity in a cache file's head and the driver's data after it, or nothing where the
-/// file is not of that form (a file from before the files were kept per driver)
-std::optional<std::pair<std::string_view, std::span<const u8>>> SplitDriverCacheFile(
-    std::span<const u8> file) {
-    DriverCacheFileHeader header;
-    if (file.size() < sizeof(header)) {
-        return std::nullopt;
-    }
-    std::memcpy(&header, file.data(), sizeof(header));
-    if (header.magic != DRIVER_CACHE_MAGIC ||
-        header.identity_size > file.size() - sizeof(header)) {
-        return std::nullopt;
-    }
-    const std::string_view identity{reinterpret_cast<const char*>(file.data()) + sizeof(header),
-                                    header.identity_size};
-    return std::make_pair(identity, file.subspan(sizeof(header) + header.identity_size));
-}
-
 /// When a title's cache file was last used, 0 for a file not of the per-driver form
 u64 DriverCacheUsedAt(const std::string& path) {
     FileUtil::IOFile file{path, "rb"};
@@ -156,15 +137,9 @@ u64 DriverCacheUsedAt(const std::string& path) {
 }
 
 /// Renews the time of use in a cache file that was loaded, in place, if it is an hour old
-void NoteDriverCacheUsed(const std::string& path, std::span<const u8> file_data) {
-    DriverCacheFileHeader header;
-    if (file_data.size() < sizeof(header)) {
-        return;
-    }
-    std::memcpy(&header, file_data.data(), sizeof(header));
+void NoteDriverCacheUsed(const std::string& path, u64 used_at) {
     const u64 now = SecondsNow();
-    if (header.magic != DRIVER_CACHE_MAGIC ||
-        (now >= header.used_at && now - header.used_at < DRIVER_CACHE_USE_STEP_SECONDS)) {
+    if (now >= used_at && now - used_at < DRIVER_CACHE_USE_STEP_SECONDS) {
         return;
     }
     FileUtil::IOFile file{path, "r+b"};
@@ -471,6 +446,7 @@ void PipelineCache::BuildLayout() {
 }
 
 PipelineCache::~PipelineCache() {
+    driver_writer.WaitForRequests();
     pipeline_workers.WaitForRequests();
     urgent_pipeline_workers.WaitForRequests();
     EndOptimizerWork();
@@ -496,10 +472,30 @@ void PipelineCache::EndOptimizerWork() {
     pipeline_optimizer.WaitForRequests();
 }
 
+void PipelineCache::DrainBeforeCacheChange() {
+    // End held passes and retire GPU commands before releasing their pipelines.
+    if (curr_disk_cache) {
+        scheduler.Finish();
+        GpuFault::Check();
+    }
+    // A recorded draw can still build a pipeline on the scheduler worker.
+    scheduler.WaitWorker();
+    // Pipelines of the caches that go may still be on the workers' lists, and shaders of
+    // theirs on the shader workers' (which write into the caches as well)
+    shader_workers.WaitForRequests();
+    driver_writer.WaitForRequests();
+    pipeline_workers.WaitForRequests();
+    urgent_pipeline_workers.WaitForRequests();
+    EndOptimizerWork();
+    current_pipeline = nullptr;
+    current_pipeline_cache = nullptr;
+}
+
 void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
                               const VideoCore::DiskResourceLoadCallback& callback) {
     // Loading has all cores; what is still being built when the game starts is held back
     SetBackgroundBuildsThrottled(false);
+    DrainBeforeCacheChange();
     const bool flag_set = SetCacheLoadFlag(GetProgramID());
     LoadDriverPipelineDiskCache(stop_loading, callback);
     LoadDiskCache(stop_loading, callback);
@@ -535,6 +531,7 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
     SCOPE_EXIT({ SetBackgroundBuildsThrottled(true); });
     const bool flag_set = SetCacheLoadFlag(title_id);
 
+    DrainBeforeCacheChange();
     // Save current driver cache, if one was loaded, update program ID and load the new driver cache
     if (curr_disk_cache) {
         SaveDriverPipelineDiskCache();
@@ -581,8 +578,6 @@ std::string PipelineCache::GetLoadFlagPath(u64 title_id) const {
 
 void PipelineCache::LoadDriverPipelineDiskCache(
     const std::atomic_bool& stop_loading, const VideoCore::DiskResourceLoadCallback& callback) {
-    vk::PipelineCacheCreateInfo cache_info{};
-
     if (callback) {
         callback(VideoCore::LoadCallbackStage::Build, 0, 1, "Driver Pipeline Cache");
     }
@@ -594,39 +589,41 @@ void PipelineCache::LoadDriverPipelineDiskCache(
         driver_cache_writable = true;
     }
 
-    bool accepted = false;
-    auto load_cache = [this, &cache_info, &callback, &accepted](bool allow_fallback) {
+    const auto load_cache = [this, &callback](std::span<const u8> data = {}) {
+        vk::PipelineCacheCreateInfo cache_info{};
+        cache_info.initialDataSize = data.size();
+        cache_info.pInitialData = data.data();
         const vk::Device device = instance.GetDevice();
         std::scoped_lock lock{driver_cache_mutex};
         try {
             driver_pipeline_cache = device.createPipelineCacheUnique(cache_info);
-            accepted = true;
         } catch (const vk::SystemError& err) {
             LOG_ERROR(Render_Vulkan, "Failed to create pipeline cache: {}", err.what());
-            if (!allow_fallback || err.code().value() == VK_ERROR_DEVICE_LOST) {
+            if (data.empty() || err.code().value() == VK_ERROR_DEVICE_LOST) {
                 throw;
             }
-            if (allow_fallback) {
-                // Fall back to empty cache
-                cache_info.initialDataSize = 0;
-                cache_info.pInitialData = nullptr;
-                try {
-                    driver_pipeline_cache = device.createPipelineCacheUnique(cache_info);
-                } catch (const vk::SystemError& err) {
-                    LOG_ERROR(Render_Vulkan, "Failed to create fallback pipeline cache: {}",
-                              err.what());
-                    throw;
-                }
+            // A rejected disk cache gets one retry without initial data.
+            data = {};
+            try {
+                driver_pipeline_cache = device.createPipelineCacheUnique(vk::PipelineCacheCreateInfo{});
+            } catch (const vk::SystemError& fallback_error) {
+                LOG_ERROR(Render_Vulkan, "Failed to create fallback pipeline cache: {}",
+                          fallback_error.what());
+                throw;
             }
         }
         if (callback) {
             callback(VideoCore::LoadCallbackStage::Build, 1, 1, "Driver Pipeline Cache");
         }
+        if (!data.empty()) {
+            driver_cache_stored_size = data.size();
+            driver_cache_stored_hash = Common::ComputeHash64(data.data(), data.size());
+        }
     };
 
     // Try to load existing pipeline cache if disk cache is enabled and directories exist
     if (!Settings::values.use_disk_shader_cache || !EnsureDirectories()) {
-        load_cache(false);
+        load_cache();
         return;
     }
 
@@ -634,124 +631,84 @@ void PipelineCache::LoadDriverPipelineDiskCache(
     // driver's identity and headed by that identity in full
     const u64 program_id = GetProgramID();
     const std::string cache_file_path = GetDriverCachePath(program_id);
-    const auto read_file = [this](const std::string& path, std::vector<u8>& data, bool legacy) {
-        FileUtil::IOFile file{path, "rb"};
-        if (!file.IsOpen()) {
-            return false;
-        }
-        const auto size = file.GetSize();
-        const std::size_t prefix = legacy ? 0 : sizeof(DriverCacheFileHeader) + driver_identity.size();
-        if (size > MAX_DRIVER_FILE || size < prefix + sizeof(vk::PipelineCacheHeaderVersionOne)) {
-            LOG_WARNING(Render_Vulkan, "Ignoring driver cache with unexpected size {}", size);
-            return false;
-        }
-        // Check the identity and Vulkan header before allocating the payload.
-        data.resize(prefix + sizeof(vk::PipelineCacheHeaderVersionOne));
-        if (file.ReadBytes(data.data(), data.size()) != data.size()) {
-            return false;
-        }
-        if (!legacy) {
-            const auto split = SplitDriverCacheFile(data);
-            if (!split || split->first != driver_identity) {
-                return false;
-            }
-        }
-        if (!IsCacheValid(std::span<const u8>{data}.subspan(prefix), size - prefix)) {
-            return false;
-        }
-        const auto offset = data.size();
-        try {
-            data.resize(size);
-        } catch (const std::bad_alloc&) {
-            return false;
-        }
-        return size == offset || file.ReadBytes(data.data() + offset, size - offset) == size - offset;
-    };
-
-    std::vector<u8> file_data;
-    std::span<const u8> driver_data;
     if (!RecoverDriverFile(cache_file_path)) {
         {
             std::scoped_lock lock{driver_cache_mutex};
             driver_cache_writable = false;
         }
-        load_cache(false);
+        load_cache();
         return;
     }
-    if (FileUtil::Exists(cache_file_path)) {
-        if (!read_file(cache_file_path, file_data, false)) {
-            if (FileUtil::GetSize(cache_file_path) > MAX_DRIVER_FILE) {
-                std::scoped_lock lock{driver_cache_mutex};
-                driver_cache_writable = false;
+    const bool legacy = !FileUtil::Exists(cache_file_path);
+    const auto path = legacy ? GetLegacyDriverCachePath(program_id) : cache_file_path;
+    if (legacy && !FileUtil::Exists(path)) {
+        LOG_INFO(Render_Vulkan, "No pipeline cache found for title_id={:016X} and this driver",
+                 program_id);
+        load_cache();
+        return;
+    }
+
+    DriverCacheFileHeader header{};
+    std::vector<u8> file_data;
+    const std::size_t prefix = legacy ? 0 : sizeof(header) + driver_identity.size();
+    const auto read_file = [&] {
+        FileUtil::IOFile file{path, "rb"};
+        if (!file.IsOpen()) {
+            return false;
+        }
+        const auto size = file.GetSize();
+        const auto initial = prefix + sizeof(vk::PipelineCacheHeaderVersionOne);
+        if (size > MAX_DRIVER_FILE || size < initial) {
+            LOG_WARNING(Render_Vulkan, "Ignoring driver cache with unexpected size {}", size);
+            return false;
+        }
+        // Validate the prefix once. The second read only appends to the validated bytes.
+        file_data.resize(initial);
+        if (file.ReadBytes(file_data.data(), initial) != initial) {
+            return false;
+        }
+        if (!legacy) {
+            std::memcpy(&header, file_data.data(), sizeof(header));
+            if (header.magic != DRIVER_CACHE_MAGIC || header.identity_size != driver_identity.size() ||
+                std::memcmp(file_data.data() + sizeof(header), driver_identity.data(),
+                            driver_identity.size()) != 0) {
+                return false;
             }
-            LOG_ERROR(Render_Vulkan, "Error reading pipeline cache");
-            load_cache(false);
-            return;
         }
-        const auto split = SplitDriverCacheFile(file_data);
-        if (!split || split->first != driver_identity) {
-            // Only a clash of the names' hashes comes here: the file is another driver's, and is
-            // not given to this one. It is written over at the next store.
-            LOG_WARNING(Render_Vulkan,
-                        "The pipeline cache file of title_id={:016X} is for another driver "
-                        "({}): not used",
-                        program_id, split ? split->first : "no identity");
-            load_cache(false);
-            return;
+        if (!IsCacheValid(std::span<const u8>{file_data}.subspan(prefix), size - prefix)) {
+            return false;
         }
-        driver_data = split->second;
-        if (!IsCacheValid(driver_data, driver_data.size())) {
-            LOG_WARNING(Render_Vulkan, "Pipeline cache invalid, removing");
-            FileUtil::Delete(cache_file_path);
-            load_cache(false);
-            return;
+        try {
+            file_data.resize(size);
+        } catch (const std::bad_alloc&) {
+            return false;
         }
-        // (The driver is in use: its file is not one to remove for the others')
-        NoteDriverCacheUsed(cache_file_path, file_data);
-    } else {
-        // A file from before the caches were kept per driver is taken by the driver it was made
-        // with (as far as the driver's own header tells) and renamed for it. Any other driver
-        // leaves it for that one.
-        const std::string legacy_path = GetLegacyDriverCachePath(program_id);
-        if (!FileUtil::Exists(legacy_path)) {
-            LOG_INFO(Render_Vulkan, "No pipeline cache found for title_id={:016X} and this driver",
-                     program_id);
-            load_cache(false);
-            return;
+        const auto remaining = size - initial;
+        return !remaining || file.ReadBytes(file_data.data() + initial, remaining) == remaining;
+    };
+    if (!read_file()) {
+        if (!legacy && FileUtil::GetSize(path) > MAX_DRIVER_FILE) {
+            std::scoped_lock lock{driver_cache_mutex};
+            driver_cache_writable = false;
         }
-        if (!read_file(legacy_path, file_data, true)) {
-            LOG_ERROR(Render_Vulkan, "Error reading pipeline cache");
-            load_cache(false);
-            return;
-        }
-        if (!IsCacheValid(file_data, file_data.size())) {
-            LOG_INFO(Render_Vulkan,
-                     "The pipeline cache of title_id={:016X} from before the caches were kept "
-                     "per driver is another driver's: left for it",
-                     program_id);
-            load_cache(false);
-            return;
-        }
-        driver_data = file_data;
-        if (WriteDriverCacheFile(cache_file_path, driver_data)) {
-            FileUtil::Delete(legacy_path);
-            LOG_INFO(Render_Vulkan,
-                     "The pipeline cache of title_id={:016X} kept for this driver from now on",
-                     program_id);
-        }
+        LOG_ERROR(Render_Vulkan, "Error reading pipeline cache");
+        load_cache();
+        return;
+    }
+
+    const auto driver_data = std::span<const u8>{file_data}.subspan(prefix);
+    if (!legacy) {
+        NoteDriverCacheUsed(path, header.used_at);
+    } else if (WriteDriverCacheFile(cache_file_path, driver_data)) {
+        // Keep the legacy file until the per-driver copy is committed.
+        FileUtil::Delete(path);
+        LOG_INFO(Render_Vulkan, "Migrated pipeline cache for title_id={:016X}", program_id);
     }
 
     LOG_INFO(Render_Vulkan, "Loading pipeline cache for title_id={:016X} with size {} KB",
              program_id, driver_data.size() / 1024);
 
-    cache_info.initialDataSize = driver_data.size();
-    cache_info.pInitialData = driver_data.data();
-    load_cache(true);
-    std::scoped_lock lock{driver_cache_mutex};
-    if (accepted) {
-        driver_cache_stored_size = driver_data.size();
-        driver_cache_stored_hash = Common::ComputeHash64(driver_data.data(), driver_data.size());
-    }
+    load_cache(driver_data);
 }
 
 void PipelineCache::SaveDriverPipelineDiskCache() {
@@ -802,17 +759,23 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     driver_cache_stored_hash = hash;
 }
 
-void PipelineCache::NoteNewPipeline() {
-    if (unsaved_pipelines++ == 0) {
-        first_unsaved_pipeline = std::chrono::steady_clock::now();
-    }
+void PipelineCache::QueueDriverSave() {
+    writer_active.store(true);
+    GpuFault::QueueWork(driver_writer, "driver cache writer", [this] {
+        SCOPE_EXIT({ writer_active.store(false); });
+        SaveDriverPipelineDiskCache();
+    });
 }
 
 void PipelineCache::SaveDriverPipelineDiskCacheWhenDue() {
+    if (writer_active.load()) {
+        return;
+    }
     if (!curr_disk_cache || !Settings::values.use_disk_shader_cache) {
         return;
     }
-    if (unsaved_pipelines == 0) [[likely]] {
+    const auto first = first_unsaved_pipeline.load(std::memory_order_acquire);
+    if (first == std::chrono::steady_clock::time_point{}) [[likely]] {
         // What the optimizer built since, once it has been done for a while, or once a good
         // number has gathered: a long list keeps it at work for a minute or two, and a session
         // the system ends in that time, as it ends most, would leave nothing of that work
@@ -821,31 +784,24 @@ void PipelineCache::SaveDriverPipelineDiskCacheWhenDue() {
             LOG_INFO(Render_Vulkan,
                      "Storing the driver's pipeline cache with {} pipelines built in one piece",
                      optimized);
-            GpuFault::QueueWork(pipeline_workers, "pipeline cache worker", [this] { SaveDriverPipelineDiskCache(); });
+            QueueDriverSave();
         }
         return;
     }
-    // New pipelines come in groups, with a new scene or effect. Some time after the first, the
-    // group has been through the workers, which this goes to the back of.
+    // Allow new pipelines from the same scene to accumulate before taking a snapshot.
     constexpr std::chrono::seconds SAVE_DELAY{10};
-    if (std::chrono::steady_clock::now() - first_unsaved_pipeline < SAVE_DELAY) {
+    if (std::chrono::steady_clock::now() - first < SAVE_DELAY) {
         return;
     }
-    LOG_INFO(Render_Vulkan, "Storing the driver's pipeline cache with {} new pipelines",
-             unsaved_pipelines);
-    unsaved_pipelines = 0;
-    GpuFault::QueueWork(pipeline_workers, "pipeline cache worker", [this] { SaveDriverPipelineDiskCache(); });
+    // Clear before enqueueing. A worker completing after this point starts a new batch.
+    first_unsaved_pipeline.store({}, std::memory_order_release);
+    LOG_INFO(Render_Vulkan, "Storing the driver's pipeline cache after new pipeline builds");
+    QueueDriverSave();
 }
 
 void PipelineCache::LoadDiskCache(const std::atomic_bool& stop_loading,
                                   const VideoCore::DiskResourceLoadCallback& callback) {
 
-    // Pipelines of the caches that go may still be on the workers' lists, and shaders of
-    // theirs on the shader workers' (which write into the caches as well)
-    shader_workers.WaitForRequests();
-    pipeline_workers.WaitForRequests();
-    urgent_pipeline_workers.WaitForRequests();
-    EndOptimizerWork();
     disk_caches.clear();
     curr_disk_cache =
         disk_caches.emplace_back(std::make_shared<ShaderDiskCache>(*this, GetProgramID()));
@@ -863,29 +819,19 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
         return;
     }
 
-    // Caches are dropped below, and with them their pipelines, which the workers may still
-    // have on their lists. What the optimizer has not begun of them is taken off its list
-    // here, before the title's own stored pipelines are read and come onto it: those stay
-    // there, and are built in one piece while the game runs.
-    shader_workers.WaitForRequests();
-    pipeline_workers.WaitForRequests();
-    urgent_pipeline_workers.WaitForRequests();
-    EndOptimizerWork();
-
-    // Search for an existing manager
-    size_t new_pos = 0;
-    for (new_pos = 0; new_pos < disk_caches.size(); new_pos++) {
-        if (disk_caches[new_pos]->GetProgramID() == title_id) {
-            break;
-        }
-    }
-    // Manager does not exist, create it and append to the end
-    if (new_pos >= disk_caches.size()) {
-        new_pos = disk_caches.size();
-        auto& new_manager =
-            disk_caches.emplace_back(std::make_shared<ShaderDiskCache>(*this, title_id));
-
-        new_manager->Init(stop_loading, callback);
+    const auto found = std::ranges::find_if(disk_caches, [title_id](const auto& cache) {
+        return cache->GetProgramID() == title_id;
+    });
+    std::shared_ptr<ShaderDiskCache> next;
+    if (found != disk_caches.end()) {
+        next = *found;
+    } else {
+        next = disk_caches.emplace_back(std::make_shared<ShaderDiskCache>(*this, title_id));
+        next->Init(stop_loading, callback);
+        // SwitchCache drained the previous work. Only Init can enqueue new builds here.
+        shader_workers.WaitForRequests();
+        pipeline_workers.WaitForRequests();
+        urgent_pipeline_workers.WaitForRequests();
     }
 
     auto is_applet = [](u64 tid) {
@@ -893,38 +839,17 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
         return static_cast<u32>(tid >> 32) == APPLET_TID_HIGH;
     };
 
-    // The title's stored pipelines are put together from their parts before the game goes on
-    // (nothing is held back meanwhile, see SwitchCache). The optimizer is not waited for: it
-    // would take a tenth of a second and more over each of them, with nothing drawn until it
-    // was through its list, as often as a save state was loaded.
-    shader_workers.WaitForRequests();
-    pipeline_workers.WaitForRequests();
-    urgent_pipeline_workers.WaitForRequests();
+    const bool prev_applet = curr_disk_cache && is_applet(curr_disk_cache->GetProgramID());
+    const bool new_applet = is_applet(title_id);
+    curr_disk_cache = std::move(next);
 
-    bool prev_applet = curr_disk_cache ? is_applet(curr_disk_cache->GetProgramID()) : false;
-    bool new_applet = is_applet(disk_caches[new_pos]->GetProgramID());
-    curr_disk_cache = disk_caches[new_pos];
-
-    if (prev_applet) {
-        // If we came from an applet, clean up all other applets
-        for (auto it = disk_caches.begin(); it != disk_caches.end();) {
-            if (it == disk_caches.begin() || *it == curr_disk_cache ||
-                !is_applet((*it)->GetProgramID())) {
-                it++;
-                continue;
-            }
-            it = disk_caches.erase(it);
-        }
-    }
-    if (!new_applet) {
-        // If we are going into a non-applet, clean up everything
-        for (auto it = disk_caches.begin(); it != disk_caches.end();) {
-            if (it == disk_caches.begin() || *it == curr_disk_cache) {
-                it++;
-                continue;
-            }
-            it = disk_caches.erase(it);
-        }
+    // Keep the first and current title. Leaving an applet retires other applets,
+    // and returning to a game also retires other games.
+    if (prev_applet || !new_applet) {
+        std::erase_if(disk_caches, [&](const auto& cache) {
+            return cache != disk_caches.front() && cache != curr_disk_cache &&
+                   (!new_applet || is_applet(cache->GetProgramID()));
+        });
     }
 }
 

@@ -22,6 +22,12 @@ import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.utils.Log
 
 class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
+    // Display and SurfaceHolder callbacks are delivered on the main thread.
+    private companion object {
+        var current: java.lang.ref.WeakReference<SecondaryDisplay>? = null
+        var surfaceOwner: java.lang.ref.WeakReference<SurfaceHolder>? = null
+    }
+
     private var pres: SecondaryDisplayPresentation? = null
     private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     private val vd: VirtualDisplay
@@ -34,6 +40,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
     private val rejectedDisplays = mutableSetOf<Int>()
 
     init {
+        current = java.lang.ref.WeakReference(this)
         vd = displayManager.createVirtualDisplay(
             "HiddenDisplay",
             1920,
@@ -45,16 +52,23 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
         displayManager.registerDisplayListener(this, null)
     }
 
-    fun updateSurface() {
-        val surface = pres?.getSurfaceHolder()?.surface
+    fun updateSurface(holder: SurfaceHolder) {
+        if (current?.get() !== this || pres?.getSurfaceHolder() !== holder) return
+        val surface = holder.surface
         if (surface != null && surface.isValid) {
+            surfaceOwner = java.lang.ref.WeakReference(holder)
             NativeLibrary.secondarySurfaceChanged(surface)
+            // Only expose a presentation once its own native handle has arrived.
+            NativeLibrary.secondaryDisplayShown(currentDisplayId != -1)
         } else {
             Log.warning("SecondaryDisplay Attempted to update null or invalid surface")
         }
     }
 
-    fun destroySurface() {
+    fun destroySurface(holder: SurfaceHolder) {
+        if (surfaceOwner?.get() !== holder) return
+        surfaceOwner = null
+        NativeLibrary.secondaryDisplayShown(false)
         NativeLibrary.secondarySurfaceDestroyed()
     }
 
@@ -85,6 +99,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
     }
 
     fun updateDisplay() {
+        if (current?.get() !== this) return
         // return early if the parent context is dead or dying
         if (context is android.app.Activity && (context.isFinishing || context.isDestroyed)) {
             return
@@ -117,10 +132,10 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
             availableDisplays.first { it.displayId == currentDisplayId }
         }
 
-        NativeLibrary.secondaryDisplayShown(currentDisplayId != -1)
-
-        // if our presentation is already on the right display, ignore
-        if (pres?.display == displayToUse) return
+        // Refresh rate and brightness changes also trigger onDisplayChanged.
+        // An unchanged presentation needs no native update or renderer lock.
+        if (pres != null && pres?.display == displayToUse) return
+        NativeLibrary.secondaryDisplayShown(false)
 
         // otherwise, make a new presentation
         releasePresentation()
@@ -155,6 +170,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
     }
 
     fun releaseVD() {
+        if (current?.get() === this) current = null
         displayManager.unregisterDisplayListener(this)
         vd.release()
     }
@@ -201,12 +217,12 @@ class SecondaryDisplayPresentation(
                 height: Int
             ) {
                 Log.debug("SecondaryDisplay Surface changed: ${width}x$height")
-                parent.updateSurface()
+                parent.updateSurface(holder)
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 Log.debug("SecondaryDisplay Surface destroyed")
-                parent.destroySurface()
+                parent.destroySurface(holder)
             }
         })
 

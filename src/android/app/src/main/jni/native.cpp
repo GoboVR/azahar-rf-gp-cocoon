@@ -2,10 +2,13 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/android_session.h"
 #include "common/gpu_fault.h"
+#include "common/gp_driver_status.h"
 #include <algorithm>
 #include <chrono>
 #include <codecvt>
+#include <optional>
 #include <thread>
 #include <dlfcn.h>
 
@@ -45,6 +48,7 @@
 #include "core/core.h"
 #include "core/running_title.h"
 #include "launch_control.h"
+#include "launch_surfaces.h"
 #include "core/file_sys/bundled_mods.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
@@ -86,15 +90,15 @@
 #include "multiplayer.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/gpu.h"
+#include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/post_processing.h"
 #include "video_core/renderer_base.h"
 
 namespace {
 
-ANativeWindow* s_surface;
-ANativeWindow* s_secondary_surface;
-// Whether the secondary surface is on a display that someone can see
-bool s_secondary_display_shown = true;
+using Surfaces = LaunchSurfaces<ANativeWindow>;
+Surfaces surfaces;
+Surfaces::Snapshot attached;
 
 enum class CompressionStatus : jint {
     Success = 0,
@@ -107,6 +111,7 @@ enum class CompressionStatus : jint {
     Installed_Application = 7,
 };
 
+std::mutex vulkan_library_mutex;
 std::shared_ptr<Common::DynamicLibrary> vulkan_library{};
 std::unique_ptr<EmuWindow_Android> window;
 std::unique_ptr<EmuWindow_Android> secondary_window;
@@ -136,26 +141,46 @@ static bool RecoverTitles() {
 std::atomic<bool> pause_emulation{false};
 
 std::mutex paused_mutex;
+std::atomic_bool state_requests_ready{};
 std::mutex running_mutex;
 std::condition_variable running_cv;
 
-// Guards the lifetime of s_surface/s_secondary_surface and the (re)creation of the
-// EmuWindow_Android and renderer objects that consume them. Android may destroy or replace the
-// Surface passed to us (on rotation, or if the fragment hosting the SurfaceView is torn
-// down and recreated) from the UI thread at any time, including while the renderer is still
-// being constructed on the emulation thread in RunCitra(). Without this lock, the UI thread can
-// release/replace the ANativeWindow while it is concurrently being used to create the
-// initial Vulkan/EGL surface, resulting in a use-after-free. A recursive mutex is needed
-// due to the locking pattern used in RunCitra().
+// The UI owns the requested surfaces. While detached, the worker alone owns
+// attached and the two windows. A snapshot pins both native references without
+// holding this mutex across file I/O, driver creation, or shutdown.
 std::recursive_mutex surface_mutex;
-
-// Signalled by surfaceChanged() whenever s_surface goes from null to non-null. Used by the
-// System::Init() callback to block the renderer (re)creation (initial boot or a
-// savestate load) until a surface actually exists, instead of giving
-// VideoCore a null ANativeWindow.
+// Publish and retire under both locks. A touch-up must never be dropped just
+// because the GL presenter is holding the surface mutex.
+std::mutex touch_mutex;
 std::condition_variable_any surface_cv;
 
+std::mutex cartridge_mutex;
 std::string inserted_cartridge;
+bool creating_secondary{};
+std::atomic_bool settings_requested{};
+std::mutex config_queue_mutex;
+std::unique_ptr<Config> queued_config;
+std::atomic_bool apply_services{};
+struct UpscalingPreview {
+    u64 title;
+    Settings::ScreenUpscaling mode;
+    u32 sharpness;
+    bool bottom;
+    u32 output;
+    bool supersampling;
+
+    void Apply() const {
+        std::scoped_lock lock{AndroidSession::config_mutex};
+        Settings::values.screen_upscaling = mode;
+        Settings::values.screen_upscaling_sharpness = sharpness;
+        Settings::values.screen_upscaling_bottom = bottom;
+        Settings::values.output_resolution = output;
+        Settings::values.screen_supersampling = supersampling;
+    }
+};
+std::optional<UpscalingPreview> queued_preview;
+u64 queued_title{};
+std::optional<bool> pending_portrait;
 
 // OpenGL only: presents each frame as soon as the emulation thread has drawn it.
 std::jthread present_thread;
@@ -216,11 +241,11 @@ static void PresentLoop(std::stop_token stop_token) {
             continue;
         }
         std::scoped_lock lock(surface_mutex);
-        if (stop_run || pause_emulation) {
+        if (surfaces.detached || stop_run || pause_emulation) {
             continue;
         }
         window->TryPresenting();
-        if (secondary_window) {
+        if (secondary_window && secondary_window->IsVisible()) {
             secondary_window->TryPresenting();
         }
     }
@@ -232,13 +257,114 @@ static void PresentLoop(std::stop_token stop_token) {
     }
 }
 
+// The previous snapshot stays alive until both windows have stopped using it.
+// During boot no UI callback touches window or the partially initialized GPU.
+static void ApplySurfaces(Surfaces::Snapshot next, bool notify) {
+    const auto update = [notify](EmuWindow_Android& target, ANativeWindow* surface, bool second) {
+        if (target.OnSurfaceChanged(surface) && surface && notify) {
+            auto& system = Core::System::GetInstance();
+            if (system.IsPoweredOn()) {
+                system.GPU().Renderer().NotifySurfaceChanged(second);
+            }
+        }
+    };
+    if (next.main_changed && window) {
+        update(*window, next.main.get(), false);
+    }
+    if (secondary_window) {
+        if (next.secondary_changed) {
+            update(*secondary_window, next.secondary.get(), true);
+        }
+        secondary_window->SetVisible(next.shown && next.secondary);
+    }
+    attached = std::move(next);
+}
+
+// Caller holds surface_mutex. While detached or constructing the first presenter,
+// keep the requested handles dirty and leave the attached handles pinned.
+static void PublishWindowChanges() {
+    auto& system = Core::System::GetInstance();
+    if (surfaces.detached || creating_secondary || !system.IsPoweredOn()) {
+        return;
+    }
+    ApplySurfaces(surfaces.Take(), true);
+    if (pending_portrait) {
+        system.GPU().Renderer().UpdateCurrentFramebufferLayout(*pending_portrait);
+        pending_portrait.reset();
+    }
+}
+
+bool AndroidSession::Stopped() {
+    return stop_run;
+}
+
+bool AndroidSession::PresentationInterrupted() {
+    return stop_run || surfaces.detached;
+}
+
+void AndroidSession::RequestSettingsUpdate(bool layout) {
+    if (layout) {
+        std::scoped_lock lock{surface_mutex};
+        pending_portrait = false;
+        PublishWindowChanges();
+    }
+    apply_services = true;
+    settings_requested.store(true, std::memory_order_release);
+}
+
+bool AndroidSession::BeginSecondaryCreation() {
+    std::scoped_lock lock{surface_mutex};
+    if (surfaces.detached || creating_secondary || !attached.secondary || !attached.shown) {
+        return false;
+    }
+    creating_secondary = true;
+    return true;
+}
+
+void AndroidSession::EndSecondaryCreation() {
+    std::scoped_lock lock{surface_mutex};
+    creating_secondary = false;
+    PublishWindowChanges();
+}
+
+static void RefreshLaunchSurfaces(LaunchControl::Ticket ticket, bool publish) {
+    std::unique_lock lock{surface_mutex};
+    for (;;) {
+        if (!launches.WaitForSurface(ticket, surface_cv, lock, [] { return surfaces.Ready(false); })) {
+            throw LaunchCancelled{};
+        }
+        auto next = surfaces.Take();
+        if (!next.main_changed && !next.secondary_changed && next.shown == attached.shown) {
+            // Transfer ownership only after draining changes made during the last update.
+            if (publish) {
+                if (pending_portrait) {
+                    Core::System::GetInstance().GPU().Renderer().UpdateCurrentFramebufferLayout(
+                        *pending_portrait);
+                    pending_portrait.reset();
+                }
+                std::scoped_lock touch{touch_mutex};
+                surfaces.detached = false;
+            }
+            return;
+        }
+        lock.unlock();
+        ApplySurfaces(std::move(next), publish);
+        lock.lock();
+    }
+}
+
+static void DetachWindows() {
+    std::scoped_lock lock{surface_mutex, touch_mutex};
+    surfaces.detached = true;
+}
+
 static void TryShutdown() {
+    DetachWindows();
+    SCOPE_EXIT({ attached = {}; });
     if (present_thread.joinable()) {
         present_thread.request_stop();
         present_thread.join();
     }
-
-    std::scoped_lock surface_lock(surface_mutex);
 
     if (!window) {
         return;
@@ -252,12 +378,9 @@ static void TryShutdown() {
     Core::System& system{Core::System::GetInstance()};
 
     system.Shutdown();
-    system.EjectCartridge();
 
     window.reset();
-    if (secondary_window) {
-        secondary_window.reset();
-    }
+    secondary_window.reset();
 
     InputManager::Shutdown();
     MicroProfileShutdown();
@@ -272,6 +395,37 @@ static void WakeStoppedLaunch() {
     pause_emulation = false;
     running_cv.notify_all();
     surface_cv.notify_all();
+}
+
+// Called on the font worker, never from a fragment or a UI callback.
+std::vector<u8> Vulkan::UiHd::DrawGlyphs(const std::u16string& text, int width, int height) {
+    auto* env = IDCache::GetEnvForThread();
+    if (!env)
+        return {};
+    const auto cls = IDCache::GetNativeLibraryClass();
+    const auto method = env->GetStaticMethodID(cls, "drawHdGlyphs", "(Ljava/lang/String;II)[B");
+    auto input = method ? env->NewString(reinterpret_cast<const jchar*>(text.data()),
+                                        static_cast<jsize>(text.size())) : nullptr;
+    auto result = input ? static_cast<jbyteArray>(env->CallStaticObjectMethod(
+                              cls, method, input, width, height)) : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        result = nullptr;
+    }
+    env->DeleteLocalRef(input);
+    if (!result)
+        return {};
+    SCOPE_EXIT({ env->DeleteLocalRef(result); });
+    const jsize length = env->GetArrayLength(result);
+    if (length != static_cast<jsize>(((text.size() + 31) / 32) * 32 * width * height))
+        return {};
+    std::vector<u8> pixels(length);
+    env->GetByteArrayRegion(result, 0, length, reinterpret_cast<jbyte*>(pixels.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
+    }
+    return pixels;
 }
 
 namespace Font1 = Service::APT::FontOverride;
@@ -343,6 +497,62 @@ static Font1::Bytes ReadGameProfile(std::uint64_t id, int region, Font1::Choice&
     return {};
 }
 
+void AndroidSession::ReloadSettings() {
+    const auto title = Core::running_title_id.load();
+    auto parsed = std::make_unique<Config>(title);
+    std::unique_lock idle{running_mutex, std::try_to_lock};
+    if (title != Core::running_title_id.load())
+        return;
+    if (idle) {
+        parsed->ReadValues();
+        if (multiplayer)
+            multiplayer->UpdateCredentials();
+        return;
+    }
+    std::scoped_lock queue{config_queue_mutex};
+    queued_preview.reset();
+    queued_title = title;
+    queued_config = std::move(parsed);
+    RequestSettingsUpdate();
+}
+
+static void ApplyQueuedSettings(Core::System& system) {
+    std::unique_ptr<Config> parsed;
+    std::optional<UpscalingPreview> preview;
+    bool refresh_services;
+    {
+        std::scoped_lock queue{config_queue_mutex};
+        const auto title = Core::running_title_id.load();
+        refresh_services = apply_services.exchange(false);
+        parsed = std::move(queued_config);
+        if (parsed && queued_title != title)
+            parsed.reset();
+        preview = std::exchange(queued_preview, std::nullopt);
+        if (preview && preview->title != title)
+            preview.reset();
+    }
+    if (!system.IsPoweredOn())
+        return;
+    if (parsed || preview)
+        system.GPU().WaitIdle();
+    if (parsed) {
+        {
+            std::scoped_lock lock{surface_mutex};
+            parsed->ReadValues();
+            pending_portrait = AndroidUtils::IsPortraitMode();
+            PublishWindowChanges();
+        }
+        if (multiplayer)
+            multiplayer->UpdateCredentials();
+    }
+    // A slider change newer than a paused layout reload wins. A preview
+    // alone must not reinitialize input and audio on every slider event.
+    if (preview)
+        preview->Apply();
+    if (refresh_services)
+        system.ApplySettings();
+}
+
 static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchControl::Ticket ticket,
                                            int startup_slot, jint& diagnostic) {
     Common::Checked::SetRole(Common::Checked::Role::Emulation);
@@ -360,41 +570,18 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
 
     Core::System& system{Core::System::GetInstance()};
 
-    if (!inserted_cartridge.empty()) {
-        system.InsertCartridge(inserted_cartridge);
+    SCOPE_EXIT({ system.EjectCartridge(); });
+    std::string cartridge;
+    {
+        std::scoped_lock guard{cartridge_mutex};
+        cartridge = inserted_cartridge;
+    }
+    if (!cartridge.empty()) {
+        system.InsertCartridge(cartridge);
     }
 
-    // Acquired for the whole window/renderer construction below (and released again once
-    // system.Load() has finished setting up the renderer), so that a concurrent
-    // surfaceChanged/surfaceDestroyed callback from the UI thread cannot release or replace
-    // s_surface/s_secondary_surface while they're still being used.
-    std::unique_lock<std::recursive_mutex> surface_lock(surface_mutex);
-
-    const auto secondary_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    if (!launches.WaitForSurface(ticket, surface_cv, surface_lock,
-                                 [] { return s_secondary_surface != nullptr; }, secondary_deadline) ||
-        !launches.WaitForSurface(ticket, surface_cv, surface_lock,
-                                 [] { return s_surface != nullptr; })) {
-        return Core::System::ResultStatus::Success;
-    }
-
-    // System::Init installs its exit guard only after the start callback succeeds.
-    // On cancellation the local lock must release itself, even on a state reload.
-    system.RegisterOnInitCallback([ticket](bool init_start) {
-        if (init_start) {
-            std::unique_lock lock{surface_mutex};
-            if (!launches.WaitForSurface(ticket, surface_cv, lock,
-                                         [] { return s_surface != nullptr; })) {
-                throw LaunchCancelled{};
-            }
-            lock.release();
-        } else {
-            surface_mutex.unlock();
-        }
-    });
-    SCOPE_EXIT({ system.RegisterOnInitCallback({}); });
-
-    EGLContext* shared_context;
+    const auto launch_start = std::chrono::steady_clock::now();
+    const auto secondary_deadline = launch_start + std::chrono::seconds(2);
 
     // Load game-specific settings overlay if available
     u64 program_id{};
@@ -410,7 +597,15 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
     }
 
     // Forces a config reload on game boot, if the user changed settings in the UI
+    {
+        std::scoped_lock queue{config_queue_mutex};
+        queued_config.reset();
+        queued_preview.reset();
+        apply_services = false;
+        settings_requested = false;
+    }
     Config game_config(program_id);
+    game_config.ReadValues();
     game_config.ApplyDrawSettings();
     const auto font_source = game_config.SharedFontSource();
     LOG_INFO(Frontend, "[Font1] title={:016X} requested={} per_title={}", program_id,
@@ -423,52 +618,54 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
     Settings::LogSettings();
 
     SCOPE_EXIT({
+        state_requests_ready = false;
         stop_run = true;
         TryShutdown();
     });
+    {
+        std::unique_lock lock{surface_mutex};
+        if (!launches.WaitForSurface(ticket, surface_cv, lock,
+                                     [] { return surfaces.Ready(true); }, secondary_deadline) ||
+            !launches.WaitForSurface(ticket, surface_cv, lock, [] { return surfaces.Ready(false); })) {
+            return Core::System::ResultStatus::Success;
+        }
+        attached = surfaces.Take();
+    }
+    const auto s_surface = attached.main.get();
+    const auto s_secondary_surface = attached.secondary.get();
+    // Both windows retain the same driver even if another activity changes the selection.
+#ifdef ENABLE_VULKAN
+    const auto session_driver = [] {
+        std::scoped_lock lock{vulkan_library_mutex};
+        return vulkan_library;
+    }();
+#endif
     bool opengl_windows = false;
-    switch (Settings::GetWorkingGraphicsAPI()) {
+    const auto api = Settings::GetWorkingGraphicsAPI();
+    switch (api) {
+    default:
+        // Fall back to the first compiled backend, preferring OpenGL as before.
+        LOG_CRITICAL(Frontend, "Unsupported graphics API {}, using available default", api);
+        [[fallthrough]];
 #ifdef ENABLE_OPENGL
     case Settings::GraphicsAPI::OpenGL:
         window = std::make_unique<EmuWindow_Android_OpenGL>(system, s_surface, false);
+        secondary_window = std::make_unique<EmuWindow_Android_OpenGL>(
+            system, s_secondary_surface, true, window->GetEGLContext());
         opengl_windows = true;
-        shared_context = window->GetEGLContext();
-        secondary_window = std::make_unique<EmuWindow_Android_OpenGL>(system, s_secondary_surface,
-                                                                      true, shared_context);
         break;
 #endif
 #ifdef ENABLE_VULKAN
     case Settings::GraphicsAPI::Vulkan:
-        window = std::make_unique<EmuWindow_Android_Vulkan>(s_surface, vulkan_library, false);
+        window = std::make_unique<EmuWindow_Android_Vulkan>(s_surface, session_driver, false);
         secondary_window =
-            std::make_unique<EmuWindow_Android_Vulkan>(s_secondary_surface, vulkan_library, true);
+            std::make_unique<EmuWindow_Android_Vulkan>(s_secondary_surface, session_driver, true);
         break;
-#endif
-    default:
-        LOG_CRITICAL(Frontend,
-                     "Unknown or unsupported graphics API {}, falling back to available default",
-                     Settings::GetWorkingGraphicsAPI());
-#ifdef ENABLE_OPENGL
-        window = std::make_unique<EmuWindow_Android_OpenGL>(system, s_surface, false);
-        opengl_windows = true;
-        shared_context = window->GetEGLContext();
-        secondary_window = std::make_unique<EmuWindow_Android_OpenGL>(system, s_secondary_surface,
-                                                                      true, shared_context);
-
-#elif ENABLE_VULKAN
-        window = std::make_unique<EmuWindow_Android_Vulkan>(s_surface, vulkan_library, false);
-        secondary_window =
-            std::make_unique<EmuWindow_Android_Vulkan>(s_secondary_surface, vulkan_library, true);
-#else
-        // TODO: Add a null renderer backend for this, perhaps.
+#elif !defined(ENABLE_OPENGL)
 #error "At least one renderer must be enabled."
 #endif
-        break;
     }
-
-    if (secondary_window) {
-        secondary_window->SetVisible(s_secondary_display_shown);
-    }
+    secondary_window->SetVisible(attached.shown && attached.secondary);
 
     Camera::RegisterFactory("image", std::make_unique<Camera::StillImage::Factory>());
 
@@ -495,26 +692,62 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
 
     window->MakeCurrent();
 
-    // The texture pack is listed below, when the surfaces are no longer held: every surface
-    // and display callback of the user interface waits for surface_mutex, and listing a large
-    // pack takes longer than the five seconds after which the system offers to close the app
-    // (Dragon Quest VIII with a pack of 6763 files: 7.6 s, and the dialog at every start).
+    // Check for cancellation before scanning custom textures.
     system.LeaveCustomTexturesToFrontend();
 
     if (!launches.Current(ticket)) {
         return Core::System::ResultStatus::Success;
     }
     system.RegisterAppLoaderEarly(app_loader);
-    const Core::System::ResultStatus load_result{
-        system.Load(*window, filepath, secondary_window.get())};
-
-    // At this point, the surface has already been used, so the mutex can be unlocked.
-    surface_lock.unlock();
-
+    const auto elapsed_ms = [launch_start] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - launch_start).count();
+    };
+    LOG_INFO(Frontend, "[GP-Launch] loading core at {} ms", elapsed_ms());
+    using Stage = Core::System::LoadStage;
+    const auto progress = [&](Stage stage) {
+        if (!launches.Current(ticket)) {
+            throw LaunchCancelled{};
+        }
+        switch (stage) {
+        case Stage::Cpu:
+            LOG_INFO(Frontend, "[GP-Launch] starting CPU/cache at {} ms", elapsed_ms());
+            break;
+        case Stage::Services:
+            LOG_INFO(Frontend, "[GP-Launch] starting services at {} ms", elapsed_ms());
+            break;
+        case Stage::Renderer:
+            LOG_INFO(Frontend, "[GP-Launch] services ready at {} ms", elapsed_ms());
+            RefreshLaunchSurfaces(ticket, false);
+            LOG_INFO(Frontend, "[GP-Launch] creating renderer at {} ms", elapsed_ms());
+            break;
+        case Stage::Application:
+            LOG_INFO(Frontend, "[GP-Launch] loading application at {} ms", elapsed_ms());
+            break;
+        }
+    };
+    const auto load_result = system.Load(*window, filepath, secondary_window.get(), progress);
     if (load_result != Core::System::ResultStatus::Success) {
         return load_result;
     }
+    RefreshLaunchSurfaces(ticket, true);
+    LOG_INFO(Frontend, "[GP-Launch] core ready at {} ms", elapsed_ms());
 
+    using WindowPhase = Core::System::WindowPhase;
+    system.RegisterOnInitCallback([ticket](WindowPhase phase) {
+        if (phase == WindowPhase::Detach) {
+            DetachWindows();
+        } else {
+            // Reused renderers skip BeforeRenderer, so their dirty handles are
+            // consumed only at Ready, when notifications can reach the GPU.
+            RefreshLaunchSurfaces(ticket, phase == WindowPhase::Ready);
+        }
+    });
+    SCOPE_EXIT({ system.RegisterOnInitCallback({}); });
+
+    if (!launches.Current(ticket)) {
+        return Core::System::ResultStatus::Success;
+    }
     system.FindCustomTextures();
 
     if (!launches.Activate(ticket)) {
@@ -526,7 +759,6 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
 
     system.GPU().ApplyPerProgramSettings(program_id);
 
-    std::unique_ptr<Frontend::GraphicsContext> cpu_context;
     system.GPU().Renderer().Rasterizer()->LoadDefaultDiskResources(
         stop_run, [ticket](VideoCore::LoadCallbackStage stage, std::size_t progress,
                            std::size_t max, const std::string& object) {
@@ -539,6 +771,14 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
     if (!launches.Current(ticket)) {
         return Core::System::ResultStatus::Success;
     }
+    // Activate also enables controller events. Reserve the startup load before
+    // enabling state shortcuts, including quicksave targeting the same slot.
+    if (startup_slot >= 0 &&
+        !system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot))) {
+        LOG_ERROR(Frontend, "Cannot queue startup load for slot {}", startup_slot);
+        return Core::System::ResultStatus::ErrorSavestate;
+    }
+    state_requests_ready = true;
     LoadDiskCacheProgress(ticket, VideoCore::LoadCallbackStage::Complete, 0, 0, "");
 
     if (opengl_windows) {
@@ -547,14 +787,16 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
 
     system.RegisterCoreLoopThreadId();
 
-    if (startup_slot >= 0 && Core::ValidStateRequest(startup_slot, false)) {
-        LOG_INFO(Frontend, "Loading startup save state slot {}", startup_slot);
-        system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot));
-    }
-
-    // Start running emulation
-    while (!stop_run) {
-        if (!pause_emulation) {
+    // Accepted saves may race Pause or Stop. Finish the existing request on the
+    // emulation thread before sleeping or tearing down its guest.
+    while (!stop_run || system.HasPendingSave()) {
+        if (!pause_emulation || system.HasPendingSave()) {
+            // Apply service and renderer changes on the owning thread. Never
+            // let a pending UI reload touch objects being replaced by Shutdown.
+            if (settings_requested.load(std::memory_order_relaxed) && !stop_run &&
+                settings_requested.exchange(false, std::memory_order_acquire)) {
+                ApplyQueuedSettings(system);
+            }
             const auto result = system.RunLoop();
             // Preserve the failure even if Stop arrived during restore. Only UI delivery
             // is cancelled. An ordinary stop never creates a crash report.
@@ -562,6 +804,13 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
                 diagnostic = system.GetStatusDetails() == "SaveFix1:restore_failed" ? 1101 : 1102;
             }
             if (stop_run) {
+                if (result == Core::System::ResultStatus::ErrorSavestate && system.SaveFailed()) {
+                    diagnostic = 1103; // Nonfatal notification, including after Activity teardown.
+                    return result;
+                }
+                if (result == Core::System::ResultStatus::Success && system.HasPendingSave()) {
+                    continue;
+                }
                 break;
             }
             if (GpuFault::Failed()) [[unlikely]] {
@@ -580,6 +829,11 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
                 }
                 if (!HandleCoreError(ticket, result, system.GetStatusDetails()) ||
                     result == Core::System::ResultStatus::ErrorCoreExceptionRaised) {
+                    if (stop_run && result == Core::System::ResultStatus::ErrorSavestate &&
+                        system.SaveFailed()) {
+                        diagnostic = 1103;
+                        return result;
+                    }
                     // Frontend requests us to abort, return a shutdown request.
                     return Core::System::ResultStatus::ShutdownRequested;
                 }
@@ -608,10 +862,14 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
 
 /// Opens the Vulkan library, with the given driver in place of the system's if there is one.
 /// With probe_custom_driver that driver is made to prove that it works before it is taken.
-/// Returns whether the given driver was taken.
-bool InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& custom_driver_dir,
-                         const std::string& custom_driver_name,
-                         const std::string& file_redirect_dir, bool probe_custom_driver) {
+/// JNI result codes match DriverTrial in the Android frontend.
+enum class DriverLoad : jint { Unavailable = 0, System = 1, Requested = 2 };
+
+DriverLoad InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& custom_driver_dir,
+                               const std::string& custom_driver_name,
+                               const std::string& file_redirect_dir, bool probe_custom_driver,
+                               bool require_turnip) {
+    Common::GpuDriverStatus::Set({});
     bool custom_driver_taken{};
 #if defined(ENABLE_VULKAN) && CITRA_ARCH(arm64)
     void* handle{};
@@ -643,7 +901,7 @@ bool InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& cus
         if (handle && probe_custom_driver) {
             const auto start = std::chrono::steady_clock::now();
             std::string description;
-            const bool works = ProbeTurnipDriver(handle, description);
+            const bool works = ProbeVulkanDriver(handle, require_turnip, description);
             LOG_INFO(
                 Frontend, "GPU driver {} {}: {} ({:.1f} ms)", custom_driver_name,
                 works ? "works" : "is not used", description,
@@ -678,9 +936,16 @@ bool InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& cus
             LOG_INFO(Frontend, "Loaded system Vulkan fallback via dlopen");
         }
     }
-    vulkan_library = std::make_shared<Common::DynamicLibrary>(handle);
+    auto next = std::make_shared<Common::DynamicLibrary>(handle);
 #endif
-    return custom_driver_taken;
+    std::scoped_lock lock{vulkan_library_mutex};
+#if defined(ENABLE_VULKAN) && CITRA_ARCH(arm64)
+    vulkan_library.swap(next);
+#endif
+    if (!vulkan_library || !vulkan_library->IsLoaded()) {
+        return DriverLoad::Unavailable;
+    }
+    return custom_driver_taken ? DriverLoad::Requested : DriverLoad::System;
 }
 
 extern "C" {
@@ -698,117 +963,58 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_validateSharedFont(JNIEnv* env,
     return !PrepareFont(env, bytes).empty();
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_surfaceChanged(JNIEnv* env,
-                                                            [[maybe_unused]] jobject obj,
-                                                            jobject surf) {
-    std::scoped_lock lock(surface_mutex);
-
-    if (s_surface) {
-        ANativeWindow_release(s_surface);
-        s_surface = nullptr;
-    }
-    s_surface = ANativeWindow_fromSurface(env, surf);
-    if (!s_surface) {
-        LOG_WARNING(Frontend, "Surface changed, but failed to acquire the native window");
-        return;
-    }
-    // Wake up any System::Init() currently blocked waiting for a live surface
-    // (can happen when loading savestates and the screen rotates).
-    surface_cv.notify_all();
-
-    bool notify = false;
-    if (window) {
-        notify = window->OnSurfaceChanged(s_surface);
-    }
-
-    auto& system = Core::System::GetInstance();
-    if (notify && system.IsPoweredOn()) {
-        system.GPU().Renderer().NotifySurfaceChanged(false);
-    }
-
-    LOG_INFO(Frontend, "Surface changed");
-}
-
-void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceChanged(JNIEnv* env,
-                                                                     [[maybe_unused]] jobject obj,
-                                                                     jobject surf) {
-    std::scoped_lock lock(surface_mutex);
-
-    auto& system = Core::System::GetInstance();
-
-    if (s_secondary_surface) {
-        ANativeWindow_release(s_secondary_surface);
-        s_secondary_surface = nullptr;
-    }
-    s_secondary_surface = ANativeWindow_fromSurface(env, surf);
-    if (!s_secondary_surface) {
-        return;
-    }
-    surface_cv.notify_all();
-
-    bool notify = false;
-    if (secondary_window) {
-        // Second window already created, so update it
-        notify = secondary_window->OnSurfaceChanged(s_secondary_surface);
-
-        // Log the dimensions for debugging
-        int32_t width = ANativeWindow_getWidth(s_secondary_surface);
-        int32_t height = ANativeWindow_getHeight(s_secondary_surface);
-        LOG_INFO(Frontend, "Secondary Surface changed to {}x{}", width, height);
-    } else {
-        LOG_WARNING(Frontend,
-                    "Second Window does not exist in native.cpp but surface changed. Ignoring.");
-    }
-
-    if (notify && system.IsPoweredOn()) {
-        system.GPU().Renderer().NotifySurfaceChanged(true);
-    }
-
-    LOG_INFO(Frontend, "Secondary Surface changed");
-}
-
-void Java_org_citra_citra_1emu_NativeLibrary_secondaryDisplayShown([[maybe_unused]] JNIEnv* env,
-                                                                   [[maybe_unused]] jobject obj,
-                                                                   jboolean shown) {
-    std::scoped_lock lock(surface_mutex);
-
-    s_secondary_display_shown = shown;
-    if (secondary_window) {
-        secondary_window->SetVisible(shown);
-    }
-}
-
-void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceDestroyed(
-    JNIEnv* env, [[maybe_unused]] jobject obj) {
-    std::scoped_lock lock(surface_mutex);
-
-    if (s_secondary_surface != nullptr) {
-        ANativeWindow_release(s_secondary_surface);
-        s_secondary_surface = nullptr;
-    }
-
-    LOG_INFO(Frontend, "Secondary Surface Destroyed");
-}
-
-void Java_org_citra_citra_1emu_NativeLibrary_surfaceDestroyed([[maybe_unused]] JNIEnv* env,
-                                                              [[maybe_unused]] jobject obj) {
-    std::scoped_lock lock(surface_mutex);
-
-    if (s_surface != nullptr) {
-        ANativeWindow_release(s_surface);
-        s_surface = nullptr;
-        if (window) {
-            window->OnSurfaceChanged(s_surface);
+static void ReplaceSurface(JNIEnv* env, jobject surface, bool secondary) {
+    Surfaces::Handle next;
+    if (surface) {
+        auto* native = ANativeWindow_fromSurface(env, surface);
+        if (!native) {
+            LOG_WARNING(Frontend, "Could not acquire Android surface (secondary={})", secondary);
+        } else {
+            next.reset(native, ANativeWindow_release);
         }
     }
+    std::scoped_lock lock{surface_mutex};
+    surfaces.Replace(secondary, std::move(next));
+    surface_cv.notify_all();
+    PublishWindowChanges();
 }
 
-jboolean JNICALL Java_org_citra_citra_1emu_NativeLibrary_initializeGpuDriver(
+void Java_org_citra_citra_1emu_NativeLibrary_surfaceChanged(JNIEnv* env, jobject, jobject surf) {
+    ReplaceSurface(env, surf, false);
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceChanged(JNIEnv* env, jobject,
+                                                                     jobject surf) {
+    ReplaceSurface(env, surf, true);
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_secondaryDisplayShown(JNIEnv*, jobject, jboolean shown) {
+    std::scoped_lock lock{surface_mutex};
+    if (surfaces.Show(shown)) {
+        PublishWindowChanges();
+    }
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceDestroyed(JNIEnv* env, jobject) {
+    ReplaceSurface(env, nullptr, true);
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_surfaceDestroyed(JNIEnv* env, jobject) {
+    ReplaceSurface(env, nullptr, false);
+}
+
+jint JNICALL Java_org_citra_citra_1emu_NativeLibrary_initializeGpuDriver(
     JNIEnv* env, jobject obj, jstring hook_lib_dir, jstring custom_driver_dir,
-    jstring custom_driver_name, jstring file_redirect_dir, jboolean probe_custom_driver) {
-    return InitializeGpuDriver(GetJString(env, hook_lib_dir), GetJString(env, custom_driver_dir),
-                               GetJString(env, custom_driver_name),
-                               GetJString(env, file_redirect_dir), probe_custom_driver);
+    jstring custom_driver_name, jstring file_redirect_dir, jboolean probe_custom_driver,
+    jboolean require_turnip) {
+    return static_cast<jint>(InitializeGpuDriver(
+        GetJString(env, hook_lib_dir), GetJString(env, custom_driver_dir),
+        GetJString(env, custom_driver_name), GetJString(env, file_redirect_dir),
+        probe_custom_driver, require_turnip));
+}
+
+jstring JNICALL Java_org_citra_citra_1emu_NativeLibrary_lastVulkanDevice(JNIEnv* env, jobject) {
+    return ToJString(env, Common::GpuDriverStatus::Get());
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_notifyOrientationChange([[maybe_unused]] JNIEnv* env,
@@ -821,20 +1027,18 @@ void Java_org_citra_citra_1emu_NativeLibrary_notifyOrientationChange([[maybe_unu
 void Java_org_citra_citra_1emu_NativeLibrary_updateFramebuffer([[maybe_unused]] JNIEnv* env,
                                                                [[maybe_unused]] jobject obj,
                                                                jboolean is_portrait_mode) {
-    auto& system = Core::System::GetInstance();
-    if (system.IsPoweredOn()) {
-        system.GPU().Renderer().UpdateCurrentFramebufferLayout(is_portrait_mode);
-    }
+    std::scoped_lock lock{surface_mutex};
+    pending_portrait = is_portrait_mode;
+    PublishWindowChanges();
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_swapScreens([[maybe_unused]] JNIEnv* env,
                                                          [[maybe_unused]] jobject obj,
                                                          jboolean swap_screens, jint rotation) {
+    std::scoped_lock lock{surface_mutex};
     Settings::values.swap_screen = swap_screens;
-    auto& system = Core::System::GetInstance();
-    if (system.IsPoweredOn()) {
-        system.GPU().Renderer().UpdateCurrentFramebufferLayout(AndroidUtils::IsPortraitMode());
-    }
+    pending_portrait = AndroidUtils::IsPortraitMode();
+    PublishWindowChanges();
     InputManager::screen_rotation = rotation;
     Camera::NDK::g_rotation = rotation;
 }
@@ -844,11 +1048,14 @@ void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]]
                                                                 jint upscaling, jint sharpness,
                                                                 jboolean bottom, jint output,
                                                                 jboolean supersampling) {
-    Settings::values.screen_upscaling = static_cast<Settings::ScreenUpscaling>(upscaling);
-    Settings::values.screen_upscaling_sharpness = static_cast<u32>(sharpness);
-    Settings::values.screen_upscaling_bottom = bottom != JNI_FALSE;
-    Settings::values.output_resolution = static_cast<u32>(output);
-    Settings::values.screen_supersampling = supersampling != JNI_FALSE;
+    {
+        std::scoped_lock queue{config_queue_mutex};
+        queued_preview = UpscalingPreview{
+            Core::running_title_id.load(), static_cast<Settings::ScreenUpscaling>(upscaling),
+            static_cast<u32>(sharpness), bottom != JNI_FALSE, static_cast<u32>(output),
+            supersampling != JNI_FALSE};
+        settings_requested.store(true, std::memory_order_release);
+    }
     LOG_INFO(Frontend,
              "Screen upscaling set to {} at {}%{}, output resolution to {}%, supersampling {}",
              upscaling, sharpness, bottom != JNI_FALSE ? ", the bottom screen too" : "", output,
@@ -1118,7 +1325,10 @@ jboolean JNICALL Java_org_citra_citra_1emu_utils_GpuDriverHelper_isAdrenoGpu(JNI
 // TODO(xperia64): ensure these cannot be called in an invalid state (e.g. after StopEmulation)
 void Java_org_citra_citra_1emu_NativeLibrary_unPauseEmulation([[maybe_unused]] JNIEnv* env,
                                                               [[maybe_unused]] jobject obj) {
-    pause_emulation = false;
+    {
+        std::lock_guard lock(paused_mutex);
+        pause_emulation = false;
+    }
     Common::Hitches::NotePaused(false);
     running_cv.notify_all();
     auto handler = InputManager::NDKMotionHandler();
@@ -1129,7 +1339,10 @@ void Java_org_citra_citra_1emu_NativeLibrary_unPauseEmulation([[maybe_unused]] J
 
 void Java_org_citra_citra_1emu_NativeLibrary_pauseEmulation([[maybe_unused]] JNIEnv* env,
                                                             [[maybe_unused]] jobject obj) {
-    pause_emulation = true;
+    {
+        std::lock_guard lock(paused_mutex);
+        pause_emulation = true;
+    }
     Common::Hitches::NotePaused(true);
     auto handler = InputManager::NDKMotionHandler();
     if (handler) {
@@ -1203,6 +1416,10 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_onTouchEvent([[maybe_unused]] J
                                                               [[maybe_unused]] jobject obj,
                                                               jfloat x, jfloat y,
                                                               jboolean pressed) {
+    std::scoped_lock lock{touch_mutex};
+    if (surfaces.detached || !window) {
+        return JNI_FALSE;
+    }
     return static_cast<jboolean>(
         window->OnTouchEvent(static_cast<int>(x + 0.5), static_cast<int>(y + 0.5), pressed));
 }
@@ -1210,6 +1427,10 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_onTouchEvent([[maybe_unused]] J
 void Java_org_citra_citra_1emu_NativeLibrary_onTouchMoved([[maybe_unused]] JNIEnv* env,
                                                           [[maybe_unused]] jobject obj, jfloat x,
                                                           jfloat y) {
+    std::scoped_lock lock{touch_mutex};
+    if (surfaces.detached || !window) {
+        return;
+    }
     window->OnTouchMoved((int)x, (int)y);
 }
 
@@ -1217,7 +1438,8 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_onSecondaryTouchEvent([[maybe_u
                                                                        [[maybe_unused]] jobject obj,
                                                                        jfloat x, jfloat y,
                                                                        jboolean pressed) {
-    if (!secondary_window) {
+    std::scoped_lock lock{touch_mutex};
+    if (surfaces.detached || !secondary_window) {
         return JNI_FALSE;
     }
     return static_cast<jboolean>(secondary_window->OnTouchEvent(
@@ -1227,7 +1449,8 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_onSecondaryTouchEvent([[maybe_u
 void Java_org_citra_citra_1emu_NativeLibrary_onSecondaryTouchMoved([[maybe_unused]] JNIEnv* env,
                                                                    [[maybe_unused]] jobject obj,
                                                                    jfloat x, jfloat y) {
-    if (secondary_window) {
+    std::scoped_lock lock{touch_mutex};
+    if (!surfaces.detached && secondary_window) {
         secondary_window->OnTouchMoved((int)x, (int)y);
     }
 }
@@ -1282,15 +1505,7 @@ void Java_org_citra_citra_1emu_NativeLibrary_logUserDirectory(JNIEnv* env,
 
 void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings([[maybe_unused]] JNIEnv* env,
                                                             [[maybe_unused]] jobject obj) {
-    Core::System& system{Core::System::GetInstance()};
-    Config cfg(Core::running_title_id.load());
-    // Load game-specific settings overlay (if a game is running)
-
-    if (multiplayer) {
-        multiplayer->UpdateCredentials();
-    }
-
-    system.ApplySettings();
+    AndroidSession::ReloadSettings();
 }
 
 jdoubleArray Java_org_citra_citra_1emu_NativeLibrary_getPerfStats(JNIEnv* env,
@@ -1575,6 +1790,7 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
     const auto date_field = env->GetFieldID(savestate_info_class, "time", "Ljava/util/Date;");
     const auto token_field = env->GetFieldID(savestate_info_class, "token", "J");
     const auto unavailable_field = env->GetFieldID(savestate_info_class, "unavailable", "Z");
+    const auto mismatch_field = env->GetFieldID(savestate_info_class, "buildMismatch", "Z");
 
     const jobjectArray array =
         env->NewObjectArray(static_cast<jsize>(savestates.size()), savestate_info_class, nullptr);
@@ -1583,6 +1799,8 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
         env->SetIntField(object, slot_field, static_cast<jint>(savestates[i].slot));
         env->SetLongField(object, token_field, static_cast<jlong>(savestates[i].token));
         env->SetBooleanField(object, unavailable_field, savestates[i].unavailable);
+        env->SetBooleanField(object, mismatch_field,
+                             savestates[i].status == Core::SaveStateInfo::ValidationStatus::BuildMismatch);
         env->SetObjectField(object, date_field,
                             env->NewObject(date_class, date_constructor,
                                            static_cast<jlong>(savestates[i].time * 1000)));
@@ -1593,7 +1811,7 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
 }
 
 jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
-    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    JNIEnv* env, [[maybe_unused]] jobject obj, jboolean quick_only) {
     const Core::System& system{Core::System::GetInstance()};
     if (!system.IsPoweredOn()) {
         return nullptr;
@@ -1604,7 +1822,8 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
         return nullptr;
     }
 
-    const auto savestates = Core::ListSaveStates(title_id, system.Movie().GetCurrentMovieID(), true);
+    const auto savestates = Core::ListSaveStates(title_id, system.Movie().GetCurrentMovieID(), true,
+                                                 quick_only);
     return BuildSavestateInfoArray(env, savestates);
 }
 
@@ -1617,15 +1836,24 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfoForTitle(
     return BuildSavestateInfoArray(env, savestates);
 }
 
-jboolean Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* env,
-                                                           [[maybe_unused]] jobject obj, jint slot,
-                                                           jlong expected) {
-    return Core::System::GetInstance().SendSignal(Core::System::Signal::Save, slot, expected);
+jlong Java_org_citra_citra_1emu_NativeLibrary_getStateGeneration(JNIEnv*, jobject) {
+    return static_cast<jlong>(Core::System::GetInstance().StateGeneration());
 }
 
-jboolean Java_org_citra_citra_1emu_NativeLibrary_loadState([[maybe_unused]] JNIEnv* env,
-                                                       [[maybe_unused]] jobject obj, jint slot) {
-    return Core::System::GetInstance().SendSignal(Core::System::Signal::Load, slot);
+static bool RequestState(Core::System::Signal signal, jint slot, jlong expected, jlong generation) {
+    std::lock_guard lock(paused_mutex);
+    return state_requests_ready && !stop_run && !pause_emulation &&
+           Core::System::GetInstance().SendSignal(signal, slot, expected, generation);
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeSaveState(
+    JNIEnv*, jobject, jint slot, jlong expected, jlong generation) {
+    return RequestState(Core::System::Signal::Save, slot, expected, generation);
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeLoadState(
+    JNIEnv*, jobject, jint slot, jlong generation) {
+    return RequestState(Core::System::Signal::Load, slot, 0, generation);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_logDeviceInfo([[maybe_unused]] JNIEnv* env,
@@ -1647,12 +1875,11 @@ void Java_org_citra_citra_1emu_NativeLibrary_unlinkConsole(JNIEnv* env, jobject 
 
 void Java_org_citra_citra_1emu_NativeLibrary_setTemporaryFrameLimit(JNIEnv* env, jobject obj,
                                                                     jdouble speed) {
-    Settings::temporary_frame_limit = speed;
-    Settings::is_temporary_frame_limit = true;
+    Settings::SetTemporaryFrameLimit(speed);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_disableTemporaryFrameLimit(JNIEnv* env, jobject obj) {
-    Settings::is_temporary_frame_limit = false;
+    Settings::ResetTemporaryFrameLimit();
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_playTimeManagerInit(JNIEnv* env, jobject obj) {
@@ -1684,6 +1911,7 @@ jlong Java_org_citra_citra_1emu_NativeLibrary_playTimeManagerGetCurrentTitleId(J
 
 void Java_org_citra_citra_1emu_NativeLibrary_setInsertedCartridge(JNIEnv* env, jobject obj,
                                                                   jstring path) {
+    std::scoped_lock guard{cartridge_mutex};
     inserted_cartridge = GetJString(env, path);
 }
 

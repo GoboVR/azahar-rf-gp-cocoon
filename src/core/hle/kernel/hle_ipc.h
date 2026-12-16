@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -203,6 +204,10 @@ public:
                       std::shared_ptr<Thread> thread);
     ~HLERequestContext();
 
+    bool IsCancelled() const {
+        return cancelled.load();
+    }
+
     /// Returns a pointer to the IPC command buffer for this request.
     u32* CommandBuffer() {
         return cmd_buf.data();
@@ -268,15 +273,27 @@ private:
     class AsyncWakeUpCallback : public WakeupCallback {
     public:
         explicit AsyncWakeUpCallback(KernelSystem& kernel, ResultFunctor res_functor,
-                                     std::future<void> fut)
-            : kernel(kernel), functor(res_functor) {
-            future = std::move(fut);
+                                     std::future<void> fut, bool guest_memory = true)
+            : kernel(kernel), functor(res_functor), future(std::move(fut)),
+              guest_memory(guest_memory) {
+            kernel.ReportAsyncState(true, guest_memory);
+        }
+
+        // The guest may terminate a sleeping client without ever calling WakeUp.
+        // A packaged_task future (FS worker) does not join on destruction.
+        ~AsyncWakeUpCallback() override {
+            if (future.valid()) {
+                future.wait();
+            }
+            kernel.ReportAsyncState(false, guest_memory);
         }
 
         void WakeUp(std::shared_ptr<Kernel::Thread> thread, Kernel::HLERequestContext& ctx,
                     Kernel::ThreadWakeupReason reason) override {
+            if (future.valid()) {
+                future.get();
+            }
             functor(ctx);
-            kernel.ReportAsyncState(false);
         }
 
         bool SupportsSerialization() override {
@@ -287,6 +304,7 @@ private:
         KernelSystem& kernel;
         ResultFunctor functor;
         std::future<void> future;
+        bool guest_memory;
     };
 
 public:
@@ -303,13 +321,14 @@ public:
      * and can be used to set the IPC result.
      * @param really_async If set to false, it will call both async_section and result_function
      * from the emulator thread.
+     * @param guest_memory Set false only if the worker uses host data exclusively.
+     * The result still runs on the emulation thread and blocks serialization until then.
      */
     template <typename AsyncFunctor, typename ResultFunctor>
     void RunAsync(AsyncFunctor async_section, ResultFunctor result_function,
-                  bool really_async = true) {
+                  bool really_async = true, bool guest_memory = true) {
 
         if (!Settings::values.deterministic_async_operations && really_async) {
-            kernel.ReportAsyncState(true);
             this->SleepClientThread(
                 "RunAsync", std::chrono::nanoseconds(-1),
                 std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(
@@ -317,12 +336,11 @@ public:
                     std::move(std::async(std::launch::async, [this, async_section] {
                         s64 sleep_for = async_section(*this);
                         this->thread->WakeAfterDelay(sleep_for, true);
-                    }))));
+                    })), guest_memory));
 
         } else {
             s64 sleep_for = async_section(*this);
             if (sleep_for > 0) {
-                kernel.ReportAsyncState(true);
                 auto parallel_wakeup = std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(
                     kernel, result_function, std::move(std::future<void>()));
                 this->SleepClientThread("RunAsync", std::chrono::nanoseconds(sleep_for),
@@ -351,7 +369,6 @@ public:
                            ResultFunctor result_function, bool really_async = true) {
 
         if (!Settings::values.deterministic_async_operations && really_async) {
-            kernel.ReportAsyncState(true);
 
             // We use packaged_task so we can retrieve a std::future to pass to AsyncWakeUpCallback
             auto task = std::make_shared<std::packaged_task<void()>>([this, async_section] {
@@ -371,7 +388,6 @@ public:
             // Synchronous fallback (same logic as original)
             s64 sleep_for = async_section(*this);
             if (sleep_for > 0) {
-                kernel.ReportAsyncState(true);
                 auto parallel_wakeup = std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(
                     kernel, result_function, std::move(std::future<void>()));
                 this->SleepClientThread("RunOnThread", std::chrono::nanoseconds(sleep_for),
@@ -432,6 +448,7 @@ public:
     friend class ThreadCallback;
 
 private:
+    std::atomic_bool cancelled{};
     KernelSystem& kernel;
     std::array<u32, IPC::COMMAND_BUFFER_LENGTH> cmd_buf;
     std::shared_ptr<ServerSession> session;

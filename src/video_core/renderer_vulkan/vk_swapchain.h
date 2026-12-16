@@ -7,6 +7,7 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -29,7 +30,7 @@ public:
     void Create(u32 width, u32 height, vk::SurfaceKHR surface, bool low_refresh_rate);
 
     /// Acquires the next image in the swapchain.
-    bool AcquireNextImage(const std::atomic_bool& closing);
+    bool AcquireNextImage(const std::function<bool()>& interrupted);
 
     /// Acquires an image, which is free to be drawn into once the semaphore is signalled, and says
     /// which. Nothing if none came free in that time, or if the swapchain has to be made anew
@@ -170,11 +171,11 @@ private:
     const Instance& instance;
     vk::SwapchainKHR swapchain{VK_NULL_HANDLE};
     vk::SurfaceKHR surface{};
-    vk::SurfaceFormatKHR surface_format;
-    vk::PresentModeKHR present_mode;
+    vk::SurfaceFormatKHR surface_format{};
+    vk::PresentModeKHR present_mode{vk::PresentModeKHR::eFifo};
     std::chrono::nanoseconds refresh_period{};
     std::array<vk::PastPresentationTimingGOOGLE, 16> past_timings;
-    vk::Extent2D extent;
+    vk::Extent2D extent{};
     vk::SurfaceTransformFlagBitsKHR transform;
     u32 pre_rotation{};
     u32 output_percent = 100;
@@ -193,6 +194,7 @@ private:
     bool needs_recreation = true;
     bool reuse_surface = false;
     bool low_refresh_rate;
+    bool verify_format{};
 };
 
 } // namespace Vulkan

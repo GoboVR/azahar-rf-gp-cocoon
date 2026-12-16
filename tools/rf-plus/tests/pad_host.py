@@ -80,7 +80,7 @@ fun onGamePadMoveEvent(d:String,j:Int,x:Float,y:Float):Boolean {
 }
 const val QUICKSAVE_SLOT=0
 fun saveState(s:Int,t:Long):Boolean { events.add(9900+s); return true }
-fun quickLoadMessage()="ok"
+fun requestQuickLoad(){}
 }'''
         helper = (FEATURE / 'input/GamepadHelper.kt').read_text(encoding='utf-8')
         components = helper[helper.index('    data class JoystickComponent'):helper.index('    val buttonKeys =')]

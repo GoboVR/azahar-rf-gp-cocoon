@@ -148,6 +148,7 @@ if (ANDROID AND NOT ENABLE_LIBRETRO)
   target_sources(citra_common PRIVATE
     android_utils.cpp
     android_utils.h
+    gp_driver_status.h
   )
 endif()
 

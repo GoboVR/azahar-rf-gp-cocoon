@@ -3,8 +3,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace Vulkan::UiHd {
+
+#ifdef __ANDROID__
+std::vector<std::uint8_t> DrawGlyphs(const std::u16string& text, int width, int height);
+#endif
 
 // The Android config loader resolves per-title overrides before rendering starts.
 // Keep the four menu levels independent of the fragment shader cache keys.

@@ -18,8 +18,6 @@
 namespace Memory {
 
 /**
- * Isolated zero-cost 64-byte cell and byte-edge coverage tracker for MemorySystem (Phase 2 C-1).
- *
  * Tracks per-page 64-byte cell bitmasks of rasterizer surface coverage (`surface_cells`) and
  * GPU-written regions (`written_cells`), plus a fixed-size open-addressed hash table (`edges`)
  * for sub-64-byte boundary cells shared with the native-code runner.
@@ -80,10 +78,6 @@ public:
         return surface_cells.empty();
     }
 
-    [[nodiscard]] static constexpr bool WholeCells() noexcept {
-        return false;
-    }
-
     [[nodiscard]] static u32 EdgeHash(u32 cell) noexcept {
         return (cell * 0x9E3779B1u) >> 19;
     }
@@ -139,117 +133,16 @@ public:
         }
     }
 
-    [[nodiscard]] u64 CoveredBytes(std::size_t page, u32 cell_of_page) const noexcept {
-        const u64 bit = u64{1} << cell_of_page;
-        if ((surface_cells[page] & bit) == 0) {
-            return 0;
-        }
-        if ((edge_cells[page] & bit) == 0 || WholeCells()) {
-            return ~u64{0};
-        }
-        const EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell_of_page));
-        return slot ? slot->covered.load(std::memory_order_relaxed) : ~u64{0};
-    }
-
-    [[nodiscard]] u64 WrittenBytes(std::size_t page, u32 cell_of_page) const noexcept {
-        const u64 bit = u64{1} << cell_of_page;
-        if ((written_cells[page] & bit) == 0) {
-            return 0;
-        }
-        if ((edge_cells[page] & bit) == 0 || WholeCells()) {
-            return ~u64{0};
-        }
-        const EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell_of_page));
-        return slot ? slot->written.load(std::memory_order_relaxed) : ~u64{0};
-    }
-
     [[nodiscard]] bool TouchesCovered(std::size_t page, u32 first, u32 last) const noexcept {
-        u64 hit = surface_cells[page] & CellMask(first, last);
-        if (hit == 0) {
-            return false;
-        }
-        if ((hit & ~edge_cells[page]) != 0) {
-            return true;
-        }
-        for (; hit != 0; hit &= hit - 1) {
-            const u32 cell = static_cast<u32>(std::countr_zero(hit));
-            const u32 from = std::max(first, cell * 64) - cell * 64;
-            const u32 to = std::min(last, cell * 64 + 63) - cell * 64;
-            if ((CoveredBytes(page, cell) & ByteMask(from, to)) != 0) {
-                return true;
-            }
-        }
-        return false;
+        return Touches(page, first, last, Mark::Covered);
     }
 
     [[nodiscard]] bool TouchesWritten(std::size_t page, u32 first, u32 last) const noexcept {
-        u64 hit = written_cells[page] & CellMask(first, last);
-        if (hit == 0) {
-            return false;
-        }
-        if ((hit & ~edge_cells[page]) != 0) {
-            return true;
-        }
-        for (; hit != 0; hit &= hit - 1) {
-            const u32 cell = static_cast<u32>(std::countr_zero(hit));
-            const u32 from = std::max(first, cell * 64) - cell * 64;
-            const u32 to = std::min(last, cell * 64 + 63) - cell * 64;
-            if ((WrittenBytes(page, cell) & ByteMask(from, to)) != 0) {
-                return true;
-            }
-        }
-        return false;
+        return Touches(page, first, last, Mark::Written);
     }
 
     void SetCoveredBytes(std::mutex& mutex, std::size_t page, u32 first, u32 last, bool covered) {
-        std::scoped_lock lock{mutex};
-        u64 whole = CellMask(first, last);
-        for (const u32 cell : {first >> 6, last >> 6}) {
-            const u64 bit = u64{1} << cell;
-            const u64 bytes = ByteMask(std::max(first, cell * 64) - cell * 64,
-                                       std::min(last, cell * 64 + 63) - cell * 64);
-            if (bytes == ~u64{0} || (whole & bit) == 0) {
-                continue;
-            }
-            whole &= ~bit;
-            if (covered) {
-                if ((surface_cells[page] & bit) != 0 && (edge_cells[page] & bit) == 0) {
-                    continue;
-                }
-                if (EdgeSlot* const slot = TakeEdge(page, cell)) {
-                    slot->covered.store(slot->covered.load(std::memory_order_relaxed) | bytes,
-                                        std::memory_order_relaxed);
-                    SettleEdge(page, cell, *slot);
-                }
-                surface_cells[page] |= bit;
-                continue;
-            }
-            EdgeSlot* const slot = (edge_cells[page] & bit) != 0
-                                       ? FindEdge(static_cast<u32>(page * 64 + cell))
-                                       : nullptr;
-            if (!slot) {
-                surface_cells[page] &= ~bit;
-                continue;
-            }
-            const u64 left = slot->covered.load(std::memory_order_relaxed) & ~bytes;
-            slot->covered.store(left, std::memory_order_relaxed);
-            if (left == 0) {
-                surface_cells[page] &= ~bit;
-            }
-            SettleEdge(page, cell, *slot);
-        }
-        for (u64 slots = whole & edge_cells[page]; slots != 0; slots &= slots - 1) {
-            const u32 cell = static_cast<u32>(std::countr_zero(slots));
-            if (EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell))) {
-                slot->covered.store(covered ? ~u64{0} : 0, std::memory_order_relaxed);
-                SettleEdge(page, cell, *slot);
-            }
-        }
-        if (covered) {
-            surface_cells[page] |= whole;
-        } else {
-            surface_cells[page] &= ~whole;
-        }
+        SetBytes(mutex, page, first, last, Mark::Covered, covered);
     }
 
     [[nodiscard]] bool WritesAllOf(std::size_t page, u32 first, u32 last) const noexcept {
@@ -259,8 +152,7 @@ public:
         }
         for (u64 partial = cells & edge_cells[page]; partial != 0; partial &= partial - 1) {
             const u32 cell = static_cast<u32>(std::countr_zero(partial));
-            const u64 bytes = ByteMask(std::max(first, cell * 64) - cell * 64,
-                                       std::min(last, cell * 64 + 63) - cell * 64);
+            const u64 bytes = BytesInCell(cell, first, last);
             const EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell));
             if (slot && (slot->written.load(std::memory_order_relaxed) & bytes) != bytes) {
                 return false;
@@ -273,34 +165,7 @@ public:
         if (WritesAllOf(page, first, last)) {
             return;
         }
-        std::scoped_lock lock{mutex};
-        u64 whole = CellMask(first, last);
-        for (const u32 cell : {first >> 6, last >> 6}) {
-            const u64 bit = u64{1} << cell;
-            const u64 bytes = ByteMask(std::max(first, cell * 64) - cell * 64,
-                                       std::min(last, cell * 64 + 63) - cell * 64);
-            if (bytes == ~u64{0} || (whole & bit) == 0) {
-                continue;
-            }
-            whole &= ~bit;
-            if ((written_cells[page] & bit) != 0 && (edge_cells[page] & bit) == 0) {
-                continue;
-            }
-            if (EdgeSlot* const slot = TakeEdge(page, cell)) {
-                slot->written.store(slot->written.load(std::memory_order_relaxed) | bytes,
-                                    std::memory_order_relaxed);
-                SettleEdge(page, cell, *slot);
-            }
-            written_cells[page] |= bit;
-        }
-        for (u64 slots = whole & edge_cells[page]; slots != 0; slots &= slots - 1) {
-            const u32 cell = static_cast<u32>(std::countr_zero(slots));
-            if (EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell))) {
-                slot->written.store(~u64{0}, std::memory_order_relaxed);
-                SettleEdge(page, cell, *slot);
-            }
-        }
-        written_cells[page] |= whole;
+        SetBytes(mutex, page, first, last, Mark::Written, true);
     }
 
     void ClearCoveredBytes(std::mutex& mutex) {
@@ -326,11 +191,89 @@ public:
     [[nodiscard]] u64 EdgeCellWord(std::size_t page) const noexcept {
         return edge_cells[page];
     }
-    [[nodiscard]] std::size_t PageCount() const noexcept {
-        return edge_cells.size();
-    }
 
 private:
+    enum class Mark { Covered, Written };
+
+    static constexpr u64 BytesInCell(u32 cell, u32 first, u32 last) {
+        const u32 start = cell * 64;
+        return ByteMask(std::max(first, start) - start, std::min(last, start + 63) - start);
+    }
+
+    [[nodiscard]] bool Touches(std::size_t page, u32 first, u32 last, Mark mark) const noexcept {
+        const auto& cells = mark == Mark::Covered ? surface_cells : written_cells;
+        u64 hit = cells[page] & CellMask(first, last);
+        if (hit == 0) {
+            return false;
+        }
+        if ((hit & ~edge_cells[page]) != 0) {
+            return true;
+        }
+        for (; hit != 0; hit &= hit - 1) {
+            const u32 cell = static_cast<u32>(std::countr_zero(hit));
+            const auto* slot = FindEdge(static_cast<u32>(page * 64 + cell));
+            if (!slot) {
+                return true; // Missing edge data counts as a whole cell.
+            }
+            const auto& bytes = mark == Mark::Covered ? slot->covered : slot->written;
+            const u64 mask = BytesInCell(cell, first, last);
+            if ((bytes.load(std::memory_order_relaxed) & mask) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void SetBytes(std::mutex& mutex, std::size_t page, u32 first, u32 last, Mark mark, bool set) {
+        std::scoped_lock lock{mutex};
+        auto& cells = mark == Mark::Covered ? surface_cells[page] : written_cells[page];
+        u64 whole = CellMask(first, last);
+        for (const u32 cell : {first >> 6, last >> 6}) {
+            const u64 bit = u64{1} << cell;
+            const u64 bytes = BytesInCell(cell, first, last);
+            if (bytes == ~u64{0} || (whole & bit) == 0) {
+                continue;
+            }
+            whole &= ~bit;
+            const bool edge = (edge_cells[page] & bit) != 0;
+            if (set) {
+                if (!edge && (cells & bit) != 0) {
+                    continue;
+                }
+                if (auto* slot = TakeEdge(page, cell)) {
+                    auto& mask = mark == Mark::Covered ? slot->covered : slot->written;
+                    const u64 old = mask.load(std::memory_order_relaxed);
+                    mask.store(old | bytes, std::memory_order_relaxed);
+                    SettleEdge(page, cell, *slot);
+                }
+                cells |= bit;
+                continue;
+            }
+
+            auto* slot = edge ? FindEdge(static_cast<u32>(page * 64 + cell)) : nullptr;
+            if (!slot) {
+                cells &= ~bit;
+                continue;
+            }
+            auto& mask = mark == Mark::Covered ? slot->covered : slot->written;
+            const u64 left = mask.load(std::memory_order_relaxed) & ~bytes;
+            mask.store(left, std::memory_order_relaxed);
+            if (left == 0) {
+                cells &= ~bit;
+            }
+            SettleEdge(page, cell, *slot);
+        }
+        for (u64 slots = whole & edge_cells[page]; slots != 0; slots &= slots - 1) {
+            const u32 cell = static_cast<u32>(std::countr_zero(slots));
+            if (EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell))) {
+                auto& mask = mark == Mark::Covered ? slot->covered : slot->written;
+                mask.store(set ? ~u64{0} : 0, std::memory_order_relaxed);
+                SettleEdge(page, cell, *slot);
+            }
+        }
+        cells = set ? cells | whole : cells & ~whole;
+    }
+
     std::vector<u64> surface_cells;
     std::vector<u64> written_cells;
     std::vector<u64> edge_cells;

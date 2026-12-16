@@ -100,6 +100,12 @@ void RendererOpenGL::SwapBuffers() {
 
     render_window.SetupFramebuffer();
 
+#ifndef HAVE_LIBRETRO
+    const bool skip_duplicates = Settings::values.use_skip_duplicate_frames.GetValue();
+    const bool secondary_visible = IsSecondaryWindowVisible();
+    const bool present_to_screen =
+        ShouldPresentImage(skip_duplicates, secondary_visible) || !skip_duplicates;
+#endif
     PrepareRendertarget();
     RenderScreenshot();
 #ifdef HAVE_LIBRETRO
@@ -107,37 +113,17 @@ void RendererOpenGL::SwapBuffers() {
     render_window.SwapBuffers();
 #else
 
-    const bool present_to_screen = !Settings::values.use_skip_duplicate_frames.GetValue() ||
-                                   Core::PerfStats::game_frames_updated;
-
     if (present_to_screen) {
         const auto& main_layout = render_window.GetFramebufferLayout();
         RenderToMailbox(main_layout, render_window.mailbox, false);
     }
 
-#ifdef ANDROID
-    // On Android, if secondary_window is defined at all,
-    // it means we have a second display
-    if (secondary_window) {
+    if (secondary_visible) {
         if (present_to_screen) {
             const auto& secondary_layout = secondary_window->GetFramebufferLayout();
             RenderToMailbox(secondary_layout, secondary_window->mailbox, false);
         }
         secondary_window->PollEvents();
-    }
-#else
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
-        ASSERT(secondary_window);
-        if (present_to_screen) {
-            const auto& secondary_layout = secondary_window->GetFramebufferLayout();
-            RenderToMailbox(secondary_layout, secondary_window->mailbox, false);
-        }
-        secondary_window->PollEvents();
-    }
-#endif
-
-    if (present_to_screen) {
-        Core::PerfStats::game_frames_updated = false;
     }
 
     // The video dumper must receive exactly one frame per swap regardless of the "Skip Presenting
@@ -583,7 +569,7 @@ void RendererOpenGL::DrawSingleScreen(const ScreenInfo& screen_info, float x, fl
         break;
     }
 
-    const u32 scale_factor = GetResolutionScaleFactor();
+    const float scale_factor = GetResolutionScaleFactor().Factor();
     const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
     glUniform4f(uniform_i_resolution, static_cast<float>(screen_info.texture.width * scale_factor),
                 static_cast<float>(screen_info.texture.height * scale_factor),
@@ -653,7 +639,7 @@ void RendererOpenGL::DrawSingleScreenStereo(const ScreenInfo& screen_info_l,
         break;
     }
 
-    const u32 scale_factor = GetResolutionScaleFactor();
+    const float scale_factor = GetResolutionScaleFactor().Factor();
     const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
     glUniform4f(uniform_i_resolution,
                 static_cast<float>(screen_info_l.texture.width * scale_factor),

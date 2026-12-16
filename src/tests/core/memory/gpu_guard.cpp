@@ -279,13 +279,13 @@ TEST_CASE("Memory::WriteCounts and LateWrites standalone behavior",
     Memory::LateWrites late;
     std::mutex guard_mutex;
     int refreshes = 0;
-    late.ExemptReads(p, 128, guard_mutex, [&](PAddr, u32) { refreshes++; });
+    auto ticket = late.ExemptReads(p, 128, guard_mutex, [&](PAddr, u32) { refreshes++; });
     CHECK(refreshes == 1);
     CHECK(late.IsExempt(p, 64));
     CHECK_FALSE(late.IsExempt(p + 256, 64));
 
     std::array<u8, 128> buf{};
-    late.Post(p, std::vector<u8>(64, 0x7E));
+    late.Post(p, std::vector<u8>(64, 0x7E), ticket);
     late.AdvanceVBlank();
     int written_cb = 0;
     late.Apply([&](PAddr a) { return a == p ? buf.data() : nullptr; },
@@ -294,6 +294,111 @@ TEST_CASE("Memory::WriteCounts and LateWrites standalone behavior",
     CHECK(buf[0] == 0x7E);
     CHECK(buf[63] == 0x7E);
     CHECK(buf[64] == 0x00);
+
+    late.Post(p, {1}, ticket);
+    buf[0] = 2; // Save flushed a newer value.
+    late.Discard(guard_mutex, [&](PAddr a, u32 s) {
+        CHECK(a == p);
+        CHECK(s == 128);
+        ++refreshes;
+    });
+    CHECK(refreshes == 2);
+    CHECK(late.VBlank() == 1);
+    CHECK_FALSE(late.IsExempt(p, 1));
+    ticket = late.ExemptReads(p, 128, guard_mutex, [](PAddr, u32) {});
+    const auto deliver = [&] {
+        late.AdvanceVBlank();
+        late.Apply([&](PAddr) { return buf.data(); }, [](PAddr, u32) {},
+                   [&](PAddr, u32) { ++written_cb; });
+    };
+    deliver();
+    CHECK(buf[0] == 2);
+    CHECK(written_cb == 1);
+    late.Post(p, {4}, ticket);
+    late.Revoke(ticket);
+    auto fresh = late.ExemptReads(p, 128, guard_mutex, [](PAddr, u32) {});
+    late.Post(p, {5}, ticket);
+    deliver();
+    CHECK(buf[0] == 2);
+    CHECK(written_cb == 1);
+    const std::array writes{std::pair<PAddr, u32>{p + 16, 4}};
+    const auto refresh = [](PAddr, u32) {};
+    REQUIRE(late.BlockReads(11, writes, refresh));
+    REQUIRE(late.SetSuspended(fresh, true));
+    REQUIRE(late.BlockReads(12, writes, refresh));
+    late.UnblockReads(11, guard_mutex, refresh);
+    CHECK_FALSE(late.IsExempt(p, 1));
+    // The next command misses this target. Only the last overlap matters.
+    const std::array unrelated{std::pair<PAddr, u32>{p + 128, 4}};
+    CHECK_FALSE(late.BlockReads(13, unrelated, refresh));
+    u64 waited{};
+    const bool readable = late.IsExempt(p, 1, [&](u64 seq) {
+        waited = seq;
+        REQUIRE(late.SetSuspended(fresh, false));
+        late.UnblockReads(seq, guard_mutex, refresh);
+    });
+    CHECK(waited == 12);
+    CHECK(readable);
+    REQUIRE(late.BlockReads(14, {}, refresh, true));
+    CHECK_FALSE(late.IsExempt(p, 1));
+    late.UnblockReads(14, guard_mutex, refresh);
+    CHECK(late.IsExempt(p, 1));
+    late.Post(p, {7}, fresh);
+    REQUIRE(late.SetSuspended(fresh, true));
+    CHECK_FALSE(late.IsExempt(p, 1));
+    deliver();
+    CHECK(buf[0] == 2);
+    CHECK(written_cb == 1);
+    // An undeliverable copy cannot be followed by an exemption for the old bytes.
+    CHECK_FALSE(late.SetSuspended(fresh, false));
+    CHECK_FALSE(late.IsExempt(p, 1));
+    CHECK_FALSE(late.Revoke(fresh));
+    fresh = late.ExemptReads(p, 128, guard_mutex, refresh);
+    late.Post(p, {3}, fresh);
+    deliver();
+    CHECK(buf[0] == 3);
+    CHECK(written_cb == 2);
+    for (u64 i = 0; i <= Memory::LateWrites::Thresholds::RANGE_VBLANKS; ++i)
+        deliver();
+    CHECK_FALSE(fresh->Active());
+    CHECK_FALSE(late.SetSuspended(fresh, false));
+    late.Post(p, {6}, fresh);
+    deliver();
+    CHECK(buf[0] == 3);
+    CHECK(written_cb == 2);
+
+    auto parked = late.ExemptReads(p, 128, guard_mutex, [](PAddr, u32) {});
+    REQUIRE(late.SetSuspended(parked, true));
+    REQUIRE(late.BlockReads(15, writes, refresh));
+    const bool revoked_during_wait = late.IsExempt(p, 1, [&](u64 seq) {
+        waited = seq;
+        late.Revoke(parked);
+        late.UnblockReads(seq, guard_mutex, refresh);
+    });
+    CHECK(waited == 15);
+    CHECK_FALSE(revoked_during_wait);
+    CHECK_FALSE(late.SetSuspended(parked, false));
+    CHECK_FALSE(late.IsExempt(p, 1));
+}
+
+TEST_CASE("Late read permits only clear fully covered guard bits", "[core][memory][gpu_guard]") {
+    Memory::LateWrites late;
+    std::mutex guard_mutex;
+    constexpr PAddr start = Memory::FCRAM_PADDR;
+    constexpr u64 all = ~u64{0};
+    // [63, 129) spans one whole cell and a single byte on either side.
+    auto ticket = late.ExemptReads(start + 63, 66, guard_mutex, [](PAddr, u32) {});
+    {
+        std::scoped_lock lock{guard_mutex};
+        CHECK(late.FilterReadMask<64>(start, all) == (all & ~u64{2}));
+        CHECK(late.FilterReadMask<1>(start, all) == (all >> 1));
+        CHECK(late.FilterReadMask<1>(start + 64, all) == 0);
+        CHECK(late.FilterReadMask<1>(start + 128, all) == (all & ~u64{1}));
+    }
+    REQUIRE(late.SetSuspended(ticket, true));
+    std::scoped_lock lock{guard_mutex};
+    CHECK(late.FilterReadMask<64>(start, all) == all);
+    CHECK(late.FilterReadMask<1>(start + 64, all) == all);
 }
 
 TEST_CASE("Memory::GuardPolicy and CellMarks standalone behavior",
@@ -361,6 +466,14 @@ TEST_CASE("Memory::GuardPolicy and CellMarks standalone behavior",
     CHECK_FALSE(marks.TouchesWritten(2, 96, 127));
     CHECK(marks.WritesAllOf(2, 80, 95));
     CHECK_FALSE(marks.WritesAllOf(2, 79, 95));
+
+    // Both marks share the same edge slot. Removing coverage must preserve written bytes.
+    marks.SetCoveredBytes(guard_mutex, 2, 72, 87, true);
+    marks.SetCoveredBytes(guard_mutex, 2, 80, 87, false);
+    CHECK(marks.TouchesCovered(2, 72, 79));
+    CHECK_FALSE(marks.TouchesCovered(2, 80, 95));
+    CHECK(marks.WritesAllOf(2, 80, 95));
+    CHECK_FALSE(marks.TouchesWritten(2, 72, 79));
 
     // Clearing covered bytes leaves written bytes intact
     marks.ClearCoveredBytes(guard_mutex);

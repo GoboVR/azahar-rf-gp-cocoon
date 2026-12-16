@@ -17,6 +17,7 @@ code += r"""
 #define GP_PERFLAB 1
 #define LOG_ERROR(...) ((void)0)
 #define LOG_INFO(...) ((void)0)
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <memory>
@@ -35,7 +36,10 @@ template<class T> T AlignUp(T n,T by) { return (n+by-1)/by*by; }
 }
 namespace vk { struct MappedMemoryRange { u64 memory,offset,size; }; }
 struct Device { void flushMappedMemoryRanges(vk::MappedMemoryRange) {} };
-struct Instance { u64 NonCoherentAtomSize() const { return 256; } };
+struct Instance {
+    u64 NonCoherentAtomSize() const { return 256; }
+    u64 StorageMinAlignment() const { return 16; }
+};
 enum class BufferType { Upload, Download, Stream };
 constexpr unsigned WATCHES_RESERVE_CHUNK=4;
 struct Scheduler {
@@ -61,7 +65,13 @@ struct StreamBuffer {
     u64 memory{};
     Mapping mapped;
     bool is_coherent=true;
-    u32 offset{},mapped_size{},pending_downloads{};
+    u32 offset{},mapped_size{};
+"""
+header = (src / "video_core/renderer_vulkan/vk_stream_buffer.h").read_text("utf8")
+start = header.index("    struct DownloadSpan {")
+code += header[start:header.index("    bool is_coherent",start)]
+code += r"""
+    bool FitsDownload(u32) const;
     std::vector<Watch> current_watches,previous_watches;
     std::size_t current_watch_cursor{},wait_cursor{};
     std::optional<std::size_t> invalidation_mark;
@@ -73,19 +83,50 @@ struct StreamBuffer {
         if(s.fail) throw std::bad_alloc{};
     }
     void ReleaseReadbacks();
-    void GrowTransfer(u32);
+    void GrowTransfer(u32,bool=false);
     void ReserveWatches(std::vector<Watch>&,std::size_t);
     void WaitPendingOperations(u64);
     std::tuple<u8*,u32,bool> Map(u32,u64);
     void Commit(u32);
 };
 """
-for item in ("ReleaseReadbacks", "GrowTransfer", "Map", "Commit", "ReserveWatches", "WaitPendingOperations"):
+for item in ("ReleaseReadbacks", "DownloadOffset", "ReleaseSpan", "FitsDownload", "GrowTransfer", "Map", "Commit", "ReserveWatches", "WaitPendingOperations"):
     code += method(item)
 code += r"""
 int main() {
     using namespace VideoCore::PerfLab;
     constexpr u32 MiB=1u<<20;
+    {
+        Scheduler scheduler;
+        StreamBuffer b({},scheduler,0,1024,BufferType::Download);
+        b.Map(128,16); b.Commit(128);
+        b.Map(640,16); b.Commit(640);
+        b.Map(256,16); b.Commit(256);
+        b.ReleaseSpan(128);
+        const auto [ptr,at,wrapped]=b.Map(640,16);
+        assert(wrapped && at==128 && !scheduler.finishes);
+        b.Commit(640);
+        assert(b.pending_downloads.size()==3 && b.pending_downloads[1].offset==128);
+    }
+    {
+        Scheduler scheduler;
+        StreamBuffer b({},scheduler,0,1024,BufferType::Download);
+        b.is_coherent=false;
+        b.offset=768;
+        b.Map(1,16); b.Commit(1);
+        assert(!b.FitsDownload(1));
+        const auto [ptr,at,wrapped]=b.Map(257,16);
+        assert(wrapped && !at && !scheduler.finishes);
+        b.Commit(257);
+        b.ReleaseSpan(0);
+        assert(b.FitsDownload(256) && !b.FitsDownload(257));
+        b.Map(256,16); b.Commit(256);
+        assert(b.pending_downloads.size()==2 && b.pending_downloads.back().offset==768);
+        // Both occupied spans must survive a genuinely conflicting reservation.
+        b.Map(769,16);
+        assert(scheduler.finishes==1 && b.prior_download);
+        assert(b.prior_download->pending_downloads.size()==2);
+    }
     for (int size : {512,256,128}) {
         const u32 cap=static_cast<u32>(Vulkan::UploadCapacity::Resolve(size));
         Scheduler scheduler;

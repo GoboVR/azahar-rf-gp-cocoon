@@ -12,10 +12,8 @@ import android.view.ViewGroup
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.DialogFragment
-import androidx.fragment.app.FragmentActivity
-import androidx.fragment.app.activityViewModels
+import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -25,11 +23,15 @@ import org.citra.citra_emu.databinding.DialogProgressBarBinding
 import org.citra.citra_emu.viewmodel.TaskViewModel
 
 class IndeterminateProgressDialogFragment : DialogFragment() {
-    private val taskViewModel: TaskViewModel by activityViewModels()
+    // Each restored dialog must observe only its own task, including across rotation.
+    private val taskViewModel: TaskViewModel by viewModels()
+    private var pendingTask: (suspend () -> Any)? = null
 
     private lateinit var binding: DialogProgressBarBinding
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
+        // Cancellation goes through the explicit button and waits for the worker.
+        isCancelable = false
         val titleId = requireArguments().getInt(TITLE)
         val cancellable = requireArguments().getBoolean(CANCELLABLE)
 
@@ -46,9 +48,8 @@ class IndeterminateProgressDialogFragment : DialogFragment() {
         val alertDialog = dialog.create()
         alertDialog.setCanceledOnTouchOutside(false)
 
-        if (!taskViewModel.isRunning.value) {
-            taskViewModel.runTask()
-        }
+        taskViewModel.runTask(pendingTask, getString(R.string.gp_task_interrupted))
+        pendingTask = null
         return alertDialog
     }
 
@@ -62,7 +63,7 @@ class IndeterminateProgressDialogFragment : DialogFragment() {
         super.onViewCreated(view, savedInstanceState)
         viewLifecycleOwner.lifecycleScope.apply {
             launch {
-                repeatOnLifecycle(Lifecycle.State.CREATED) {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
                     taskViewModel.isComplete.collect {
                         if (it) {
                             dismiss()
@@ -82,7 +83,6 @@ class IndeterminateProgressDialogFragment : DialogFragment() {
                                     // Do nothing
                                 }
                             }
-                            taskViewModel.clear()
                         }
                     }
                 }
@@ -118,14 +118,13 @@ class IndeterminateProgressDialogFragment : DialogFragment() {
         private const val CANCELLABLE = "Cancellable"
 
         fun newInstance(
-            activity: FragmentActivity,
             titleId: Int,
             cancellable: Boolean = false,
-            task: () -> Any
+            task: suspend () -> Any
         ): IndeterminateProgressDialogFragment {
             val dialog = IndeterminateProgressDialogFragment()
             val args = Bundle()
-            ViewModelProvider(activity)[TaskViewModel::class.java].task = task
+            dialog.pendingTask = task
             args.putInt(TITLE, titleId)
             args.putBoolean(CANCELLABLE, cancellable)
             dialog.arguments = args

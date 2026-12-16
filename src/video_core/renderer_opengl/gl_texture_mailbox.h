@@ -57,7 +57,7 @@ private:
     void DebugNotifyNextFrame();
 
     /// Wait for a new frame to be available (called from presentation thread)
-    void DebugWaitForNextFrame();
+    void DebugWaitForNextFrame(int timeout_ms);
 
 public:
     std::mutex swap_chain_lock;

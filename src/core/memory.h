@@ -5,6 +5,7 @@
 #pragma once
 #include <array>
 #include <cstddef>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,6 +36,7 @@ class DspInterface;
 }
 
 namespace Memory {
+struct LateReadPermit;
 
 /**
  * Page size used by the ARM architecture. This is the smallest granularity with which memory can
@@ -905,6 +907,9 @@ public:
                           PAddr source_addr, u32 source_size,
                           std::span<const std::pair<PAddr, u32>> written, bool narrow,
                           std::vector<u32>& pages, std::vector<u8>& bytes);
+    /// Only a command that blocked late reads needs to release them after decoding.
+    bool BlockLateReads(u64 seq, std::span<const std::pair<PAddr, u32>> written, bool incomplete);
+    void FinishLateReadGuards(u64 seq);
     /// A game that builds its vertex data anew every frame has hundreds of volatile pages, and
     /// a command list reads a few of them: a copy of each for every list was megabytes a
     /// VBlank (Kid Icarus: Uprising: 206 pages for each of five lists, of which a list read
@@ -989,11 +994,16 @@ public:
     /// For what the rasterizer gives the game late (a small image the game reads back every
     /// frame): the game's reads of the stretch go to memory as it is, without the rasterizer
     /// being asked, for as long as late writes for it keep coming (emulation thread).
-    void ExemptReads(PAddr addr, u32 size);
+    using LateWriteTicket = std::shared_ptr<LateReadPermit>;
+    LateWriteTicket ExemptReads(PAddr addr, u32 size);
+    bool SuspendLateWrite(PAddr addr, u32 size, const LateWriteTicket& ticket, bool suspend);
+    void RevokeLateWrite(PAddr addr, u32 size, const LateWriteTicket& ticket);
     /// Bytes for the emulated memory that are put there at the next VBlank (any thread)
-    void PostLateWrite(PAddr addr, std::vector<u8>&& bytes);
+    void PostLateWrite(PAddr addr, std::vector<u8>&& bytes, const LateWriteTicket& ticket);
     /// Once a VBlank, on the emulation thread
     void ApplyLateWrites();
+    /// Discard superseded deliveries after a full save-state writeback.
+    void DiscardLateWrites();
     /// Frees every page that is armed or shut, to be armed again at the next hand-over. With
     /// the decoder idle: before the emulated system's state is written out, page tables and
     /// all.

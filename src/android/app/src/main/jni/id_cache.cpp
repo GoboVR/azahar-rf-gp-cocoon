@@ -29,7 +29,6 @@ static jmethodID s_on_core_error;
 static jmethodID s_is_portrait_mode;
 static jmethodID s_landscape_screen_layout;
 static jmethodID s_portrait_screen_layout;
-static jmethodID s_exit_emulation_activity;
 static jmethodID s_request_camera_permission;
 static jmethodID s_request_mic_permission;
 static jmethodID s_add_netplay_message;
@@ -93,10 +92,6 @@ jmethodID GetLandscapeScreenLayout() {
 
 jmethodID GetPortraitScreenLayout() {
     return s_portrait_screen_layout;
-}
-
-jmethodID GetExitEmulationActivity() {
-    return s_exit_emulation_activity;
 }
 
 jmethodID GetRequestCameraPermission() {
@@ -188,8 +183,6 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     s_on_core_error = env->GetStaticMethodID(
         s_native_library_class, "onCoreError",
         "(JLorg/citra/citra_emu/NativeLibrary$CoreError;Ljava/lang/String;)Z");
-    s_exit_emulation_activity =
-        env->GetStaticMethodID(s_native_library_class, "exitEmulationActivity", "(I)V");
     s_request_camera_permission =
         env->GetStaticMethodID(s_native_library_class, "requestCameraPermission", "()Z");
     s_request_mic_permission =

@@ -400,12 +400,22 @@ public:
         return main_thread_extended_sleep;
     }
 
-    void ReportAsyncState(bool state) {
+    void DrainAsyncRequests();
+
+    void ReportAsyncState(bool state, bool guest_memory = true) {
+        if (guest_memory) {
+            pending_memory_operations += state ? 1 : -1;
+        }
         if (state) {
             pending_async_operations++;
         } else {
             pending_async_operations--;
         }
+    }
+
+    // Serialization still waits for every request, including host-only waits.
+    bool AreAsyncMemoryOperationsPending() const {
+        return pending_memory_operations != 0;
     }
 
     bool AreAsyncOperationsPending() {
@@ -433,6 +443,7 @@ private:
     std::atomic<u32> next_object_id{0};
 
     std::atomic<int> pending_async_operations{};
+    std::atomic<int> pending_memory_operations{};
 
     // Note: keep the member order below in order to perform correct destruction.
     // Thread manager is destructed before process list in order to Stop threads and clear thread

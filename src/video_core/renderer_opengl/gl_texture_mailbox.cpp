@@ -109,7 +109,9 @@ void OGLTextureMailbox::LoadPresentFrame() {
 }
 
 Frontend::Frame* OGLTextureMailbox::TryGetPresentFrame(int timeout_ms) {
-    DebugWaitForNextFrame();
+    // Android presents under its surface lock with a zero timeout. Never wait
+    // for a subsequent frame from a hidden or stopped producer.
+    DebugWaitForNextFrame(timeout_ms);
 
     std::unique_lock lock{swap_chain_lock};
     // Wait for new entries in the present_queue
@@ -133,13 +135,14 @@ void OGLTextureMailbox::DebugNotifyNextFrame() {
     debug_synch_condition.notify_one();
 }
 
-void OGLTextureMailbox::DebugWaitForNextFrame() {
-    if (!has_debug_tool) {
+void OGLTextureMailbox::DebugWaitForNextFrame(int timeout_ms) {
+    if (!has_debug_tool || timeout_ms <= 0) {
         return;
     }
     const int last_frame = frame_for_debug;
     std::unique_lock lock{debug_synch_mutex};
-    debug_synch_condition.wait(lock, [this, last_frame] { return frame_for_debug > last_frame; });
+    debug_synch_condition.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                   [this, last_frame] { return frame_for_debug != last_frame; });
 }
 
 Frontend::Frame* OGLVideoDumpingMailbox::GetRenderFrame() {

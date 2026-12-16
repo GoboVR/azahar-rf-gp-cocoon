@@ -137,6 +137,13 @@ void WorkRules::Settle() {
     }
 }
 
+void WorkRules::Reset() {
+    const Busy at_work{busy};
+    for (auto& entry : entries) {
+        entry->rule->Reset();
+    }
+}
+
 void WorkRules::EndFrame(const FrameFacts& facts) {
     CHECKED_GPU_SIDE("WorkRules::EndFrame");
     const Busy at_work{busy};

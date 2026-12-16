@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <memory>
 #include <functional>
 #include <list>
 #include <optional>
@@ -22,12 +24,14 @@
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/node_pool.h"
 #include "video_core/rasterizer_cache/sampler_params.h"
+#include "video_core/rasterizer_cache/surface_base.h"
 #include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/rasterizer_cache/texture_cube.h"
 #include "video_core/rasterizer_cache/utils.h"
 
 namespace Memory {
 class MemorySystem;
+struct LateReadPermit;
 }
 
 namespace Pica {
@@ -181,14 +185,15 @@ public:
 
     /// Write any cached resources overlapping the region back to memory (if dirty), for it to be
     /// read from there: by the game, or by what reads guest memory for a draw
-    void FlushRegion(PAddr addr, u32 size);
+    void FlushRegion(PAddr addr, u32 size, bool game_read = false);
 
     /// The same without anybody reading it: for the cache itself, which brings memory into a
     /// surface that way, or gets a surface out of the way
-    void WriteBack(PAddr addr, u32 size, SurfaceId flush_surface = {});
+    void WriteBack(PAddr addr, u32 size, SurfaceId flush_surface = {}, bool game_read = false);
 
     /// Mark region as being invalidated by region_owner (nullptr if 3DS memory)
-    void InvalidateRegion(PAddr addr, u32 size, SurfaceId region_owner = {});
+    void InvalidateRegion(PAddr addr, u32 size, SurfaceId region_owner = {},
+                          const Common::Rectangle<u32>* draw = nullptr);
 
     /// Like InvalidateRegion, for rows of row_size bytes that start every row_stride bytes. The
     /// bytes between the rows keep their validity and owner.
@@ -228,8 +233,8 @@ public:
     /// The game is about to read the stretch, which may make the cache read a surface back
     /// from the host GPU and wait for it. A small render target that is read back frame
     /// after frame (an image of the screen shrunk to 8x8, to tell how bright it is) is given
-    /// to the game late from then on, see ServeLateReadbacks. Before FlushRegion.
-    void NoteReadbackForGame(PAddr addr, u32 size);
+    /// to the game late from then on, see ServeLateReadbacks. Called after synchronous delivery.
+    void NoteReadbackForGame(PAddr addr, u32 size, const SurfaceRegions& flushed);
 
     /// Once a frame: copies the small targets the game reads every frame out of the host GPU
     /// without waiting, and hands over what the GPU has finished of earlier copies
@@ -304,7 +309,16 @@ private:
     bool UploadCustomSurface(SurfaceId surface_id, SurfaceInterval interval);
 
     /// Copies pixel data in interval from the host GPU surface to the guest VRAM
-    void DownloadSurface(Surface& surface, SurfaceInterval interval);
+    struct DownloadJob {
+        SurfaceParams info;
+        StagingData staging;
+        u32 start, end;
+        bool convert;
+    };
+    void DecodeDownload(const DownloadJob& job);
+    void CompleteDownloads(std::vector<DownloadJob>& jobs);
+    void DownloadSurface(Surface& surface, SurfaceInterval interval,
+                         std::vector<DownloadJob>* batch);
 
     /// Downloads a fill surface to guest VRAM
     void DownloadFillSurface(Surface& surface, SurfaceInterval interval);
@@ -327,7 +341,7 @@ private:
     void UnregisterSurface(SurfaceId surface);
 
     /// Unregisters all surfaces from the cache
-    void UnregisterAll();
+    void UnregisterAll(bool keep_native_textures = false);
 
     /// Increase/decrease the number of surface in pages touching the specified region
     void UpdatePagesCachedCount(PAddr addr, u32 size, int delta);
@@ -358,12 +372,38 @@ private:
     /// the same parameters takes it over, images and all (CreateSurface). A game that draws
     /// both screens into the same memory has its targets taken out and asked for again every
     /// frame: Shinobi 3D made 200 new images a second that way.
+    struct Sentenced;
+    using Retired = typename std::list<Sentenced>::iterator;
     struct Sentenced {
         SurfaceId surface_id;
         u64 last_used_tick;
         u64 frame;
+        Retired previous{};
+        Retired next{};
     };
     std::list<Sentenced> sentenced;
+    // Thread the bucket through the stable retirement nodes. Both orders are FIFO,
+    // with sentenced.end() terminating each chain. Only the global list allocates.
+    struct ReuseList {
+        Retired first;
+        Retired last;
+    };
+    std::array<ReuseList, 256> reuse_buckets;
+    auto& ReuseBucket(u32 addr) {
+        return reuse_buckets[((addr >> 4) ^ (addr >> 12) ^ (addr >> 20)) & 255];
+    }
+    Retired RemoveRetired(Retired it) {
+        auto& bucket = ReuseBucket(slot_surfaces[it->surface_id].addr);
+        if (it->previous == sentenced.end())
+            bucket.first = it->next;
+        else
+            it->previous->next = it->next;
+        if (it->next == sentenced.end())
+            bucket.last = it->previous;
+        else
+            it->next->previous = it->previous;
+        return sentenced.erase(it);
+    }
     Common::SlotVector<Surface> slot_surfaces;
     Common::SlotVector<Sampler> slot_samplers;
     Common::SlotVector<Framebuffer> slot_framebuffers;
@@ -427,12 +467,20 @@ private:
     u32 readable_count{};
     /// Runtime staging state for a promoted late-readback slot (indexed by LateReadbackPolicy).
     struct LateReadbackState {
-        bool pending{};
+        std::shared_ptr<Memory::LateReadPermit> ticket;
+        SurfaceId source{};
+        SurfaceParams layout{};
         u64 pending_tick{};
-        StagingData staging{};
+        StagingData staging{}; // Nonzero size while a download owns the reservation.
         SurfaceParams info{};
         bool convert{};
     };
+    static_assert(LateReadbackPolicy::Thresholds::MAX_ENTRIES <= 32);
+    u32 active_late_reads{};
+    void CancelLateReadback(std::size_t slot);
+    void CancelLateReadbacksOver(PAddr addr, u32 size);
+    void TrackLateGpuWrite(PAddr addr, u32 size, SurfaceId owner,
+                           const Common::Rectangle<u32>* draw);
     LateReadbackPolicy late_readback_policy;
     std::array<LateReadbackState, LateReadbackPolicy::Thresholds::MAX_ENTRIES> late_readback_states;
     u64 late_frame{};

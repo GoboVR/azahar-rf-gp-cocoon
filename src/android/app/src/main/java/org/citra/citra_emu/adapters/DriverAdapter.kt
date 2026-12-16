@@ -34,23 +34,30 @@ class DriverAdapter(private val driverViewModel: DriverViewModel) :
     override fun onBindViewHolder(holder: DriverViewHolder, position: Int) =
         holder.bind(currentList[position])
 
-    private fun onSelectDriver(position: Int) {
-        driverViewModel.setSelectedDriverIndex(position)
-        notifyItemChanged(driverViewModel.previouslySelectedDriver)
-        notifyItemChanged(driverViewModel.selectedDriver)
+    private fun onSelectDriver(driverData: Pair<Uri, GpuDriverMetadata>) {
+        if (!driverViewModel.isInteractionAllowed) return
+        // ListAdapter may still display the previous list while its diff is running.
+        val index = driverViewModel.driverList.value.indexOf(driverData)
+        if (index < 0) return
+        driverViewModel.chooseDriver(index)
+        notifyItemRangeChanged(0, itemCount)
     }
 
     private fun onDeleteDriver(driverData: Pair<Uri, GpuDriverMetadata>, position: Int) {
-        if (driverViewModel.selectedDriver > position) {
-            driverViewModel.setSelectedDriverIndex(driverViewModel.selectedDriver - 1)
+        if (position == RecyclerView.NO_POSITION || !driverViewModel.isInteractionAllowed) return
+        if (driverViewModel.driverList.value.getOrNull(position) != driverData) return
+        val selected = driverViewModel.selectedDriver
+        val system = driverViewModel.driverList.value.indexOfFirst {
+            it.first == GpuDriverHelper.SYSTEM_DRIVER
         }
-        if (GpuDriverHelper.isCurrentDriver(driverData)) {
-            driverViewModel.setSelectedDriverIndex(0)
+        if (selected == position ||
+            (GpuDriverHelper.isFailedDriver(driverData) && (selected == system || selected < 0))
+        ) {
+            driverViewModel.chooseDriver(system)
+        } else if (selected > position) {
+            driverViewModel.setSelectedDriverIndex(selected - 1)
         }
-        driverViewModel.driversToDelete.add(driverData.first)
         driverViewModel.removeDriver(driverData)
-        notifyItemRemoved(position)
-        notifyItemChanged(driverViewModel.selectedDriver)
     }
 
     inner class DriverViewHolder(val binding: CardDriverOptionBinding) :
@@ -62,9 +69,10 @@ class DriverAdapter(private val driverViewModel: DriverViewModel) :
             val driver = driverData.second
 
             binding.apply {
-                radioButton.isChecked = driverViewModel.selectedDriver == bindingAdapterPosition
+                radioButton.isChecked = driverViewModel.driverList.value
+                    .getOrNull(driverViewModel.selectedDriver) == driverData
                 root.setOnClickListener {
-                    onSelectDriver(bindingAdapterPosition)
+                    onSelectDriver(driverData)
                 }
                 buttonDelete.setOnClickListener {
                     onDeleteDriver(driverData, bindingAdapterPosition)

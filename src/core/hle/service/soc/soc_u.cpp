@@ -7,12 +7,16 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+#ifdef ANDROID
+#include "common/android_session.h"
+#endif
 #include "common/archives.h"
 #include "common/assert.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "common/swap.h"
 #include "core/core.h"
 #include "core/hle/ipc_helpers.h"
@@ -407,37 +411,40 @@ static void TranslateSockOptDataFromPlatform(std::vector<u8>& out, const std::ve
 bool SOC_U::GetSocketBlocking(const SocketHolder& socket_holder) {
     return socket_holder.blocking;
 }
-u32 SOC_U::SetSocketBlocking(SocketHolder& socket_holder, bool blocking) {
-    u32 posix_ret = 0;
+SocketHolder::Activity::~Activity() {
+    if (retired != SocketHolder::LostSocket)
+        closesocket(retired);
+}
+
+static int CloseSocket(const SocketHolder& holder) {
+    if (holder.IsLost())
+        return 0;
+    if (holder.activity.use_count() == 1)
+        return closesocket(holder.socket_fd);
+
+    holder.activity->closed = true;
+    holder.activity->retired = holder.socket_fd;
+    return 0;
+}
+
+static int SetNativeBlocking(SocketHolder::SOCKET fd, bool blocking) {
 #ifdef _WIN32
-    unsigned long nonblocking = (blocking) ? 0 : 1;
-    int ret = ioctlsocket(socket_holder.socket_fd, FIONBIO, &nonblocking);
-    if (ret == SOCKET_ERROR_VALUE) {
-        posix_ret = TranslateError(GET_ERRNO);
-        return posix_ret;
-    }
-    socket_holder.blocking = blocking;
+    unsigned long nonblocking = blocking ? 0 : 1;
+    return ioctlsocket(fd, FIONBIO, &nonblocking);
 #else
-    int flags = ::fcntl(socket_holder.socket_fd, F_GETFL, 0);
-    if (flags == SOCKET_ERROR_VALUE) {
-        posix_ret = TranslateError(GET_ERRNO);
-        return posix_ret;
-    }
-
-    flags &= ~O_NONBLOCK;
-    if (!blocking) { // O_NONBLOCK
-        flags |= O_NONBLOCK;
-    }
-
-    socket_holder.blocking = blocking;
-
-    const int ret = ::fcntl(socket_holder.socket_fd, F_SETFL, flags);
-    if (ret == SOCKET_ERROR_VALUE) {
-        posix_ret = TranslateError(GET_ERRNO);
-        return posix_ret;
-    }
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags == -1)
+        return -1;
+    return ::fcntl(fd, F_SETFL, blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK);
 #endif
-    return posix_ret;
+}
+
+u32 SOC_U::SetSocketBlocking(SocketHolder& holder, bool blocking) {
+    std::scoped_lock lock{holder.activity->mode_mutex};
+    if (SetNativeBlocking(holder.socket_fd, blocking) == SOCKET_ERROR_VALUE)
+        return TranslateError(GET_ERRNO);
+    holder.activity->native_blocking = holder.blocking = blocking;
+    return 0;
 }
 
 std::optional<std::reference_wrapper<SocketHolder>> SOC_U::GetSocketHolder(u32 ctr_socket_fd,
@@ -469,9 +476,7 @@ std::optional<std::reference_wrapper<SocketHolder>> SOC_U::GetSocketHolder(u32 c
 void SOC_U::CloseAndDeleteAllSockets(s32 process_id) {
     std::erase_if(created_sockets, [process_id](const auto& entry) {
         if (process_id == -1 || entry.second.ownerProcess == static_cast<u32>(process_id)) {
-            if (!entry.second.IsLost()) {
-                closesocket(entry.second.socket_fd);
-            }
+            CloseSocket(entry.second);
             return true;
         }
         return false;
@@ -847,7 +852,6 @@ void SOC_U::Socket(Kernel::HLERequestContext& ctx) {
             .socket_fd = static_cast<decltype(SocketHolder::socket_fd)>(ret),
             .blocking = true,
             .isGlobal = false,
-            .shutdown_rd = false,
             .ownerProcess = pid,
         };
 #if _WIN32
@@ -962,6 +966,68 @@ void SOC_U::Listen(Kernel::HLERequestContext& ctx) {
     rb.Push(ret);
 }
 
+static bool ReadCancelled(const SocketHolder& holder, const Kernel::HLERequestContext& ctx) {
+#ifdef ANDROID
+    if (AndroidSession::Stopped())
+        return true;
+#endif
+    return ctx.IsCancelled() || holder.activity->closed;
+}
+
+bool SOC_U::WaitForRead(const SocketHolder& holder, const Kernel::HLERequestContext& ctx) {
+    while (!ReadCancelled(holder, ctx)) {
+        pollfd item{};
+        item.fd = holder.socket_fd;
+        item.events = POLLIN;
+        const int ready = ::poll(&item, 1, 100);
+        if (ready || holder.activity->read_shutdown)
+            return !ReadCancelled(holder, ctx);
+    }
+    return false;
+}
+
+// POSIX allows a nonblocking receive without changing the shared descriptor.
+#ifdef _WIN32
+static constexpr int ReceiveNowait = 0;
+#else
+static constexpr int ReceiveNowait = MSG_DONTWAIT;
+#endif
+
+// Readiness does not reserve a connection or datagram. Another reader can win
+// the race after poll. Never enter an uninterruptible host call in that gap.
+template <class Read>
+auto SOC_U::ReadSocket(const SocketHolder& holder, const Kernel::HLERequestContext& ctx,
+                       bool wait, int& error, Read read, bool per_call_nowait) {
+    using Result = decltype(read());
+    constexpr auto failure = static_cast<Result>(SOCKET_ERROR_VALUE);
+    if (holder.IsLost()) {
+        error = ERRNO(EBADF);
+        return failure;
+    }
+    error = ERRNO(EINTR);
+    while (!ReadCancelled(holder, ctx)) {
+        if (wait && !WaitForRead(holder, ctx))
+            break;
+        std::scoped_lock lock{holder.activity->mode_mutex};
+        if (ReadCancelled(holder, ctx))
+            break;
+        const bool restore = !per_call_nowait && holder.activity->native_blocking;
+        if (restore && SetNativeBlocking(holder.socket_fd, false) != 0) {
+            error = GET_ERRNO;
+            return failure;
+        }
+        const auto result = read();
+        error = result == failure ? GET_ERRNO : 0;
+        if (restore && SetNativeBlocking(holder.socket_fd, true) != 0)
+            holder.activity->native_blocking = false;
+        if (!wait || result != failure || holder.activity->read_shutdown ||
+            (error != ERRNO(EWOULDBLOCK) && error != ERRNO(EAGAIN) && error != ERRNO(EINTR)))
+            return result;
+    }
+    error = ERRNO(EINTR);
+    return failure;
+}
+
 void SOC_U::Accept(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto socket_handle = rp.Pop<u32>();
@@ -975,50 +1041,60 @@ void SOC_U::Accept(Kernel::HLERequestContext& ctx) {
     SocketHolder& holder = socket_holder_optional->get();
 
     struct AsyncData {
+        explicit AsyncData(const SocketHolder& source) : fd_info(source) {}
+
         // Input
         u32 max_addr_len{};
-        SocketHolder* fd_info;
+        SocketHolder fd_info;
         u32 pid;
         u32 socket_handle;
 
         // Output
-        s32 ret{};
-        int accept_error;
-        sockaddr_storage addr;
+        SocketHolder::SOCKET accepted = SocketHolder::LostSocket;
+        int accept_error{};
+        sockaddr_storage addr{};
+        ~AsyncData() {
+            if (accepted != SocketHolder::LostSocket)
+                closesocket(accepted);
+        }
     };
 
-    auto async_data = std::make_shared<AsyncData>();
+    auto async_data = std::make_shared<AsyncData>(holder);
     async_data->max_addr_len = max_addr_len;
-    async_data->fd_info = &holder;
     async_data->pid = pid;
     async_data->socket_handle = socket_handle;
 
     ctx.RunAsync(
         [async_data](Kernel::HLERequestContext& ctx) {
-            socklen_t addr_len = sizeof(async_data->addr);
-            async_data->ret = static_cast<u32>(
-                ::accept(async_data->fd_info->socket_fd,
-                         reinterpret_cast<sockaddr*>(&async_data->addr), &addr_len));
-            async_data->accept_error = (async_data->ret == SOCKET_ERROR_VALUE) ? GET_ERRNO : 0;
+            const auto& socket = async_data->fd_info;
+            async_data->accepted = ReadSocket(socket, ctx, socket.blocking, async_data->accept_error,
+                                             [&] {
+                socklen_t length = sizeof(async_data->addr);
+                return ::accept(socket.socket_fd, reinterpret_cast<sockaddr*>(&async_data->addr),
+                                &length);
+            });
             return 0;
         },
         [this, async_data](Kernel::HLERequestContext& ctx) {
-            if (static_cast<s32>(async_data->ret) != SOCKET_ERROR_VALUE) {
-                u32 socketID = GetNextSocketID();
-                created_sockets[socketID] = {
-                    .socket_fd = static_cast<decltype(SocketHolder::socket_fd)>(async_data->ret),
+            s32 ret = SOCKET_ERROR_VALUE;
+            if (async_data->fd_info.activity->closed) {
+                async_data->accept_error = ERRNO(EINTR);
+            } else if (async_data->accepted != SocketHolder::LostSocket) {
+                const u32 id = GetNextSocketID();
+                created_sockets[id] = {
+                    .socket_fd = async_data->accepted,
                     .blocking = true,
                     .isGlobal = false,
-                    .shutdown_rd = false,
                     .ownerProcess = async_data->pid,
                 };
-                async_data->ret = socketID;
+                async_data->accepted = SocketHolder::LostSocket;
+                ret = static_cast<s32>(id);
             }
 
             CTRSockAddr ctr_addr;
             std::vector<u8> ctr_addr_buf(sizeof(ctr_addr));
-            if (static_cast<s32>(async_data->ret) == SOCKET_ERROR_VALUE) {
-                async_data->ret = TranslateError(async_data->accept_error);
+            if (static_cast<s32>(ret) == SOCKET_ERROR_VALUE) {
+                ret = TranslateError(async_data->accept_error);
             } else {
                 ctr_addr = CTRSockAddr::FromPlatform(async_data->addr);
                 std::memcpy(ctr_addr_buf.data(), &ctr_addr, sizeof(ctr_addr));
@@ -1030,11 +1106,11 @@ void SOC_U::Accept(Kernel::HLERequestContext& ctx) {
             }
 
             LOG_DEBUG(Service_SOC, "called, pid={}, fd={}, ret={}", async_data->pid,
-                      async_data->socket_handle, static_cast<s32>(async_data->ret));
+                      async_data->socket_handle, static_cast<s32>(ret));
 
             IPC::RequestBuilder rb(ctx, 0x04, 2, 2);
             rb.Push(ResultSuccess);
-            rb.Push(async_data->ret);
+            rb.Push(ret);
             rb.PushStaticBuffer(std::move(ctr_addr_buf), 0);
         });
 }
@@ -1106,10 +1182,7 @@ void SOC_U::Close(Kernel::HLERequestContext& ctx) {
     }
     SocketHolder& holder = socket_holder_optional->get();
 
-    s32 ret = 0;
-    if (!holder.IsLost()) {
-        ret = closesocket(holder.socket_fd);
-    }
+    s32 ret = CloseSocket(holder);
 
     if (ret != 0) {
         ret = TranslateError(GET_ERRNO);
@@ -1131,8 +1204,8 @@ void SOC_U::SendToOther(Kernel::HLERequestContext& ctx) {
     u32 flags = SendRecvFlagsToPlatform(rp.Pop<u32>());
     const u32 addr_len = rp.Pop<u32>();
     const u32 pid = rp.PopPID();
-    const auto dest_addr_buffer = rp.PopStaticBuffer();
-    auto input_mapped_buff = rp.PopMappedBuffer();
+    auto dest_addr_buffer = rp.PopStaticBuffer();
+    auto& input_mapped_buff = rp.PopMappedBuffer();
 
     auto socket_holder_optional = GetSocketHolder(socket_handle, pid, rp);
     if (!socket_holder_optional) {
@@ -1140,100 +1213,125 @@ void SOC_U::SendToOther(Kernel::HLERequestContext& ctx) {
     }
     SocketHolder& holder = socket_holder_optional->get();
 
-    bool dont_wait = (flags & MSGCUSTOM_HANDLE_DONTWAIT) != 0;
-    flags &= ~MSGCUSTOM_HANDLE_DONTWAIT;
-#ifdef _WIN32
-    bool was_blocking = GetSocketBlocking(holder);
-    if (dont_wait && was_blocking) {
-        SetSocketBlocking(holder, false);
+    if (len > input_mapped_buff.GetSize()) {
+        IPC::RequestBuilder rb = rp.MakeBuilder(2, 2);
+        rb.Push(ResultSuccess);
+        rb.Push(TranslateError(ERRNO(EINVAL)));
+        rb.PushMappedBuffer(input_mapped_buff);
+        return;
     }
-#else
-    if (dont_wait) {
-        flags |= MSG_DONTWAIT;
-    }
-#endif // _WIN32
     std::vector<u8> input_buff(len);
-    input_mapped_buff.Read(input_buff.data(), 0,
-                           std::min(input_mapped_buff.GetSize(), static_cast<std::size_t>(len)));
-
-    s32 ret = -1;
-    if (addr_len > 0) {
-        CTRSockAddr ctr_dest_addr;
-        std::memcpy(&ctr_dest_addr, dest_addr_buffer.data(),
-                    std::min<size_t>(addr_len, sizeof(ctr_dest_addr)));
-        auto [dest_addr, dest_addr_len] = CTRSockAddr::ToPlatform(ctr_dest_addr);
-        ret = static_cast<s32>(
-            ::sendto(holder.socket_fd, reinterpret_cast<const char*>(input_buff.data()), len, flags,
-                     reinterpret_cast<sockaddr*>(&dest_addr), dest_addr_len));
-    } else {
-        ret = static_cast<s32>(::sendto(holder.socket_fd,
-                                        reinterpret_cast<const char*>(input_buff.data()), len,
-                                        flags, nullptr, 0));
-    }
-
-    const auto send_error = (ret == SOCKET_ERROR_VALUE) ? GET_ERRNO : 0;
-
-#ifdef _WIN32
-    if (dont_wait && was_blocking) {
-        SetSocketBlocking(holder, true);
-    }
-#endif
-
-    if (ret == SOCKET_ERROR_VALUE) {
-        ret = TranslateError(send_error);
-    }
-
-    LOG_SEND_RECV(Service_SOC, "called, fd={}, ret={}", socket_handle, static_cast<s32>(ret));
-
-    IPC::RequestBuilder rb = rp.MakeBuilder(2, 2);
-    rb.Push(ResultSuccess);
-    rb.Push(ret);
-    rb.PushMappedBuffer(input_mapped_buff);
+    input_mapped_buff.Read(input_buff.data(), 0, len);
+    SendToImpl(ctx, holder, len, flags, addr_len, std::move(input_buff),
+               std::move(dest_addr_buffer), &input_mapped_buff);
 }
 
-s32 SOC_U::SendToImpl(SocketHolder& holder, u32 len, u32 flags, u32 addr_len,
-                      const std::vector<u8>& input_buff, const u8* dest_addr_buff) {
-
-    bool dont_wait = (flags & MSGCUSTOM_HANDLE_DONTWAIT) != 0;
-    flags &= ~MSGCUSTOM_HANDLE_DONTWAIT;
-#ifdef _WIN32
-    bool was_blocking = GetSocketBlocking(holder);
-    if (dont_wait && was_blocking) {
-        SetSocketBlocking(holder, false);
-    }
-#else
-    if (dont_wait) {
-        flags |= MSG_DONTWAIT;
-    }
-#endif // _WIN32
-
-    s32 ret = -1;
-    if (addr_len > 0) {
-        CTRSockAddr ctr_dest_addr;
-        std::memcpy(&ctr_dest_addr, dest_addr_buff,
-                    std::min<size_t>(addr_len, sizeof(ctr_dest_addr)));
-        auto [dest_addr, dest_addr_len] = CTRSockAddr::ToPlatform(ctr_dest_addr);
-        ret = static_cast<s32>(
-            ::sendto(holder.socket_fd, reinterpret_cast<const char*>(input_buff.data()), len, flags,
-                     reinterpret_cast<sockaddr*>(&dest_addr), dest_addr_len));
-    } else {
-        ret = static_cast<s32>(::sendto(holder.socket_fd,
-                                        reinterpret_cast<const char*>(input_buff.data()), len,
-                                        flags, nullptr, 0));
+void SOC_U::SendToImpl(Kernel::HLERequestContext& ctx, const SocketHolder& holder, u32 len,
+                       u32 flags, u32 addr_len, std::vector<u8> input, std::vector<u8> addresses,
+                       Kernel::MappedBuffer* mapped, u32 count) {
+    const bool wait = GetSocketBlocking(holder) && !(flags & MSGCUSTOM_HANDLE_DONTWAIT);
+    flags = (flags & ~MSGCUSTOM_HANDLE_DONTWAIT) | ReceiveNowait;
+    const auto reply = [mapped](Kernel::HLERequestContext& request, s32 result) {
+        IPC::RequestBuilder rb(request, 2, mapped ? 2 : 0);
+        rb.Push(ResultSuccess);
+        rb.Push(result);
+        if (mapped) {
+            rb.PushMappedBuffer(*mapped);
+        }
+    };
+    if (!count || len > input.size() || (addr_len && count > addresses.size() / addr_len)) {
+        reply(ctx, TranslateError(ERRNO(EINVAL)));
+        return;
     }
 
-    auto send_error = (ret == SOCKET_ERROR_VALUE) ? GET_ERRNO : 0;
-
-#ifdef _WIN32
-    if (dont_wait && was_blocking) {
-        SetSocketBlocking(holder, true);
+    // Try once inline. Only a blocking send that would stall needs to sleep the guest.
+    const auto send = [len, flags, addr_len, count](const SocketHolder& socket,
+                          Kernel::HLERequestContext& request, const auto& bytes,
+                          const auto& destinations, u32& index, int& error) -> s32 {
+        s32 result = 0;
+        for (; index < count; ++index) {
+            sockaddr_storage dest{};
+            socklen_t size{};
+            if (addr_len) {
+                CTRSockAddr ctr{};
+                std::memcpy(&ctr, destinations.data() + index * addr_len,
+                            std::min<std::size_t>(addr_len, sizeof(ctr)));
+                const auto family = SocketDomainToPlatform(ctr.raw.sa_family);
+                if (addr_len < ctr.raw.len ||
+                    !((family == AF_INET && ctr.raw.len == sizeof(ctr.in)) ||
+                      (family == AF_INET6 && ctr.raw.len == sizeof(ctr.in6)))) {
+                    error = ERRNO(EINVAL);
+                    return SOCKET_ERROR_VALUE;
+                }
+                const auto converted = CTRSockAddr::ToPlatform(ctr);
+                dest = converted.first;
+                size = converted.second;
+            }
+            result = ReadSocket(socket, request, false, error, [&] {
+                return static_cast<s32>(::sendto(
+                    socket.socket_fd, reinterpret_cast<const char*>(bytes.data()), len, flags,
+                    addr_len ? reinterpret_cast<const sockaddr*>(&dest) : nullptr, size));
+            }, ReceiveNowait != 0);
+            if (result == SOCKET_ERROR_VALUE) {
+                break;
+            }
+        }
+        return result;
+    };
+    const auto blocked = [](int error) {
+        return error == ERRNO(EWOULDBLOCK) || error == ERRNO(EAGAIN);
+    };
+    u32 index = 0;
+    int error = 0;
+    const s32 first = send(holder, ctx, input, addresses, index, error);
+    if (!wait || first != SOCKET_ERROR_VALUE || !blocked(error)) {
+        reply(ctx, first == SOCKET_ERROR_VALUE ? TranslateError(error) : first);
+        return;
     }
-#endif
 
-    if (ret == SOCKET_ERROR_VALUE)
-        ret = TranslateError(send_error);
-
-    return ret;
+    // The socket copy pins the descriptor. Resume at the first unsent destination.
+    struct PendingSend {
+        SocketHolder socket;
+        std::vector<u8> bytes;
+        std::vector<u8> destinations;
+        u32 index;
+        s32 result;
+    };
+    auto pending = std::make_shared<PendingSend>(PendingSend{
+        holder, std::move(input), std::move(addresses), index, TranslateError(ERRNO(EINTR))});
+    ctx.RunAsync(
+        [pending, send, blocked, inline_wait = Settings::values.deterministic_async_operations.GetValue()](
+            Kernel::HLERequestContext& request) {
+            const auto& socket = pending->socket;
+            while (!ReadCancelled(socket, request)) {
+                // Deterministic IPC runs on the emulation thread itself.
+                if (inline_wait && Core::System::GetInstance().HasPendingSave())
+                    break;
+                pollfd item{};
+                item.fd = socket.socket_fd;
+                item.events = POLLOUT;
+                const int ready = ::poll(&item, 1, 100);
+                if (ready < 0) {
+                    const int err = GET_ERRNO;
+                    if (err == ERRNO(EINTR))
+                        continue;
+                    pending->result = TranslateError(err);
+                    break;
+                }
+                if (!ready)
+                    continue;
+                int err = 0;
+                const s32 result = send(socket, request, pending->bytes, pending->destinations,
+                                        pending->index, err);
+                if (result == SOCKET_ERROR_VALUE && blocked(err))
+                    continue;
+                pending->result = result == SOCKET_ERROR_VALUE ? TranslateError(err) : result;
+                break;
+            }
+            return 0;
+        },
+        [pending, reply](Kernel::HLERequestContext& request) { reply(request, pending->result); },
+        true, false); // The worker sends a host copy. Reply and guest access stay on the caller.
 }
 
 void SOC_U::SendToSingle(Kernel::HLERequestContext& ctx) {
@@ -1252,274 +1350,93 @@ void SOC_U::SendToSingle(Kernel::HLERequestContext& ctx) {
     }
     SocketHolder& holder = socket_holder_optional->get();
 
-    s32 ret = SendToImpl(holder, len, flags, addr_len, input_buff, dest_addr_buff.data());
-
-    LOG_SEND_RECV(Service_SOC, "called, fd={}, ret={}", socket_handle, static_cast<s32>(ret));
-
-    IPC::RequestBuilder rb = rp.MakeBuilder(2, 0);
-    rb.Push(ResultSuccess);
-    rb.Push(ret);
-}
-
-// A poll busy loop has to be used when recieving from a blocking socket
-// because calling shutdown on a socket that's currently in a blocking
-// recv call does not make it return, which causes some games to hang.
-void SOC_U::RecvBusyWaitForEvent(SocketHolder& holder) {
-    constexpr int timeout_ms = 100;
-
-    while (true) {
-        pollfd poll_fd{};
-        poll_fd.fd = holder.socket_fd;
-        poll_fd.events = POLLIN; // Check for available data.
-        int res = ::poll(&poll_fd, 1, timeout_ms);
-        // Break if there is any event, error or socket RD shutdown.
-        if (res != 0 || holder.shutdown_rd) {
-            break;
-        }
-    }
+    SendToImpl(ctx, holder, len, flags, addr_len, std::move(input_buff), std::move(dest_addr_buff));
 }
 
 void SOC_U::RecvFromOther(Kernel::HLERequestContext& ctx) {
-    IPC::RequestParser rp(ctx);
-    const u32 socket_handle = rp.Pop<u32>();
-    u32 len = rp.Pop<u32>();
-    u32 flags = SendRecvFlagsToPlatform(rp.Pop<u32>());
-    u32 addr_len = rp.Pop<u32>();
-    const u32 pid = rp.PopPID();
-    Kernel::MappedBuffer& buffer = rp.PopMappedBuffer();
-
-    auto socket_holder_optional = GetSocketHolder(socket_handle, pid, rp);
-    if (!socket_holder_optional) {
-        return;
-    }
-    SocketHolder& holder = socket_holder_optional->get();
-
-    bool dont_wait = (flags & MSGCUSTOM_HANDLE_DONTWAIT) != 0;
-    flags &= ~MSGCUSTOM_HANDLE_DONTWAIT;
-#ifdef _WIN32
-    bool was_blocking = GetSocketBlocking(holder);
-    if (dont_wait && was_blocking) {
-        SetSocketBlocking(holder, false);
-    }
-#else
-    if (dont_wait) {
-        flags |= MSG_DONTWAIT;
-    }
-#endif // _WIN32
-
-    bool needs_async = GetSocketBlocking(holder) && !dont_wait;
-    struct AsyncData {
-        // Input
-        u32 len{};
-        u32 flags{};
-        u32 addr_len{};
-        SocketHolder* fd_info;
-        u32 socket_handle;
-#ifdef _WIN32
-        bool dont_wait;
-        bool was_blocking;
-#endif
-        bool is_blocking;
-
-        // Output
-        s32 ret{};
-        int recv_error;
-        Kernel::MappedBuffer* buffer;
-        std::vector<u8> output_buff;
-        std::vector<u8> addr_buff;
-    };
-
-    auto async_data = std::make_shared<AsyncData>();
-    async_data->buffer = &buffer;
-    async_data->ret = -1;
-    async_data->len = len;
-    async_data->flags = flags;
-    async_data->addr_len = addr_len;
-    async_data->output_buff.resize(len);
-    async_data->addr_buff.resize(addr_len);
-    async_data->fd_info = &holder;
-    async_data->socket_handle = socket_handle;
-#ifdef _WIN32
-    async_data->dont_wait = dont_wait;
-    async_data->was_blocking = was_blocking;
-#endif
-    async_data->is_blocking = needs_async;
-
-    ctx.RunAsync(
-        [async_data](Kernel::HLERequestContext& ctx) {
-            sockaddr_storage src_addr;
-            socklen_t src_addr_len = sizeof(src_addr);
-            CTRSockAddr ctr_src_addr;
-            // Windows, why do you have to be so special...
-            if (async_data->is_blocking) {
-                RecvBusyWaitForEvent(*async_data->fd_info);
-            }
-            if (async_data->addr_len > 0) {
-                async_data->ret = static_cast<s32>(::recvfrom(
-                    async_data->fd_info->socket_fd,
-                    reinterpret_cast<char*>(async_data->output_buff.data()), async_data->len,
-                    async_data->flags, reinterpret_cast<sockaddr*>(&src_addr), &src_addr_len));
-                if (async_data->ret >= 0 && src_addr_len > 0) {
-                    ctr_src_addr = CTRSockAddr::FromPlatform(src_addr);
-                    std::memcpy(async_data->addr_buff.data(), &ctr_src_addr,
-                                std::min<size_t>(async_data->addr_len, sizeof(ctr_src_addr)));
-                }
-            } else {
-                async_data->ret = static_cast<s32>(
-                    ::recvfrom(async_data->fd_info->socket_fd,
-                               reinterpret_cast<char*>(async_data->output_buff.data()),
-                               async_data->len, async_data->flags, NULL, 0));
-                async_data->addr_buff.resize(0);
-            }
-            async_data->recv_error = (async_data->ret == SOCKET_ERROR_VALUE) ? GET_ERRNO : 0;
-            return 0;
-        },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            if (async_data->ret == SOCKET_ERROR_VALUE) {
-                async_data->ret = TranslateError(async_data->recv_error);
-            } else {
-                async_data->buffer->Write(async_data->output_buff.data(), 0, async_data->ret);
-            }
-#ifdef _WIN32
-            if (async_data->dont_wait && async_data->was_blocking) {
-                SetSocketBlocking(*async_data->fd_info, true);
-            }
-#else
-            (void)this;
-#endif
-            LOG_SEND_RECV(Service_SOC, "called, fd={}, ret={}", async_data->socket_handle,
-                          static_cast<s32>(async_data->ret));
-
-            IPC::RequestBuilder rb(ctx, 0x07, 2, 4);
-            rb.Push(ResultSuccess);
-            rb.Push(async_data->ret);
-            rb.PushStaticBuffer(std::move(async_data->addr_buff), 0);
-            rb.PushMappedBuffer(*async_data->buffer);
-        },
-        needs_async);
+    RecvFromImpl(ctx, true);
 }
 
 void SOC_U::RecvFrom(Kernel::HLERequestContext& ctx) {
+    RecvFromImpl(ctx, false);
+}
+
+void SOC_U::RecvFromImpl(Kernel::HLERequestContext& ctx, bool mapped) {
     IPC::RequestParser rp(ctx);
     const u32 socket_handle = rp.Pop<u32>();
-    u32 len = rp.Pop<u32>();
+    const u32 len = rp.Pop<u32>();
     u32 flags = SendRecvFlagsToPlatform(rp.Pop<u32>());
-    u32 addr_len = rp.Pop<u32>();
+    const u32 addr_len = rp.Pop<u32>();
     const u32 pid = rp.PopPID();
+    auto* buffer = mapped ? &rp.PopMappedBuffer() : nullptr;
 
-    auto socket_holder_optional = GetSocketHolder(socket_handle, pid, rp);
-    if (!socket_holder_optional) {
+    const auto socket = GetSocketHolder(socket_handle, pid, rp);
+    if (!socket) {
         return;
     }
-    SocketHolder& holder = socket_holder_optional->get();
+    const auto& holder = socket->get();
+    const bool wait = GetSocketBlocking(holder) && !(flags & MSGCUSTOM_HANDLE_DONTWAIT);
+    flags = (flags & ~MSGCUSTOM_HANDLE_DONTWAIT) | ReceiveNowait;
 
-    bool dont_wait = (flags & MSGCUSTOM_HANDLE_DONTWAIT) != 0;
-    flags &= ~MSGCUSTOM_HANDLE_DONTWAIT;
-#ifdef _WIN32
-    bool was_blocking = GetSocketBlocking(holder);
-    if (dont_wait && was_blocking) {
-        SetSocketBlocking(holder, false);
-    }
-#else
-    if (dont_wait) {
-        flags |= MSG_DONTWAIT;
-    }
-#endif // _WIN32
-
-    bool needs_async = GetSocketBlocking(holder) && !dont_wait;
-    struct AsyncData {
-        // Input
-        u32 len{};
-        u32 flags{};
-        u32 addr_len{};
-        SocketHolder* fd_info;
-        u32 socket_handle;
-#ifdef _WIN32
-        bool dont_wait;
-        bool was_blocking;
-#endif
-        bool is_blocking;
-
-        // Output
-        s32 ret{};
-        int recv_error;
-        std::vector<u8> output_buff;
-        std::vector<u8> addr_buff;
+    // Keep the host descriptor alive through delivery. Only the reply touches guest memory.
+    struct PendingReceive {
+        SocketHolder socket;
+        std::vector<u8> bytes;
+        std::vector<u8> address;
+        s32 result = SOCKET_ERROR_VALUE;
+        int error{};
     };
-
-    auto async_data = std::make_shared<AsyncData>();
-    async_data->ret = -1;
-    async_data->len = len;
-    async_data->flags = flags;
-    async_data->addr_len = addr_len;
-    async_data->output_buff.resize(len);
-    async_data->addr_buff.resize(addr_len);
-    async_data->fd_info = &holder;
-    async_data->socket_handle = socket_handle;
-#ifdef _WIN32
-    async_data->dont_wait = dont_wait;
-    async_data->was_blocking = was_blocking;
-#endif
-    async_data->is_blocking = needs_async;
-
+    auto pending = std::make_shared<PendingReceive>(
+        PendingReceive{holder, std::vector<u8>(len), std::vector<u8>(addr_len)});
     ctx.RunAsync(
-        [async_data](Kernel::HLERequestContext& ctx) {
-            sockaddr_storage src_addr;
-            socklen_t src_addr_len = sizeof(src_addr);
-            CTRSockAddr ctr_src_addr;
-            if (async_data->is_blocking) {
-                RecvBusyWaitForEvent(*async_data->fd_info);
+        [pending, wait, flags, len](Kernel::HLERequestContext& request) {
+            sockaddr_storage addr{};
+            socklen_t size{};
+            const bool want_address = !pending->address.empty();
+            pending->result = ReadSocket(
+                pending->socket, request, wait, pending->error,
+                [&] {
+                    size = sizeof(addr);
+                    return static_cast<s32>(::recvfrom(
+                        pending->socket.socket_fd, reinterpret_cast<char*>(pending->bytes.data()),
+                        len, flags, want_address ? reinterpret_cast<sockaddr*>(&addr) : nullptr,
+                        want_address ? &size : nullptr));
+                },
+                ReceiveNowait != 0);
+            if (pending->result >= 0 && want_address && size) {
+                const auto ctr_addr = CTRSockAddr::FromPlatform(addr);
+                std::memcpy(pending->address.data(), &ctr_addr,
+                            std::min(pending->address.size(), sizeof(ctr_addr)));
             }
-            if (async_data->addr_len > 0) {
-                // Only get src adr if input adr available
-                async_data->ret = static_cast<s32>(::recvfrom(
-                    async_data->fd_info->socket_fd,
-                    reinterpret_cast<char*>(async_data->output_buff.data()), async_data->len,
-                    async_data->flags, reinterpret_cast<sockaddr*>(&src_addr), &src_addr_len));
-                if (async_data->ret >= 0 && src_addr_len > 0) {
-                    ctr_src_addr = CTRSockAddr::FromPlatform(src_addr);
-                    std::memcpy(async_data->addr_buff.data(), &ctr_src_addr,
-                                std::min<size_t>(async_data->addr_len, sizeof(ctr_src_addr)));
-                }
-            } else {
-                async_data->ret = static_cast<s32>(
-                    ::recvfrom(async_data->fd_info->socket_fd,
-                               reinterpret_cast<char*>(async_data->output_buff.data()),
-                               async_data->len, async_data->flags, NULL, 0));
-                async_data->addr_buff.resize(0);
-            }
-            async_data->recv_error = (async_data->ret == SOCKET_ERROR_VALUE) ? GET_ERRNO : 0;
             return 0;
         },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
+        [=](Kernel::HLERequestContext& request) {
+            const bool failed = pending->result == SOCKET_ERROR_VALUE;
+            const s32 result = failed ? TranslateError(pending->error) : pending->result;
+            LOG_SEND_RECV(Service_SOC, "called, fd={}, ret={}", socket_handle, result);
 
-#ifdef _WIN32
-            if (async_data->dont_wait && async_data->was_blocking) {
-                SetSocketBlocking(*async_data->fd_info, true);
+            // 0x07 returns a mapped buffer. 0x08 returns a byte count and two static buffers.
+            if (buffer) {
+                if (!failed) {
+                    buffer->Write(pending->bytes.data(), 0, result);
+                }
+                IPC::RequestBuilder rb(request, 0x07, 2, 4);
+                rb.Push(ResultSuccess);
+                rb.Push(result);
+                rb.PushStaticBuffer(std::move(pending->address), 0);
+                rb.PushMappedBuffer(*buffer);
+                return;
             }
-#else
-            (void)this;
-#endif
-            s32 total_received = async_data->ret;
-            if (async_data->ret == SOCKET_ERROR_VALUE) {
-                async_data->ret = TranslateError(async_data->recv_error);
-                total_received = 0;
-            }
-
-            // Write only the data we received to avoid overwriting parts of the buffer with zeros
-            async_data->output_buff.resize(total_received);
-
-            LOG_SEND_RECV(Service_SOC, "called, fd={}, ret={}", async_data->socket_handle,
-                          static_cast<s32>(async_data->ret));
-
-            IPC::RequestBuilder rb(ctx, 0x08, 3, 4);
+            const s32 received = failed ? 0 : result;
+            pending->bytes.resize(received);
+            IPC::RequestBuilder rb(request, 0x08, 3, 4);
             rb.Push(ResultSuccess);
-            rb.Push(async_data->ret);
-            rb.Push(total_received);
-            rb.PushStaticBuffer(std::move(async_data->output_buff), 0);
-            rb.PushStaticBuffer(std::move(async_data->addr_buff), 1);
+            rb.Push(result);
+            rb.Push(received);
+            rb.PushStaticBuffer(std::move(pending->bytes), 0);
+            rb.PushStaticBuffer(std::move(pending->address), 1);
         },
-        needs_async);
+        wait);
 }
 
 void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
@@ -1536,12 +1453,28 @@ void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
 
         // Input/Output
         std::vector<pollfd> platform_pollfd;
+        std::vector<std::shared_ptr<SocketHolder::Activity>> activities;
         std::vector<u8> has_libctru_bug;
         std::vector<CTRPollFD> ctr_fds;
 
         // Output
         s32 ret;
         int poll_error;
+
+        // Keep the host descriptors alive until delivery. Mark a guest close
+        // even if it raced a successful poll or the callback was delayed.
+        void MarkClosed() {
+            if (ret < 0)
+                return;
+            for (u32 i = 0; i < nfds; ++i) {
+                if (!activities[i]->closed)
+                    continue;
+                auto& events = platform_pollfd[i].revents;
+                if (!events)
+                    ++ret;
+                events = POLLNVAL;
+            }
+        }
     };
     auto async_data = std::make_shared<AsyncData>();
     async_data->timeout = timeout;
@@ -1554,6 +1487,7 @@ void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
     // sizes)
     // so we have to copy the data in order
     async_data->platform_pollfd.resize(nfds);
+    async_data->activities.reserve(nfds);
     async_data->has_libctru_bug.resize(nfds, false);
     s32 lost_sockets = 0;
     for (u32 i = 0; i < nfds; i++) {
@@ -1564,8 +1498,10 @@ void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
         if (holder->get().IsLost()) {
             lost_sockets++;
         }
+        async_data->activities.push_back(holder->get().activity);
         async_data->platform_pollfd[i] =
             CTRPollFD::ToPlatform(*this, async_data->ctr_fds[i], async_data->has_libctru_bug[i]);
+        async_data->platform_pollfd[i].revents = 0;
     }
 
     if (lost_sockets != 0) {
@@ -1585,14 +1521,29 @@ void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
 
     ctx.RunAsync(
         [async_data](Kernel::HLERequestContext& ctx) {
-            async_data->ret =
-                ::poll(async_data->platform_pollfd.data(), async_data->nfds, async_data->timeout);
+            // A guest can request an infinite wait. Let thread termination cancel it.
+            int remaining = async_data->timeout;
+            do {
+#ifdef ANDROID
+                if (AndroidSession::Stopped()) {
+                    break;
+                }
+#endif
+                const int slice = remaining < 0 ? 100 : std::min(remaining, 100);
+                async_data->ret =
+                    ::poll(async_data->platform_pollfd.data(), async_data->nfds, slice);
+                async_data->MarkClosed();
+                if (remaining > 0) {
+                    remaining -= slice;
+                }
+            } while (async_data->ret == 0 && remaining != 0 && !ctx.IsCancelled());
             if (async_data->ret == SOCKET_ERROR_VALUE) {
                 async_data->poll_error = GET_ERRNO;
             }
             return 0;
         },
         [async_data](Kernel::HLERequestContext& ctx) {
+            async_data->MarkClosed();
             // Now update the output 3ds_pollfd structure
             for (u32 i = 0; i < async_data->nfds; i++) {
                 async_data->ctr_fds[i] = CTRPollFD::FromPlatform(async_data->ctr_fds[i].fd,
@@ -1617,7 +1568,7 @@ void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
             LOG_POLL(Service_SOC, "called, fd_count={}, ret={}", async_data->nfds,
                      static_cast<s32>(async_data->ret));
         },
-        timeout != 0);
+        timeout != 0, /*guest_memory=*/false);
 }
 
 void SOC_U::GetSockName(Kernel::HLERequestContext& ctx) {
@@ -1675,7 +1626,7 @@ void SOC_U::Shutdown(Kernel::HLERequestContext& ctx) {
         ret = TranslateError(GET_ERRNO);
     } else {
         if (how == SHUT_RD || how == SHUT_RDWR) {
-            holder.shutdown_rd = true;
+            holder.activity->read_shutdown = true;
         }
     }
 
@@ -1817,18 +1768,19 @@ void SOC_U::Connect(Kernel::HLERequestContext& ctx) {
 
     struct AsyncData {
         // Input
-        SocketHolder* fd_info;
+        SocketHolder::SOCKET fd{SocketHolder::LostSocket};
+        std::shared_ptr<SocketHolder::Activity> activity;
+        std::shared_ptr<SocketHolder::ConnectStatus> status;
         std::pair<sockaddr_storage, socklen_t> input_addr;
         u32 socket_handle;
         u32 pid;
 
         // Output
         s32 ret{};
-        int connect_error;
+        int connect_error{};
     };
 
     auto async_data = std::make_shared<AsyncData>();
-    async_data->fd_info = &holder;
     async_data->pid = pid;
 
     CTRSockAddr ctr_input_addr;
@@ -1838,12 +1790,83 @@ void SOC_U::Connect(Kernel::HLERequestContext& ctx) {
     async_data->input_addr = CTRSockAddr::ToPlatform(ctr_input_addr);
     async_data->socket_handle = socket_handle;
 
+    // Only one waiter may consume the pending connection's SO_ERROR.
+    if (!holder.connecting.expired()) {
+        IPC::RequestBuilder rb = rp.MakeBuilder(2, 0);
+        rb.Push(ResultSuccess);
+        rb.Push(TranslateError(ERRNO(EALREADY)));
+        return;
+    }
+
+    // Start the connection while the descriptor is still owned by the service.
+    // Restore its mode before another guest thread can use it. A nonblocking
+    // guest must receive the original in-progress result immediately.
+    const bool blocking = holder.blocking;
+    if (blocking && SetSocketBlocking(holder, false) != 0) {
+        async_data->ret = SOCKET_ERROR_VALUE;
+        async_data->connect_error = GET_ERRNO;
+    } else {
+        async_data->ret = ::connect(holder.socket_fd,
+                                    reinterpret_cast<sockaddr*>(&async_data->input_addr.first),
+                                    async_data->input_addr.second);
+        if (async_data->ret == SOCKET_ERROR_VALUE) {
+            async_data->connect_error = GET_ERRNO;
+        }
+        if (blocking && SetSocketBlocking(holder, true) != 0) {
+            async_data->ret = SOCKET_ERROR_VALUE;
+            async_data->connect_error = GET_ERRNO;
+        }
+    }
+    const int error = async_data->connect_error;
+    if (blocking && (error == ERRNO(EINPROGRESS) || error == ERRNO(EWOULDBLOCK) ||
+                     error == ERRNO(EALREADY))) {
+        async_data->activity = holder.activity;
+        async_data->fd = holder.socket_fd;
+        async_data->status = std::make_shared<SocketHolder::ConnectStatus>();
+        holder.connecting = async_data->status;
+    }
+
     ctx.RunAsync(
         [async_data](Kernel::HLERequestContext& ctx) {
-            async_data->ret = ::connect(async_data->fd_info->socket_fd,
-                                        reinterpret_cast<sockaddr*>(&async_data->input_addr.first),
-                                        async_data->input_addr.second);
-            async_data->connect_error = (async_data->ret == SOCKET_ERROR_VALUE) ? GET_ERRNO : 0;
+            if (async_data->fd == SocketHolder::LostSocket) {
+                return 0;
+            }
+            pollfd item{};
+            item.fd = async_data->fd;
+            item.events = POLLOUT;
+            while (!ctx.IsCancelled() && !async_data->activity->closed) {
+#ifdef ANDROID
+                // Deterministic mode can also run this wait on the emulation thread.
+                if (AndroidSession::Stopped()) {
+                    break;
+                }
+#endif
+                const int ready = ::poll(&item, 1, 100);
+                if (ready == 0) {
+                    continue;
+                }
+                if (ready < 0) {
+                    async_data->connect_error = GET_ERRNO;
+                    if (async_data->connect_error == ERRNO(EINTR)) {
+                        continue;
+                    }
+                    return 0;
+                }
+                std::scoped_lock lock{async_data->status->mutex};
+                int result = async_data->status->error;
+                socklen_t size = sizeof(result);
+                if (!result && ::getsockopt(item.fd, SOL_SOCKET, SO_ERROR,
+                                            reinterpret_cast<char*>(&result),
+                                            &size) == SOCKET_ERROR_VALUE) {
+                    result = GET_ERRNO;
+                }
+                if (async_data->activity->closed)
+                    result = ERRNO(EINTR);
+                async_data->connect_error = result;
+                async_data->ret = result ? SOCKET_ERROR_VALUE : 0;
+                return 0;
+            }
+            async_data->connect_error = ERRNO(EINTR);
             return 0;
         },
         [async_data](Kernel::HLERequestContext& ctx) {
@@ -1857,7 +1880,8 @@ void SOC_U::Connect(Kernel::HLERequestContext& ctx) {
             IPC::RequestBuilder rb(ctx, 0x06, 2, 0);
             rb.Push(ResultSuccess);
             rb.Push(async_data->ret);
-        });
+        },
+        async_data->fd != SocketHolder::LostSocket, /*guest_memory=*/false);
 }
 
 void SOC_U::InitializeSockets(Kernel::HLERequestContext& ctx) {
@@ -1931,11 +1955,21 @@ void SOC_U::GetSockOpt(Kernel::HLERequestContext& ctx) {
         std::vector<u8> platform_data(
             TranslateSockOptSizeToPlatform(level_opt.first, level_opt.second));
         socklen_t platform_data_size = static_cast<socklen_t>(platform_data.size());
+        // SO_ERROR is consumed by the first reader. Preserve it for a blocking
+        // connect even if another guest thread queries it before the poller.
+        const auto pending = level_opt.first == SOL_SOCKET && level_opt.second == SO_ERROR
+                                 ? holder.connecting.lock()
+                                 : nullptr;
+        std::unique_lock<std::mutex> lock;
+        if (pending)
+            lock = std::unique_lock{pending->mutex};
         err = ::getsockopt(holder.socket_fd, level_opt.first, level_opt.second,
                            reinterpret_cast<char*>(platform_data.data()), &platform_data_size);
         if (err == SOCKET_ERROR_VALUE) {
             err = TranslateError(GET_ERRNO);
         } else {
+            if (pending && !pending->error && platform_data_size == sizeof(int))
+                std::memcpy(&pending->error, platform_data.data(), sizeof(int));
             platform_data.resize(static_cast<std::size_t>(platform_data_size));
             TranslateSockOptDataFromPlatform(optval, platform_data, level_opt.first,
                                              level_opt.second);
@@ -2170,21 +2204,9 @@ void SOC_U::SendToMultiple(Kernel::HLERequestContext& ctx) {
     }
     SocketHolder& holder = socket_holder_optional->get();
 
-    u32 count = total_addr_len / addr_len;
-    s32 ret = 0;
-    u32 i = 0;
-    do {
-        ret = SendToImpl(holder, len, flags, addr_len, input_buff,
-                         dest_addr_buff.data() + (i * addr_len));
-        i++;
-    } while (i < count && ret >= 0);
-
-    LOG_DEBUG(Service_SOC, "called, pid={}, fd_count={}, ret={}", pid, count,
-              static_cast<s32>(ret));
-
-    IPC::RequestBuilder rb = rp.MakeBuilder(2, 0);
-    rb.Push(ResultSuccess);
-    rb.Push(ret);
+    const u32 count = addr_len && total_addr_len % addr_len == 0 ? total_addr_len / addr_len : 0;
+    SendToImpl(ctx, holder, len, flags, addr_len, std::move(input_buff), std::move(dest_addr_buff),
+               nullptr, count);
 }
 
 void SOC_U::CloseSockets(Kernel::HLERequestContext& ctx) {

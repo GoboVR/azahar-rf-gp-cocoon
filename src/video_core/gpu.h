@@ -94,6 +94,7 @@ public:
     /// Reason for resetting learned heuristic state across all GPU/PICA/renderer policies (A-2).
     enum class ResetReason : u8 {
         ClearAll,
+        StateSave,
         StateLoad,
         TitleSwitch,
         RendererReset,
@@ -103,6 +104,9 @@ public:
     /// emulation thread does with the emulated GPU's state goes through this first, so that
     /// only one thread at a time is at it. Does nothing on the decoding thread itself.
     IdleToken WaitIdle(WaitReason reason = WaitReason::Other);
+
+    /// Wait only for a late-read permit decision. The GPU may still be busy on return.
+    void WaitForLateRead(u64 seq);
 
     /// Central coordinator that resets learned heuristic state uniformly across PICA,
     /// WorkRules, RenderPace, and the Vulkan rasterizer (Phase 2 A-2).

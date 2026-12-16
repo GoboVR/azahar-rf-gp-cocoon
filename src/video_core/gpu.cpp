@@ -34,6 +34,8 @@
 #include "video_core/frame_liveness.h"
 #include "video_core/frame_state_dump.h"
 #include "video_core/gpu.h"
+#include "video_core/heuristics/presentation_policy.h"
+#include "video_core/utils.h"
 #include "video_core/gpu_debugger.h"
 #include "video_core/gpu_impl.h"
 #include "video_core/perf_lab.h"
@@ -548,6 +550,8 @@ void GPU::DecoderLoop() {
                 std::memory_order_relaxed);
             impl->decoder_commands.fetch_add(1, std::memory_order_relaxed);
         }
+        if (next.blocked_late_reads)
+            impl->memory.FinishLateReadGuards(next.seq);
         impl->done_seq.store(next.seq);
         if (next.list_copy.capacity() != 0 || next.called_lists.capacity() != 0 ||
             next.called_bytes.capacity() != 0 || next.snapshot_pages.capacity() != 0 ||
@@ -601,15 +605,14 @@ void GPU::DecoderLoop() {
                 impl->early_at[next.ordinal].raised = impl->working_raised;
             }
         }
-        if (next.is_present) {
+        if (next.is_present)
             impl->presents_done.fetch_add(1);
-            impl->decoder_idle.notify_all();
-        }
         if (--impl->pending == 0) {
             impl->has_pending.store(false);
             Common::Checked::SetDecoderBusy(false);
-            impl->decoder_idle.notify_all();
         }
+        if (!impl->pending || next.is_present || next.blocked_late_reads)
+            impl->decoder_idle.notify_all();
     }
 }
 
@@ -805,6 +808,13 @@ Result GPU::Submit(const Service::GSP::Command& command) {
                                       impl->queued_seq, impl->done_seq.load(), source_addr,
                                       source_size, named_writes, draws_followed,
                                       item.snapshot_pages, item.snapshot_bytes);
+        // The scanner bounds its target list. When it may have missed writes,
+        // hold only the late-read permits until this command has been decoded.
+        const bool incomplete = !may_tell_early ||
+                                (command.id == CommandId::SubmitCmdList &&
+                                 (!item.has_called_lists ||
+                                  named_writes.size() >= Pica::ListHandover::MAX_TARGETS));
+        item.blocked_late_reads = impl->memory.BlockLateReads(item.seq, named_writes, incomplete);
     }
     std::vector<Impl::RaisedInterrupt> tell;
     {
@@ -883,12 +893,9 @@ PAddr GPU::PaceTargetOf(const Service::GSP::Command& command) {
         output_start =
             VirtualToPhysicalAddress(params.out_buffer_address, params.size).value_or(0) & ~7u;
         output_size = params.size;
-        output_extent = output_size;
         const u32 row = (params.out_width_gap & 0xFFFF) * 16;
         const u32 gap = (params.out_width_gap >> 16) * 16;
-        if (row != 0 && gap != 0 && output_size > row) {
-            output_extent = (output_size / row - 1) * (row + gap) + row;
-        }
+        output_extent = TextureCopyExtent(output_size, row, gap);
     }
     if (output_start == 0) {
         return 0;
@@ -918,12 +925,9 @@ std::optional<std::pair<PAddr, u32>> GPU::SourceOf(const Service::GSP::Command& 
     }
     const PAddr start =
         VirtualToPhysicalAddress(params.in_buffer_address, params.size).value_or(0) & ~7u;
-    u32 extent = params.size;
     const u32 row = (params.in_width_gap & 0xFFFF) * 16;
     const u32 gap = (params.in_width_gap >> 16) * 16;
-    if (row != 0 && gap != 0 && params.size > row) {
-        extent = (params.size / row - 1) * (row + gap) + row;
-    }
+    const u32 extent = TextureCopyExtent(params.size, row, gap);
     return std::make_pair(start, start != 0 ? extent : 0);
 }
 
@@ -971,12 +975,9 @@ std::optional<std::array<std::pair<PAddr, u32>, 2>> GPU::TargetsOf(
         }
         const PAddr start =
             VirtualToPhysicalAddress(params.out_buffer_address, params.size).value_or(0) & ~7u;
-        u32 extent = params.size;
         const u32 row = (params.out_width_gap & 0xFFFF) * 16;
         const u32 gap = (params.out_width_gap >> 16) * 16;
-        if (row != 0 && gap != 0 && params.size > row) {
-            extent = (params.size / row - 1) * (row + gap) + row;
-        }
+        const u32 extent = TextureCopyExtent(params.size, row, gap);
         targets[0] = {start, start != 0 ? extent : 0};
         return targets;
     }
@@ -1013,12 +1014,48 @@ void GPU::NoteAccess(WaitReason reason) {
     impl->touched[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+
+/// Whether a range of guest memory lies in one of the buffers on display.
+template <typename FramebufferConfigs>
+bool IsOnDisplay(const FramebufferConfigs& configs, PAddr start, u64 end,
+                 u32 row = 0, u32 gap = 0) {
+    for (const auto& framebuffer : configs) {
+        const u64 size = static_cast<u64>(framebuffer.stride) * framebuffer.height;
+        const bool first = framebuffer.active_fb == 0;
+        const std::array<PAddr, 2> addresses{
+            first ? framebuffer.address_left1 : framebuffer.address_left2,
+            first ? framebuffer.address_right1 : framebuffer.address_right2,
+        };
+        for (const PAddr address : addresses) {
+            if (address != 0 && end > start &&
+                PresentationPolicy::Overlaps(start, end - start, address, size, row, gap)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // Anonymous namespace
+
 void GPU::NoteGameAccess(PAddr addr, u32 size, bool write) {
     // (The decoder's own reads are not the game's, and the rules are at work while it runs)
     if (impl->decoder.joinable() && std::this_thread::get_id() == impl->decoder_id.load()) {
         return;
     }
+    // The caller has waited for the decoder before invalidating this cached range.
+    if (write && IsOnDisplay(impl->pica.regs.framebuffer_config, addr, u64{addr} + size)) {
+        impl->renderer->NotifyScreenChanged();
+    }
     work_rules->GameAccess(addr, addr + size, write);
+}
+
+void GPU::WaitForLateRead(u64 seq) {
+    if (impl->done_seq.load() >= seq || std::this_thread::get_id() != impl->emulation_id.load())
+        return;
+    std::unique_lock lock{impl->decoder_mutex};
+    impl->decoder_idle.wait(lock, [&] { return impl->done_seq.load() >= seq || !impl->pending; });
 }
 
 GPU::IdleToken GPU::WaitIdle(WaitReason reason) {
@@ -1052,14 +1089,14 @@ GPU::IdleToken GPU::WaitIdle(WaitReason reason) {
 void GPU::ResetHeuristics(ResetReason reason, IdleToken) {
     impl->pica.ResetHeuristics(reason == ResetReason::TitleSwitch);
     if (impl->rasterizer != nullptr) {
-        impl->rasterizer->ResetHeuristics();
+        impl->rasterizer->ResetHeuristics(reason == ResetReason::StateSave);
     }
-    if (reason != ResetReason::ClearAll) {
+    if (reason != ResetReason::ClearAll && reason != ResetReason::StateSave) {
         render_pace.ResetTransient();
     }
-    if (reason == ResetReason::StateLoad || reason == ResetReason::TitleSwitch) {
-        work_rules->OtherWork();
-    }
+    // ClearAll(true) settled pending writes before dropping the old surfaces.
+    // A load discards them: OtherWork would copy old rows into restored memory.
+    work_rules->Reset();
 }
 
 void GPU::ReportDecoderWaits() {
@@ -1395,8 +1432,14 @@ void GPU::ClearAll(bool flush) {
         work_rules->Settle();
     }
     impl->rasterizer->ClearAll(flush);
+    if (flush) {
+        impl->memory.DiscardLateWrites();
+        // A CPU write before the next present no longer hits a cached page.
+        if (impl->renderer)
+            impl->renderer->NotifyScreenChanged();
+    }
     // Reset learned heuristics whose cached surfaces/state are gone
-    ResetHeuristics(ResetReason::ClearAll, idle);
+    ResetHeuristics(flush ? ResetReason::StateSave : ResetReason::ClearAll, idle);
 }
 
 Result GPU::Execute(const Service::GSP::Command& command) {
@@ -1417,6 +1460,12 @@ Result GPU::Execute(const Service::GSP::Command& command) {
         const auto process = impl->system.Kernel().GetCurrentProcess();
         impl->memory.CopyBlock(*process, command.dma_request.dest_address,
                                command.dma_request.source_address, command.dma_request.size);
+
+        const auto size = command.dma_request.size;
+        const auto dest = VirtualToPhysicalAddress(command.dma_request.dest_address, size);
+        if (dest && size && IsOnDisplay(regs.framebuffer_config, *dest, *dest + size)) {
+            impl->renderer->NotifyScreenChanged();
+        }
 
         auto is_vram = [&](u32 addr) {
             return addr >= Memory::VRAM_VADDR && addr <= Memory::VRAM_VADDR_END;
@@ -1740,6 +1789,9 @@ void GPU::SetFreeCam(const std::array<f32, 16>& matrix, bool skip_2d) {
 
 void GPU::ApplyPerProgramSettings(u64 program_ID) {
     const IdleToken idle = WaitIdle();
+    // Complete deferred copies against the outgoing title's surfaces. A state
+    // load instead discards the old guest via ClearAll(false).
+    work_rules->Settle();
     ResetHeuristics(ResetReason::TitleSwitch, idle);
     auto hack = Common::Hacks::hack_manager.GetHack(
         Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
@@ -1760,29 +1812,6 @@ void GPU::ApplyPerProgramSettings(u64 program_ID) {
     impl->rasterizer->SetAccurateMul(use_accurate_mul);
     impl->pica.LoadWidePatch(program_ID);
 }
-
-namespace {
-
-/// Whether a range of guest memory lies in one of the buffers on display.
-template <typename FramebufferConfigs>
-bool IsOnDisplay(const FramebufferConfigs& configs, PAddr start, PAddr end) {
-    for (const auto& framebuffer : configs) {
-        const u32 size = framebuffer.stride * framebuffer.height;
-        const bool first = framebuffer.active_fb == 0;
-        const std::array<PAddr, 2> addresses{
-            first ? framebuffer.address_left1 : framebuffer.address_left2,
-            first ? framebuffer.address_right1 : framebuffer.address_right2,
-        };
-        for (const PAddr address : addresses) {
-            if (address != 0 && start < address + size && address < end) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-} // Anonymous namespace
 
 void GPU::SubmitCmdList(u32 index) {
     // Check if a command list was triggered.
@@ -1920,7 +1949,14 @@ void GPU::MemoryTransfer() {
     const u32 output_size = config.is_texture_copy ? config.texture_copy.size
                                                    : config.output_width * config.output_height *
                                                          BytesPerPixel(config.output_format);
-    if (IsOnDisplay(impl->pica.regs.framebuffer_config, output_start, output_start + output_size)) {
+    const u32 payload = config.is_texture_copy ? output_size & ~15u : output_size;
+    const u32 row_bytes = config.is_texture_copy ? config.texture_copy.output_width * 16 : 0;
+    const u32 gap_bytes = config.is_texture_copy ? config.texture_copy.output_gap * 16 : 0;
+    const u32 output_extent = config.is_texture_copy
+                                  ? TextureCopyExtent(payload, row_bytes, gap_bytes)
+                                  : output_size;
+    if (IsOnDisplay(impl->pica.regs.framebuffer_config, output_start, u64{output_start} + payload,
+                    row_bytes, gap_bytes)) {
         impl->renderer->NotifyScreenChanged();
     }
     // Whether a rule finds that it need not be done. What it reads and writes as memory: a
@@ -1934,18 +1970,12 @@ void GPU::MemoryTransfer() {
                              ? 0
                              : ((config.output_height - 1) * config.input_width + last_row_read) *
                                    BytesPerPixel(config.input_format);
-        u32 written = output_size;
         if (config.is_texture_copy) {
-            const auto extent = [&](u32 width, u32 gap) {
-                const u32 row = width * 16;
-                const u32 size = config.texture_copy.size;
-                return row != 0 && size > row ? (size / row - 1) * (row + gap * 16) + row : size;
-            };
-            input_size = extent(config.texture_copy.input_width, config.texture_copy.input_gap);
-            written = extent(config.texture_copy.output_width, config.texture_copy.output_gap);
+            input_size = TextureCopyExtent(payload, config.texture_copy.input_width * 16,
+                                           config.texture_copy.input_gap * 16);
         }
         left_out = work_rules->LeavesOutTransfer(TransferFacts{
-            input_start, input_start + input_size, output_start, output_start + written, config});
+            input_start, input_start + input_size, output_start, output_start + output_extent, config});
     }
 
     u64 delay{};
@@ -1966,7 +1996,6 @@ void GPU::MemoryTransfer() {
         } else if (!impl->rasterizer->AccelerateTextureCopy(config)) {
             CITRA_TRACE_SCOPE("GPU::TextureCopy (software fallback)");
             CITRA_FRAME_DUMP("  texcopy: SOFTWARE fallback");
-            impl->memory.NoteGpuWritten(output_start, output_size);
             impl->sw_blitter->TextureCopy(config);
         }
         CITRA_FRAME_DUMP("texcopy end");
@@ -2017,14 +2046,6 @@ void GPU::MemoryTransfer() {
     const u32 buffer_size = top_screen.stride * top_screen.height;
     // What the copy covers. A game may show a buffer from some rows in (Luigi's Mansion copies
     // 416 rows and shows 400 of them), so the start of the copy need not be inside what is shown.
-    u32 output_extent = output_size;
-    if (config.is_texture_copy) {
-        const u32 row = config.texture_copy.output_width * 16;
-        const u32 gap = config.texture_copy.output_gap * 16;
-        if (row != 0 && gap != 0 && output_size > row) {
-            output_extent = (output_size / row - 1) * (row + gap) + row;
-        }
-    }
     const PAddr target = render_pace.FindShownTarget(output_start, output_extent, buffer_size);
     if (render_pace.ShouldHold(target, true)) {
         CITRA_FRAME_DUMP("  the game is ahead of the display: this copy completes at the VBlank");
@@ -2056,6 +2077,20 @@ void GPU::FinishHeldTransfer(IdleToken) {
 
 void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     Kernel::WaitTrace::NoteVBlank(impl->system);
+    const auto inspect_fonts = [&] {
+#ifdef __ANDROID__
+        // Reuse the normal VBlank wait. With separate composition only a live
+        // discovery request can occasionally drain a continuously busy decoder.
+        const bool busy = impl->has_pending.load();
+        if (!impl->rasterizer || impl->system.Kernel().AreAsyncMemoryOperationsPending() ||
+            !impl->rasterizer->FontInspectionDue(busy))
+            return;
+        if (busy)
+            WaitIdle(WaitReason::VBlank);
+        if (!impl->has_pending.load() && !impl->system.Kernel().AreAsyncMemoryOperationsPending())
+            impl->rasterizer->InspectFontTables();
+#endif
+    };
     // The emulated display may refresh several times as often as the 3DS's (for the built-in
     // frame-rate mod in use; the profile property raises it for tests): the game sees all of
     // those VBlanks, and as many images are presented as the host display refreshes: every one
@@ -2096,6 +2131,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         // over since the VBlank before, and on no more than that. Its composing of the image
         // goes into the queue in its place, and the frame ends here for the emulation only.
         WaitForPresent();
+        inspect_fonts();
         DeliverInterrupts();
         ReportDecoderWaits();
         impl->memory.ApplyLateWrites();
@@ -2128,6 +2164,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         return;
     }
     WaitIdle(WaitReason::VBlank);
+    inspect_fonts();
     ReportDecoderWaits();
     impl->memory.ApplyLateWrites();
     // Signal to GSP that GPU interrupt has occurred
@@ -2206,7 +2243,10 @@ void GPU::ReleaseRenderer() {
 }
 
 void GPU::PrepareForStateLoad() {
-    const IdleToken idle = WaitIdle();
+    WaitIdle();
+    // Held PPF and framebuffer history belong to the discarded timeline. Only saving
+    // needs to signal a held transfer before serializing the interrupt queue.
+    render_pace.ResetAll();
     if (impl->vblank_event) {
         impl->timing.UnscheduleEvent(impl->vblank_event, 0);
         impl->vblank_event = nullptr;
@@ -2236,7 +2276,6 @@ void GPU::PrepareForStateLoad() {
             a.raised.clear();
         }
     }
-    FinishHeldTransfer(idle);
 }
 
 void GPU::RebindTiming() {
@@ -2263,6 +2302,8 @@ void GPU::serialize(Archive& ar, const u32 file_version) {
         impl->pica.fog.lut_dirty = true;
         impl->pica.proctex.table_dirty = impl->pica.proctex.TableAllDirty;
         ResetHeuristics(ResetReason::StateLoad, idle);
+        if (impl->renderer)
+            impl->renderer->ResetPresentation();
     }
 }
 

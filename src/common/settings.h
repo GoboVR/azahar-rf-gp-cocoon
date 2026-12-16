@@ -806,14 +806,17 @@ void CreateProfile(std::string name);
 void DeleteProfile(int index);
 void RenameCurrentProfile(std::string new_name);
 
-extern bool is_temporary_frame_limit;
-extern double temporary_frame_limit;
+// Zero means unthrottled. Publish the override and its enabled state together.
+inline std::atomic<double> temporary_frame_limit{-1.0};
+static inline void SetTemporaryFrameLimit(double speed) {
+    temporary_frame_limit.store(speed, std::memory_order_relaxed);
+}
 static inline void ResetTemporaryFrameLimit() {
-    is_temporary_frame_limit = false;
-    temporary_frame_limit = 0;
+    SetTemporaryFrameLimit(-1.0);
 }
 static inline double GetFrameLimit() {
-    return is_temporary_frame_limit ? temporary_frame_limit : values.frame_limit.GetValue();
+    const auto speed = temporary_frame_limit.load(std::memory_order_relaxed);
+    return speed >= 0.0 ? speed : values.frame_limit.GetValue();
 }
 
 } // namespace Settings

@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <limits>
+#include <cstring>
 #include <sstream>
 #include <string_view>
 #if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
@@ -64,29 +64,27 @@ static std::string GetSaveStatePath(u64 program_id, u64 movie_id, u32 request) {
 
 static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 program_id,
                               u64 movie_id) {
-    const auto path = GetSaveStatePath(program_id, movie_id, info.slot);
     if (header.filetype != header_magic_bytes) {
-        LOG_WARNING(Core, "Invalid save state file {}", path);
+        LOG_WARNING(Core, "Invalid save state file {}",
+                    GetSaveStatePath(program_id, movie_id, info.slot));
         return false;
     }
     info.time = header.time;
 
     if (header.program_id != program_id) {
-        LOG_WARNING(Core, "Save state file isn't for the current game {}", path);
+        LOG_WARNING(Core, "Save state file isn't for the current game {}",
+                    GetSaveStatePath(program_id, movie_id, info.slot));
         return false;
     }
     const std::string revision = fmt::format("{:02x}", fmt::join(header.revision, ""));
-    const auto field = [](const auto& bytes) {
-        return std::string(bytes.begin(), std::find(bytes.begin(), bytes.end(), u8{}));
-    };
-    const auto build_name = header.zero == 0 ? field(header.build_name) : std::string{};
-    const auto build_version = header.zero_2 == 0 ? field(header.build_version) : std::string{};
-
     if (revision == Common::g_scm_rev) {
         info.status = SaveStateInfo::ValidationStatus::OK;
     } else {
-        info.build_name = build_name;
-        info.build_version = build_version;
+        const auto field = [](const auto& bytes) {
+            return std::string(bytes.begin(), std::find(bytes.begin(), bytes.end(), u8{}));
+        };
+        info.build_name = header.zero == 0 ? field(header.build_name) : std::string{};
+        info.build_version = header.zero_2 == 0 ? field(header.build_version) : std::string{};
 
         const std::string_view current_build_version{Common::g_build_version};
         // Pre-fix System::SaveState() left header.build_version zeroed (empty), so treat an empty
@@ -158,8 +156,7 @@ static SaveStateInfo InspectSlot(const StateDirectory& directory, u64 program_id
         file.ReadBytes(&header, sizeof(header)) != sizeof(header) ||
         !ValidateSaveState(header, info, program_id, movie_id) ||
         file.ReadBytes(prefix.data(), prefix.size()) != prefix.size() ||
-        prefix != std::array<u8, 4>{0x28, 0xb5, 0x2f, 0xfd} ||
-        !file.Seek(size - tail.size(), SEEK_SET) ||
+        prefix != StateIO::ZstdMagic || !file.Seek(size - tail.size(), SEEK_SET) ||
         file.ReadBytes(tail.data(), tail.size()) != tail.size() || !file.Close()) {
         return info;
     }
@@ -185,15 +182,16 @@ static u64 CheckSaveTarget(u64 program_id, u64 movie_id, u32 slot, u64 expected)
     return current.token;
 }
 
-std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id, bool include_recovery) {
+std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id, bool include_recovery,
+                                          bool quick_only) {
     std::vector<SaveStateInfo> result;
     std::scoped_lock lock{StateIO::slot_mutex};
     const StateDirectory directory;
+    const auto count = quick_only ? 1u : SaveStateSlotCount + (include_recovery ? 1u : 0u);
     for (const u32 kind : {0u, StateBackup, StatePrevious}) {
         if (kind && !include_recovery) {
-            continue;
+            break;
         }
-        const auto count = SaveStateSlotCount + (include_recovery ? 1u : 0u);
         for (u32 slot = 0; slot < count; ++slot) {
             auto info = InspectSlot(directory, program_id, movie_id, slot | kind);
             if (info.token == EmptySlot || (info.unavailable && (!include_recovery || kind))) {
@@ -205,15 +203,53 @@ std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id, bool inc
     return result;
 }
 
+static CSTHeader MakeStateHeader(u64 title_id) {
+    CSTHeader header{};
+    header.filetype = header_magic_bytes;
+    header.program_id = title_id;
+    std::string rev_bytes;
+    CryptoPP::StringSource ss(Common::g_scm_rev, true,
+                              new CryptoPP::HexDecoder(new CryptoPP::StringSink(rev_bytes)));
+    std::memcpy(header.revision.data(), rev_bytes.data(),
+                std::min(header.revision.size(), rev_bytes.size()));
+    header.time = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+    const auto set_field = [](auto& field, std::string_view text) {
+        // The zero-initialized header reserves the last byte for the terminator.
+        std::memcpy(field.data(), text.data(), std::min(field.size() - 1, text.size()));
+    };
+    set_field(header.build_name, Common::g_build_fullname);
+    set_field(header.build_version, Common::g_build_version);
+    return header;
+}
+
+// Compress the stream's view while it is alive. Release the serialized guest before
+// verifying a staged file or assembling the frontend's contiguous buffer.
+static Common::Compression::CompressedState SerializeState(const System& system, bool for_file) {
+    std::ostringstream stream{std::ios_base::binary};
+    {
+        oarchive archive{stream};
+        archive & system;
+    }
+    if (!stream.good()) {
+        throw std::runtime_error("Incomplete savestate serialization");
+    }
+    const auto bytes = stream.view();
+    if (for_file) {
+        StateIO::CheckStateSize(bytes.size());
+    }
+    return Common::Compression::CompressState(
+        {reinterpret_cast<const u8*>(bytes.data()), bytes.size()});
+}
+
 void System::SaveState(u32 slot, u64 expected_state) const {
     if (!ValidStateRequest(slot, true)) {
         throw std::runtime_error("Invalid or read-only savestate slot");
     }
-    if (app_loader) {
-        if (!app_loader->SupportsSaveStates()) {
-            throw std::runtime_error("Savestates are not supported by the current application "
-                                     "loader (Artic Base).");
-        }
+    if (app_loader && !app_loader->SupportsSaveStates()) {
+        throw std::runtime_error("Savestates are not supported by the current application "
+                                 "loader (Artic Base).");
     }
 
     const u64 movie_id = movie.GetCurrentMovieID();
@@ -223,43 +259,8 @@ void System::SaveState(u32 slot, u64 expected_state) const {
     }
     const auto snapshot = CheckSaveTarget(title_id, movie_id, slot, expected_state);
 
-    // Release the serialized guest before readback verification. Avoid a second full
-    // uncompressed copy of guest memory while compressing.
-    const auto buffer = [this] {
-        std::ostringstream sstream{std::ios_base::binary};
-        {
-            oarchive oa{sstream};
-            oa&* this;
-        }
-        if (!sstream.good()) {
-            throw std::runtime_error("Incomplete savestate serialization");
-        }
-        const auto str = sstream.view();
-        StateIO::CheckStateSize(str.size());
-        return Common::Compression::CompressState(
-            std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()});
-    }();
-
-    CSTHeader header{};
-    header.filetype = header_magic_bytes;
-    header.program_id = title_id;
-    std::string rev_bytes;
-    CryptoPP::StringSource ss(Common::g_scm_rev, true,
-                              new CryptoPP::HexDecoder(new CryptoPP::StringSink(rev_bytes)));
-    std::memcpy(header.revision.data(), rev_bytes.data(), sizeof(header.revision));
-    header.time = std::chrono::duration_cast<std::chrono::seconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count();
-    const std::string build_fullname = Common::g_build_fullname;
-    std::memset(header.build_name.data(), 0, sizeof(header.build_name));
-    std::memcpy(header.build_name.data(), build_fullname.c_str(),
-                std::min(build_fullname.length(), sizeof(header.build_name) - 1));
-
-    const std::string build_version = Common::g_build_version;
-    std::memset(header.build_version.data(), 0, sizeof(header.build_version));
-    std::memcpy(header.build_version.data(), build_version.c_str(),
-                std::min(build_version.length(), sizeof(header.build_version) - 1));
-
+    const auto buffer = SerializeState(*this, true);
+    const auto header = MakeStateHeader(title_id);
     StateIO::Commit(path, {reinterpret_cast<const u8*>(&header), sizeof(header)},
                     {buffer.data.get(), buffer.size}, [&] {
                         return CheckSaveTarget(title_id, movie_id, slot, snapshot) != EmptySlot;
@@ -270,11 +271,9 @@ void System::LoadState(u32 slot) {
     if (!ValidStateRequest(slot, false)) {
         throw std::runtime_error("Invalid savestate slot");
     }
-    if (app_loader) {
-        if (!app_loader->SupportsSaveStates()) {
-            throw std::runtime_error("Savestates are not supported by the current application "
-                                     "loader (Artic Base)");
-        }
+    if (app_loader && !app_loader->SupportsSaveStates()) {
+        throw std::runtime_error("Savestates are not supported by the current application "
+                                 "loader (Artic Base)");
     }
     auto room_member = Network::GetRoomMember().lock();
     if (room_member && room_member->IsConnected()) {
@@ -338,41 +337,13 @@ void System::LoadState(u32 slot) {
 }
 
 std::vector<u8> System::SaveStateBuffer() const {
-    std::ostringstream sstream{std::ios_base::binary};
-    // Serialize
-    oarchive oa{sstream};
-    oa&* this;
-
-    const std::string& str{sstream.str()};
-    const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
-    auto buffer = Common::Compression::CompressDataZSTDDefault(data);
-    if (buffer.empty()) {
-        throw std::runtime_error("Could not compress save state");
-    }
-
-    CSTHeader header{};
-    header.filetype = header_magic_bytes;
-    header.program_id = title_id;
-    std::string rev_bytes;
-    CryptoPP::StringSource ss(Common::g_scm_rev, true,
-                              new CryptoPP::HexDecoder(new CryptoPP::StringSink(rev_bytes)));
-    std::memcpy(header.revision.data(), rev_bytes.data(), sizeof(header.revision));
-    header.time = std::chrono::duration_cast<std::chrono::seconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count();
-    const std::string build_fullname = Common::g_build_fullname;
-    std::memset(header.build_name.data(), 0, sizeof(header.build_name));
-    std::memcpy(header.build_name.data(), build_fullname.c_str(),
-                std::min(build_fullname.length(), sizeof(header.build_name) - 1));
-
-    const std::string build_version = Common::g_build_version;
-    std::memset(header.build_version.data(), 0, sizeof(header.build_version));
-    std::memcpy(header.build_version.data(), build_version.c_str(),
-                std::min(build_version.length(), sizeof(header.build_version) - 1));
-
-    std::vector<u8> result((u8*)&header, (u8*)&header + sizeof(header));
-    std::copy(buffer.begin(), buffer.end(), std::back_inserter(result));
-
+    const auto buffer = SerializeState(*this, false);
+    const auto header = MakeStateHeader(title_id);
+    const auto* first = reinterpret_cast<const u8*>(&header);
+    std::vector<u8> result;
+    result.reserve(sizeof(header) + buffer.size);
+    result.insert(result.end(), first, first + sizeof(header));
+    result.insert(result.end(), buffer.data.get(), buffer.data.get() + buffer.size);
     return result;
 }
 
@@ -384,7 +355,7 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
         return false;
     }
 
-    header = *((CSTHeader*)buffer.data());
+    std::memcpy(&header, buffer.data(), sizeof(header));
 
     if (header.filetype != header_magic_bytes) {
         LOG_ERROR(Core, "Invalid save state");
@@ -405,9 +376,8 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
 
     const std::span<const u8> compressed{buffer.data() + sizeof(CSTHeader),
                                          buffer.size() - sizeof(CSTHeader)};
-    constexpr std::array<u8, 4> zstd_magic{0x28, 0xB5, 0x2F, 0xFD};
-    if (compressed.size() < zstd_magic.size() ||
-        !std::equal(zstd_magic.begin(), zstd_magic.end(), compressed.begin())) {
+    if (compressed.size() < StateIO::ZstdMagic.size() ||
+        !std::equal(StateIO::ZstdMagic.begin(), StateIO::ZstdMagic.end(), compressed.begin())) {
         LOG_ERROR(Core, "Corrupted or truncated save state payload");
         return false;
     }

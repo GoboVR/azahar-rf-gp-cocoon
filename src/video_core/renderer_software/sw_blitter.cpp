@@ -79,31 +79,30 @@ void SwBlitter::TextureCopy(const Pica::DisplayTransferConfig& config) {
         return;
     }
 
-    const std::size_t contiguous_input_size =
-        config.texture_copy.size / input_width * (input_width + input_gap);
-    rasterizer->FlushRegion(config.GetPhysicalInputAddress(),
-                            static_cast<u32>(contiguous_input_size));
+    const u32 input_extent = VideoCore::TextureCopyExtent(remaining_size, input_width, input_gap);
+    const u32 output_extent = VideoCore::TextureCopyExtent(remaining_size, output_width, output_gap);
+    if (!input_extent || !output_extent || input_extent > memory.PhysicalBytesFrom(src_addr) ||
+        output_extent > memory.PhysicalBytesFrom(dst_addr)) {
+        LOG_ERROR(HW_GPU, "Texture copy exceeds physical memory");
+        return;
+    }
+    memory.NoteGpuWritten(dst_addr, output_extent);
+    rasterizer->FlushRegion(src_addr, input_extent);
 
     // What is read, as the decoder is given it: where the game keeps writing a page, the copy
     // of the page that came with the command and not the page as it is by now
     if ((Common::TraceMarkers::Experiments3() & Common::TraceMarkers::UnheldCommandRanges) == 0) {
-        const u32 rows = remaining_size / input_width;
-        const u32 extent =
-            rows != 0 ? (rows - 1) * (input_width + input_gap) + input_width : remaining_size;
-        memory.NoteGpuReference(src_addr, extent);
-        if (const u8* const given = memory.GpuRead(src_addr, extent)) {
+        memory.NoteGpuReference(src_addr, input_extent);
+        if (const u8* const given = memory.GpuRead(src_addr, input_extent)) {
             src_pointer = given;
         }
     }
 
-    const std::size_t contiguous_output_size =
-        config.texture_copy.size / output_width * (output_width + output_gap);
-
-    // Only need to flush output if it has a gap
+    // Preserve bytes in the gaps, including the one preceding a partial last row.
     if (output_gap != 0) {
-        rasterizer->FlushAndInvalidateRegion(dst_addr, static_cast<u32>(contiguous_output_size));
+        rasterizer->FlushAndInvalidateRegion(dst_addr, output_extent);
     } else {
-        rasterizer->InvalidateRegion(dst_addr, static_cast<u32>(contiguous_output_size));
+        rasterizer->InvalidateRegion(dst_addr, output_extent);
     }
 
     u32 remaining_input = input_width;
@@ -119,11 +118,11 @@ void SwBlitter::TextureCopy(const Pica::DisplayTransferConfig& config) {
         remaining_output -= copy_size;
         remaining_size -= copy_size;
 
-        if (remaining_input == 0) {
+        if (remaining_size && remaining_input == 0) {
             remaining_input = input_width;
             src_pointer += input_gap;
         }
-        if (remaining_output == 0) {
+        if (remaining_size && remaining_output == 0) {
             remaining_output = output_width;
             dst_pointer += output_gap;
         }

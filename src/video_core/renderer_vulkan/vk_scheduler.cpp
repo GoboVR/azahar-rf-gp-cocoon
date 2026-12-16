@@ -308,6 +308,11 @@ void GpuPassMeter::End(vk::CommandBuffer cmdbuf, const Target& target, u32 draws
 
 std::vector<GpuPassMeter::Sum> GpuPassMeter::Take() {
     std::vector<Sum> sums;
+    // Read contiguous pairs without waiting, stopping at the first unavailable or stale pair.
+    constexpr u32 batch_size = 16;
+    std::array<std::array<u64, 4>, batch_size> results{};
+    u32 index = 0;
+    u32 count = 0;
     while (pool) {
         Pending entry;
         {
@@ -316,13 +321,26 @@ std::vector<GpuPassMeter::Sum> GpuPassMeter::Take() {
                 break;
             }
             entry = pending.front();
+            if (index == count) {
+                index = 0;
+                count = 1;
+                while (count < batch_size && count < pending.size() &&
+                       pending[count].slot == entry.slot + count) {
+                    ++count;
+                }
+            }
         }
-        std::array<u64, 4> data{};
-        const vk::Result result = instance.GetDevice().getQueryPoolResults(
-            *pool, entry.slot * 2, 2, sizeof(data), data.data(), sizeof(u64) * 2,
-            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
-        if (result != vk::Result::eSuccess || data[1] == 0 || data[3] == 0 ||
-            data[0] == last_begin[entry.slot]) {
+        if (index == 0) {
+            results.fill({});
+            const auto result = instance.GetDevice().getQueryPoolResults(
+                *pool, entry.slot * 2, count * 2, count * sizeof(results[0]), results.data(),
+                sizeof(u64) * 2, vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+            if (result != vk::Result::eSuccess && result != vk::Result::eNotReady) {
+                break;
+            }
+        }
+        const auto& data = results[index++];
+        if (data[1] == 0 || data[3] == 0 || data[0] == last_begin[entry.slot]) {
             break;
         }
         last_begin[entry.slot] = data[0];
@@ -332,6 +350,11 @@ std::vector<GpuPassMeter::Sum> GpuPassMeter::Take() {
         }
         const u64 begin = data[0] & valid_mask;
         const u64 end = data[2] & valid_mask;
+#if !defined(GP_PERFLAB) && !defined(CITRA_ENABLE_TRACE_MARKERS)
+        if (entry.target.depth_first != 1 && entry.target.depth_first != 2) {
+            continue;
+        }
+#endif
         auto sum = std::ranges::find_if(sums, [&](const Sum& one) {
             return one.target.framebuffer == entry.target.framebuffer &&
                    one.target.loads == entry.target.loads &&

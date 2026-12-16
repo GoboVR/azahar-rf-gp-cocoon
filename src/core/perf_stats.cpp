@@ -51,8 +51,6 @@ constexpr std::size_t IgnoreFrames = 5;
 
 namespace Core {
 
-bool PerfStats::game_frames_updated = true;
-
 PerfStats::PerfStats(u64 title_id) : title_id(title_id) {}
 
 PerfStats::~PerfStats() {
@@ -62,7 +60,8 @@ PerfStats::~PerfStats() {
 
     const std::time_t t = std::time(nullptr);
     std::ostringstream stream;
-    std::copy(perf_history.begin() + IgnoreFrames, perf_history.begin() + current_index,
+    const auto start = std::min(IgnoreFrames, current_index);
+    std::copy(perf_history.begin() + start, perf_history.begin() + current_index,
               std::ostream_iterator<double>(stream, "\n"));
     const std::string& path = FileUtil::GetUserPath(FileUtil::UserPath::LogDir);
     // %F Date format expanded is "%Y-%m-%d"
@@ -146,9 +145,6 @@ void PerfStats::EndSystemFrame() {
     last_system_frame_time = frame_time;
     system_frames += 1;
 
-    // TODO: Track previous frame times in a less stupid way. -OS
-    previous_previous_frame_length = previous_frame_length;
-
     previous_frame_length = frame_end - previous_frame_end;
     previous_frame_end = frame_end;
 }
@@ -158,7 +154,6 @@ void PerfStats::EndGameFrame() {
 
     game_frames += 1;
     total_game_frames += 1;
-    PerfStats::game_frames_updated = true;
 }
 
 double PerfStats::GetMeanFrametime() const {
@@ -183,21 +178,21 @@ u64 PerfStats::GetGameFrameCount() const {
     return total_game_frames;
 }
 
-PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_us) {
+PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_us, bool restart) {
     std::scoped_lock lock{object_mutex};
 
     const auto now = Clock::now();
     // Walltime elapsed since stats were reset
-    const auto interval = duration_cast<DoubleSecs>(now - reset_point).count();
+    const auto interval = std::max(1e-9, duration_cast<DoubleSecs>(now - reset_point).count());
 
     const auto system_us_per_second = (current_system_time_us - reset_point_system_us) / interval;
 
     last_stats.system_fps = static_cast<double>(system_frames) / interval;
     last_stats.game_fps = static_cast<double>(game_frames) / interval;
-    last_stats.time_vblank_interval =
-        system_frames ? (duration_cast<DoubleSecs>(accumulated_frametime).count() /
-                         static_cast<double>(system_frames))
-                      : 0;
+    const auto per_frame = [frames = system_frames](Clock::duration time) {
+        return frames ? duration_cast<DoubleSecs>(time).count() / static_cast<double>(frames) : 0.0;
+    };
+    last_stats.time_vblank_interval = per_frame(accumulated_frametime);
     // The system calls that were timed stand for all of them, but for the GPU command
     // processing in them, which is timed in every call
     const auto for_all_calls = [this](Clock::duration timed) {
@@ -206,28 +201,11 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
     };
     const Clock::duration svc_time = for_all_calls(accumulated_svc_time);
     const Clock::duration ipc_time = for_all_calls(accumulated_ipc_time);
-    last_stats.time_hle_svc = system_frames
-                                  ? (duration_cast<DoubleSecs>(svc_time - ipc_time).count() /
-                                     static_cast<double>(system_frames))
-                                  : 0;
-    last_stats.time_hle_ipc =
-        system_frames ? (duration_cast<DoubleSecs>(ipc_time - accumulated_gpu_time).count() /
-                         static_cast<double>(system_frames))
-                      : 0;
-    last_stats.time_gpu = system_frames ? (duration_cast<DoubleSecs>(accumulated_gpu_time).count() /
-                                           static_cast<double>(system_frames))
-                                        : 0;
-    last_stats.time_swap = system_frames
-                               ? (duration_cast<DoubleSecs>(accumulated_swap_time).count() /
-                                  static_cast<double>(system_frames))
-                               : 0;
-
-    last_stats.time_remaining =
-        system_frames
-            ? (duration_cast<DoubleSecs>((accumulated_frametime - svc_time) - accumulated_swap_time)
-                   .count() /
-               static_cast<double>(system_frames))
-            : 0;
+    last_stats.time_hle_svc = per_frame(svc_time - ipc_time);
+    last_stats.time_hle_ipc = per_frame(ipc_time - accumulated_gpu_time);
+    last_stats.time_gpu = per_frame(accumulated_gpu_time);
+    last_stats.time_swap = per_frame(accumulated_swap_time);
+    last_stats.time_remaining = per_frame(accumulated_frametime - svc_time - accumulated_swap_time);
     last_stats.emulation_speed = system_us_per_second.count() / 1'000'000.0;
     last_stats.artic_transmitted = static_cast<double>(artic_transmitted) / interval;
     last_stats.artic_events.raw = artic_events.raw | prev_artic_event.raw;
@@ -245,6 +223,11 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
     game_frames = 0;
     artic_transmitted = 0;
     prev_artic_event.raw &= artic_events.raw;
+    if (restart) {
+        last_stats = {};
+        previous_frame_end = now;
+        previous_frame_length = Clock::duration::zero();
+    }
 
     return last_stats;
 }
@@ -259,16 +242,6 @@ double PerfStats::GetLastFrameTimeScale() const {
     std::scoped_lock lock{object_mutex};
 
     return duration_cast<DoubleSecs>(previous_frame_length).count() / FRAME_LENGTH;
-}
-
-double PerfStats::GetStableFrameTimeScale() const {
-    std::scoped_lock lock{object_mutex};
-
-    const double stable_previous_frame_length =
-        (duration_cast<DoubleSecs>(previous_frame_length).count() +
-         duration_cast<DoubleSecs>(previous_previous_frame_length).count()) /
-        2;
-    return stable_previous_frame_length / FRAME_LENGTH;
 }
 
 void FrameLimiter::WaitForFrameAdvance() {
@@ -325,25 +298,17 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
                             ? std::min(cpu_time - previous_cpu_time, last_interval_work)
                             : microseconds::zero();
     previous_cpu_time = cpu_time;
-    double sleep_scale =
-        Settings::GetFrameLimit() / 100.0 * pacing_scale.load(std::memory_order_relaxed);
-
-    if (Settings::GetFrameLimit() == 0) {
-        MeasureSpeed(now, current_system_time_us, false, 0.0);
-        return;
+    const double limit = Settings::GetFrameLimit();
+    const double sleep_scale = limit / 100.0 * pacing_scale.load(std::memory_order_relaxed);
+    if (limit == 0) {
+        // Unlimited frames still advance both clocks. Don't carry sleep debt across the switch.
+        frame_limiting_delta_err = {};
+    } else {
+        const auto max_lag = duration_cast<microseconds>(25ms / sleep_scale);
+        frame_limiting_delta_err += duration_cast<microseconds>(last_interval_emulated / sleep_scale);
+        frame_limiting_delta_err -= last_interval_work;
+        frame_limiting_delta_err = std::clamp(frame_limiting_delta_err, -max_lag, max_lag);
     }
-
-    // Max lag caused by slow frames. Shouldn't be more than the length of a frame at the current
-    // speed percent or it will clamp too much and prevent this from properly limiting to that
-    // percent. High values means it'll take longer after a slow frame to recover and start limiting
-    const microseconds max_lag_time_us = duration_cast<microseconds>(
-        std::chrono::duration<double, std::chrono::microseconds::period>(25ms / sleep_scale));
-    frame_limiting_delta_err += duration_cast<microseconds>(
-        std::chrono::duration<double, std::chrono::microseconds::period>(
-            (current_system_time_us - previous_system_time_us) / sleep_scale));
-    frame_limiting_delta_err -= duration_cast<microseconds>(now - previous_walltime);
-    frame_limiting_delta_err =
-        std::clamp(frame_limiting_delta_err, -max_lag_time_us, max_lag_time_us);
 
     const bool on_schedule = frame_limiting_delta_err > microseconds::zero();
     if (on_schedule) {
@@ -375,7 +340,6 @@ void FrameLimiter::MeasureSpeed(Clock::time_point now, microseconds emulated_tim
         // The first frame, or emulated time started over
         speed_stretch_start = now;
         speed_stretch_emulated = emulated_time;
-        speed_previous_frame = now;
         return;
     }
 
@@ -384,17 +348,19 @@ void FrameLimiter::MeasureSpeed(Clock::time_point now, microseconds emulated_tim
     // all, and after a frame no longer than most it is as little behind as it gets. Between
     // two such points emulated time and real time can be compared; between any two frames
     // the comparison would be off by however much the emulation happened to be behind.
-    const double frame_time = Seconds(now - speed_previous_frame).count();
-    speed_previous_frame = now;
-    std::array<double, 8> sorted_times = speed_frame_times;
-    std::sort(sorted_times.begin(), sorted_times.end());
-    const bool short_frame = frame_time <= sorted_times[sorted_times.size() / 2];
-    speed_frame_times[speed_frame_count++ % speed_frame_times.size()] = frame_time;
-
     constexpr double SHORTEST_STRETCH = 0.1;
     constexpr double LONGEST_STRETCH = 0.3;
     const double elapsed = Seconds(now - speed_stretch_start).count();
-    if (elapsed < SHORTEST_STRETCH || (!on_schedule && !short_frame && elapsed < LONGEST_STRETCH)) {
+    const double frame_time = Seconds(now - previous_walltime).count();
+    bool defer = elapsed < SHORTEST_STRETCH;
+    if (!defer && !on_schedule && elapsed < LONGEST_STRETCH) {
+        // A frame exceeds the upper median when more than half the samples are shorter.
+        const auto shorter = std::count_if(speed_frame_times.begin(), speed_frame_times.end(),
+                                           [frame_time](double t) { return t < frame_time; });
+        defer = static_cast<std::size_t>(shorter) > speed_frame_times.size() / 2;
+    }
+    speed_frame_times[speed_frame_count++ % speed_frame_times.size()] = frame_time;
+    if (defer) {
         return;
     }
     const double stretch_speed = Seconds(emulated_time - speed_stretch_emulated).count() / elapsed;
@@ -407,7 +373,7 @@ void FrameLimiter::MeasureSpeed(Clock::time_point now, microseconds emulated_tim
     // does not make the emulation slow, most of them being slow does. Two fast stretches in a
     // row make it fast again right away.
     if (speed_stretch_count >= 3) {
-        std::array<double, 9> sorted = speed_stretches;
+        auto sorted = speed_stretches;
         const std::size_t count = std::min(speed_stretch_count, sorted.size());
         std::sort(sorted.begin(), sorted.begin() + count);
         const std::size_t left_out = std::min<std::size_t>(2, count / 3);

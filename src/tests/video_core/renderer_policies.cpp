@@ -7,25 +7,93 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nihstro/shader_bytecode.h>
 #include "video_core/heuristics/blur_target_policy.h"
+#include "video_core/heuristics/font_atlas_policy.h"
 #include "video_core/heuristics/downscaled_target_policy.h"
 #include "video_core/heuristics/late_readback_policy.h"
 #include "video_core/heuristics/pacing_policy.h"
 #include "video_core/heuristics/resolution_policy.h"
+#include "video_core/heuristics/presentation_policy.h"
+#include "video_core/utils.h"
+#include "video_core/heuristics/secondary_output_policy.h"
 #include "video_core/heuristics/scale_policy.h"
 #include "video_core/heuristics/subpixel_cull_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
 #include "video_core/pica/shader_setup.h"
+#include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first_policy.h"
 #include "video_core/renderer_vulkan/vk_in_place_policy.h"
 #include "video_core/renderer_vulkan/vk_render_pass_policy.h"
+#include "video_core/renderer_vulkan/vk_resource_pool_policy.h"
 #include "video_core/renderer_vulkan/vk_stand_in_config.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/shader_gen.h"
 #include "video_core/shader/generator/spv_vs_shader_gen.h"
 
 namespace {
+
+TEST_CASE("Vulkan resource reuse checks refreshed progress and wraps safely", "[video_core]") {
+    using Policy = Vulkan::ResourcePoolPolicy;
+    const std::array<u64, 4> ticks{4, 8, 6, 9};
+    unsigned refreshes = 0;
+    const auto refresh = [&] {
+        ++refreshes;
+        return u64{6};
+    };
+    CHECK(Policy::FindFree(ticks, 0, 4, refresh) == 0u);
+    CHECK(refreshes == 0);
+    // Search the tail with the refreshed value before wrapping to slot 0.
+    CHECK(Policy::FindFree(ticks, 1, 5, refresh) == 2u);
+    CHECK(Policy::FindFree(ticks, 3, 3, refresh) == 0u);
+    CHECK(Policy::FindFree(ticks, 3, 6, refresh) == 0u);
+    CHECK(refreshes == 3);
+    CHECK_FALSE(Policy::FindFree({}, 0, 5, refresh));
+    const std::array<u64, 4> busy{7, 8, 9, 10};
+    CHECK_FALSE(Policy::FindFree(busy, 2, 5, refresh));
+    CHECK_FALSE(Policy::FindFree(busy, 2, 6, refresh));
+    CHECK(refreshes == 6);
+}
+
+TEST_CASE("Vulkan descriptor allocation bounds retries and stops on faults", "[video_core]") {
+    using Policy = Vulkan::ResourcePoolPolicy;
+    using Result = Policy::Allocation;
+    std::size_t attempts = 0;
+    const auto check = [&](std::size_t index) {
+        CHECK(index == attempts);
+        ++attempts;
+    };
+    const bool succeeded = Policy::AllocateBatch(2, [&](std::size_t i) {
+        check(i);
+        return i < 2 ? Result::Exhausted : Result::Success;
+    });
+    CHECK(succeeded);
+    CHECK(attempts == 3);
+    attempts = 0;
+    const bool exhausted = Policy::AllocateBatch(2, [&](std::size_t i) {
+        check(i);
+        return Result::Exhausted;
+    });
+    CHECK_FALSE(exhausted);
+    CHECK(attempts == 3);
+    attempts = 0;
+    const bool failed = Policy::AllocateBatch(2, [&](std::size_t i) {
+        check(i);
+        return Result::Failed;
+    });
+    CHECK_FALSE(failed);
+    CHECK(attempts == 1);
+}
+
+TEST_CASE("Dynamic lower display keeps its output independent of cache scale", "[video_core]") {
+    using Policy = VideoCore::SecondaryOutputPolicy;
+    CHECK(Policy::UseStableOutput(true, false, true, true));
+    CHECK_FALSE(Policy::UseStableOutput(false, false, true, true));
+    CHECK_FALSE(Policy::UseStableOutput(true, true, true, true));
+    CHECK_FALSE(Policy::UseStableOutput(true, true, false, true));
+    CHECK_FALSE(Policy::UseStableOutput(true, false, false, true));
+    CHECK_FALSE(Policy::UseStableOutput(true, false, true, false));
+}
 
 TEST_CASE("DepthFirstPolicy A/B trial turns, win margin, and loss backoff", "[video_core]") {
     using Policy = Vulkan::DepthFirstPolicy;
@@ -139,6 +207,26 @@ TEST_CASE("MemoryRanges interval merging, cutting, layout compatibility, and lin
         CHECK(colour_set.Intersects({0x18030000, 0x18040000, tex240}));
     }
 
+    SECTION("Removing outside gapped pieces is a no-op, splitting restores canonical order") {
+        MemoryRanges set;
+        const LinePattern lines{0x1000, 16, 16};
+        const MemoryRange a{0x1000, 0x2000, colour240};
+        const MemoryRange b{0x1100, 0x1500, depth240};
+        set.Add(a);
+        set.Add(b);
+        set.RemoveLines(a, lines);
+        const auto original = set;
+        set.Remove({0x2000, 0x2100});
+        CHECK(set == original);
+        set.Remove({0x1600, 0x1700});
+        MemoryRanges expected;
+        expected.Add({0x1000, 0x1600, colour240});
+        expected.Add({0x1700, 0x2000, colour240});
+        expected.Add(b);
+        expected.RemoveLines(a, lines);
+        CHECK(set == expected);
+    }
+
     SECTION("RemoveLines leaves gaps that do not intersect identical line-pattern copies") {
         MemoryRanges set;
         set.Add({0x18050000, 0x18060000, colour240});
@@ -153,6 +241,53 @@ TEST_CASE("MemoryRanges interval merging, cutting, layout compatibility, and lin
         const LinePattern other_pat{0x18050000, 480, 32};
         CHECK(set.IntersectsLines({0x18050000, 0x18060000, colour240}, other_pat));
     }
+}
+
+TEST_CASE("Display writes include strided rows but exclude holes and trailing bytes", "[video_core]") {
+    using P = VideoCore::PresentationPolicy;
+    CHECK(VideoCore::TextureCopyExtent(48, 32, 16) == 64);
+    CHECK(VideoCore::TextureCopyExtent(64, 32, 16) == 80);
+    CHECK(VideoCore::TextureCopyExtent(31, 0, 0) == 16);
+    CHECK(VideoCore::TextureCopyExtent(0xffffffffu, 16, 16) == 0);
+    CHECK(P::Overlaps(68, 32, 100, 16, 16, 16));
+    CHECK_FALSE(P::Overlaps(68, 32, 100, 16));
+    CHECK_FALSE(P::Overlaps(68, 32, 84, 16, 16, 16));
+    CHECK(P::Overlaps(68, 32, 84, 17, 16, 16));
+    CHECK(P::Overlaps(68, 48, 131, 1, 32, 16));
+    CHECK_FALSE(P::Overlaps(68, 48, 132, 1, 32, 16));
+    CHECK_FALSE(P::Overlaps(68, 0, 68, 1));
+    CHECK(P::Overlaps(100, 1, 100, 1));
+    CHECK_FALSE(P::Overlaps(101, 1, 100, 1));
+    CHECK(P::Overlaps(0xfffffff0, 16, 0xffffffff, 1));
+}
+
+TEST_CASE("Presentation follows applied screen changes in queue order", "[video_core]") {
+    using Policy = VideoCore::PresentationPolicy;
+    Policy p;
+    CHECK(p.ShouldPresent(true, false, false));
+    for (int i = 0; i < 120; ++i) {
+        p.NotifyChange(); // A bottom-screen swap without a new top-screen game frame.
+        CHECK(p.ShouldPresent(true, false, false));
+        CHECK_FALSE(p.ShouldPresent(true, false, false));
+    }
+    for (int i = 0; i < 120; ++i)
+        CHECK_FALSE(p.ShouldPresent(true, false, false));
+    CHECK(p.ShouldPresent(true, true, false)); // Secondary display becomes visible.
+    p.NotifyChange(); // Surface lost after deciding to present.
+    CHECK(p.ShouldPresent(true, false, false));
+    CHECK_FALSE(p.ShouldPresent(true, false, false));
+    p.NotifyChange(); // Replacement surface, same dimensions.
+    CHECK(p.ShouldPresent(true, false, false));
+    CHECK(p.ShouldPresent(true, false, true)); // Explicit screenshot or settings change.
+    p.Reset();
+    CHECK(p.ShouldPresent(true, false, false));
+    for (unsigned i = 1; i < Policy::Thresholds::MAX_UNCHANGED_VBLANKS; ++i)
+        CHECK_FALSE(p.ShouldPresent(false, false, false));
+    CHECK(p.ShouldPresent(false, false, false));
+    CHECK(p.ShouldPresent(false, false, false));
+    p.NotifyChange();
+    CHECK(p.ShouldPresent(false, false, false));
+    CHECK_FALSE(p.ShouldPresent(false, false, false));
 }
 
 TEST_CASE("PacingPolicy render-ahead detection and hold/release lifecycle", "[video_core]") {
@@ -183,6 +318,18 @@ TEST_CASE("PacingPolicy render-ahead detection and hold/release lifecycle", "[vi
     pace.Hold(fb1, 12345);
     CHECK(pace.HasHeld());
     CHECK(pace.HeldDelay() == 12345);
+
+    auto loading = pace;
+    loading.SetStride(720);
+    for (int i = 0; i < 2; ++i) {
+        loading.ResetAll();
+        CHECK_FALSE(loading.HasHeld());
+        CHECK(loading.HeldDelay() == 0);
+        CHECK(loading.Stride() == 0);
+        CHECK(loading.FindShownTarget(fb0, fb_size, fb_size) == 0);
+        loading.NoteFilled(fb0);
+        CHECK_FALSE(loading.ShouldHold(fb1, true));
+    }
     pace.EndPeriod();
     pace.ReleaseHeld();
     CHECK_FALSE(pace.HasHeld());
@@ -565,6 +712,14 @@ TEST_CASE("LateReadbackPolicy: pixel cap, streak promotion, gap reset, and once-
     CHECK(LateReadbackPolicy::IsEligible(16, 16, 1));
     CHECK_FALSE(LateReadbackPolicy::IsEligible(32, 32, 1));
     CHECK_FALSE(LateReadbackPolicy::IsEligible(8, 8, 2));
+    CHECK(LateReadbackPolicy::CoversRead(128, 256, 128, 256));
+    CHECK(LateReadbackPolicy::CoversRead(128, 256, 380, 4));
+    CHECK_FALSE(LateReadbackPolicy::CoversRead(128, 256, 0, 4096));
+    CHECK_FALSE(LateReadbackPolicy::CoversRead(128, 256, 381, 4));
+    CHECK_FALSE(LateReadbackPolicy::TouchesRows(64, 64, 0, 64, 128, 3));
+    CHECK(LateReadbackPolicy::TouchesRows(64, 65, 0, 64, 128, 3));
+    CHECK(LateReadbackPolicy::TouchesRows(319, 8, 0, 64, 128, 3));
+    CHECK_FALSE(LateReadbackPolicy::TouchesRows(320, 8, 0, 64, 128, 3));
 
     constexpr PAddr ADDR = 0x18050000;
     constexpr u32 SIZE = 1024;
@@ -587,6 +742,22 @@ TEST_CASE("LateReadbackPolicy: pixel cap, streak promotion, gap reset, and once-
     const auto second = policy.NoteRead(ADDR, SIZE, 10 + T::LATE_STREAK);
     CHECK(second.promoted);
     CHECK_FALSE(second.newly_promoted);
+
+    policy.Reset();
+    for (u32 i = 0; i < T::MAX_ENTRIES; ++i) {
+        for (u32 frame = 1; frame <= T::LATE_STREAK; ++frame)
+            (void)policy.NoteRead(ADDR + i * SIZE, SIZE, frame);
+        REQUIRE(policy.EntryAt(i).late);
+    }
+    const auto later = T::LATE_STREAK + T::LATE_FRAME_GAP + 1;
+    const PAddr next = ADDR + T::MAX_ENTRIES * SIZE;
+    (void)policy.NoteRead(next, SIZE, later);
+    CHECK(policy.EntryAt(0).addr == ADDR);
+    policy.Retire(0);
+    for (u32 frame = 0; frame < T::LATE_STREAK; ++frame)
+        (void)policy.NoteRead(next, SIZE, later + frame);
+    CHECK(policy.EntryAt(0).addr == next);
+    CHECK(policy.EntryAt(0).late);
 }
 
 TEST_CASE("Vulkan::InPlaceData: calm trial promotion, write invalidation, and GPU wait tick",
@@ -1258,6 +1429,566 @@ TEST_CASE("SubpixelCullPolicy culls flat 2D triangles missing 1x pixel centers a
         const std::array<f32, 3> bad_w = {0.f, 0.f, 0.f};
         CHECK_FALSE(Policy::EvaluateTriangleList(px, py, bad_w).any_culled);
     }
+}
+
+TEST_CASE("HD font packed pages require ordered disjoint Han cells", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    using T = P::Thresholds;
+    const auto hash = [](std::span<const u8>) -> std::uint64_t { return 1; };
+    P p;
+    constexpr u32 length = (T::SAMPLES + 2) * T::RECORD;
+    std::vector<u8> data(32 + length);
+    data[4] = static_cast<u8>(length);
+    data[5] = length >> 8;
+    for (u32 i = 0; i < T::SAMPLES + 2; ++i) {
+        u8* r = data.data() + 32 + 16 * i;
+        const u32 c = i < 2 ? ' ' + i : 0x4e00 + i;
+        r[0] = static_cast<u8>(c);
+        r[1] = c >> 8;
+        r[4] = i >= 2;
+        const u32 x = i < 2 ? i * 8 : (i - 2) * 16;
+        r[5] = static_cast<u8>(x);
+        r[6] = x >> 8;
+        r[9] = r[10] = 16;
+        r[11] = 1;
+    }
+    p.Inspect(data, hash);
+    REQUIRE(p.Finished());
+    REQUIRE(p.Pages().size() == 1);
+    CHECK(p.Pages()[0].cells.back().x == 496);
+    CHECK(p.Pages()[0].cells.back().code == 0x4e21);
+    CHECK(p.Ready(1));
+
+    SECTION("A fifth busy page stays in the background until admission is possible") {
+        P::Cache cache;
+        for (u32 i = 0; i < T::MAX_IMAGES; ++i)
+            cache.Save({i + 1, 1});
+        constexpr u64 frame = T::RETRY_FRAMES;
+        REQUIRE_FALSE(cache.Find({99, 1}, p.Revision(), frame));
+        REQUIRE_FALSE(cache.CanAdmit());
+        REQUIRE(p.Ready(frame, false, !cache.CanAdmit()));
+        REQUIRE(p.Background());
+        P::Schedule schedule;
+        for (u32 i = 1; i < T::BUSY_INTERVAL * 4; ++i)
+            CHECK_FALSE(schedule.Due(true, true, p.Background()));
+        REQUIRE(schedule.Due(true, true, p.Background()));
+        auto ram = data;
+        ram.resize(T::SLICE);
+        p.Inspect(ram, hash, &cache);
+        CHECK_FALSE(p.Finished());
+        REQUIRE_FALSE(cache.Find({99, 1}, p.Revision(), frame + 1));
+        REQUIRE(cache.CanAdmit());
+        CHECK(p.Ready(frame + 1, false, !cache.CanAdmit()));
+        CHECK_FALSE(p.Background());
+        p.Inspect(ram, hash, &cache);
+        CHECK(p.Finished());
+    }
+
+    SECTION("Truncation prevents weak matches even after a full cache hit") {
+        std::vector<u8> ram;
+        for (u32 n = 0; n < T::MAX_PAGES + 1; ++n) {
+            auto table = data;
+            for (u32 i = 2; i < T::SAMPLES + 2; ++i) {
+                const auto code = 0x4e00 + n + i;
+                table[32 + i * T::RECORD] = static_cast<u8>(code);
+                table[33 + i * T::RECORD] = static_cast<u8>(code >> 8);
+            }
+            ram.insert(ram.end(), table.begin(), table.end());
+        }
+        p.Reset();
+        const auto exact = std::span{ram}.first(T::MAX_PAGES * data.size());
+        while (!p.Finished())
+            p.Inspect(exact, hash);
+        REQUIRE(p.Pages().size() == T::MAX_PAGES);
+        P::Cache cache;
+        const P::Key key{1, 512, 512, 8};
+        cache.Save(key);
+        REQUIRE(p.Ready(T::RETRY_FRAMES));
+        while (!p.Finished())
+            p.Inspect(ram, hash, &cache);
+        CHECK(p.Pages().empty());
+        CHECK_FALSE(cache.Find(key, p.Revision()));
+    }
+
+    SECTION("Duplicate copies of one table do not create ambiguous matches") {
+        auto ram = data;
+        ram.insert(ram.end(), data.begin(), data.end());
+        p.Reset();
+        p.Inspect(ram, hash);
+        REQUIRE(p.Pages().size() == 1);
+    }
+
+    SECTION("Duplicate headers yield the slice without starving later tables") {
+        std::vector<u8> ram;
+        for (u32 i = 0; i < T::MAX_HEADERS; ++i)
+            ram.insert(ram.end(), data.begin(), data.end());
+        auto dialogue = data;
+        for (u32 i = 2; i < T::SAMPLES + 2; ++i)
+            dialogue[32 + i * T::RECORD + 1] = 0x50;
+        ram.insert(ram.end(), dialogue.begin(), dialogue.end());
+        p.Reset();
+        p.Inspect(ram, hash);
+        REQUIRE_FALSE(p.Finished());
+        CHECK_FALSE(p.Ready(1));
+        CHECK(p.Pages().empty());
+        p.Inspect(ram, hash);
+        REQUIRE(p.Finished());
+        REQUIRE(p.Pages().size() == 2);
+        CHECK(p.Pages().back().cells.front().code == 0x5002);
+        const auto revision = p.Revision();
+        p.Ready(T::RETRY_FRAMES);
+        p.Inspect(ram, hash);
+        REQUIRE_FALSE(p.Finished());
+        CHECK(p.Pages().size() == 2);
+        p.Inspect(ram, hash);
+        CHECK(p.Finished());
+        CHECK(p.Revision() == revision);
+    }
+
+    SECTION("A late dialogue table and same-size replacements recheck relevant hits") {
+        auto ram = data;
+        ram.resize(T::SLICE + data.size());
+        auto second = ram.begin() + T::SLICE;
+        std::copy(data.begin(), data.end(), second);
+        for (u32 i = 2; i < T::SAMPLES + 2; ++i)
+            second[32 + i * T::RECORD + 1] = 0x50;
+        P::Cache cache;
+        constexpr P::Key small_key{1, 256, 256, 8};
+        constexpr P::Key large_key{3, 512, 512, 8};
+        const auto resident = cache.Save(small_key);
+        cache.Save(large_key);
+        cache.Reject({2, 1}, p.Revision());
+        CHECK(p.Ready(T::RETRY_FRAMES - 1));
+        CHECK(p.Finished());
+        CHECK(p.Ready(T::RETRY_FRAMES));
+        p.Inspect(ram, hash, &cache);
+        CHECK_FALSE(p.Finished());
+        CHECK(p.Pages().size() == 1);
+        CHECK(cache.Find({2, 1}, p.Revision()) == T::MAX_IMAGES);
+        p.Inspect(ram, hash, &cache);
+        REQUIRE(p.Pages().size() == 2);
+        CHECK_FALSE(cache.Find({2, 1}, p.Revision()));
+        CHECK_FALSE(cache.Find(large_key, p.Revision()));
+        CHECK(cache.Find(small_key, p.Revision()) == resident);
+
+        cache.Reject({2, 1}, p.Revision());
+        p.Ready(2 * T::RETRY_FRAMES);
+        p.Inspect(ram, hash, &cache);
+        p.Inspect(ram, hash, &cache);
+        CHECK(p.Pages().size() == 2);
+        CHECK(cache.Find({2, 1}, p.Revision()) == T::MAX_IMAGES);
+        p.Ready(3 * T::RETRY_FRAMES);
+        CHECK(p.Finished());
+        second[32 + 2 * T::RECORD + 1] = 0x4f;
+        p.Ready(4 * T::RETRY_FRAMES);
+        p.Inspect(ram, hash, &cache);
+        CHECK(p.Pages().back().cells.front().code == 0x5002);
+        p.Inspect(ram, hash, &cache);
+        REQUIRE(p.Pages().size() == 2);
+        CHECK(p.Pages().back().cells.front().code == 0x4f02);
+        CHECK_FALSE(cache.Find({2, 1}, p.Revision()));
+        CHECK_FALSE(cache.Find(large_key, p.Revision()));
+        CHECK(cache.Find(small_key, p.Revision()) == resident);
+        p.Ready(5 * T::RETRY_FRAMES);
+        p.Inspect(ram, hash, &cache);
+        p.Reset();
+        CHECK(p.Revision() == 0);
+        p.Inspect(data, hash);
+        REQUIRE(p.Pages().size() == 1);
+    }
+    p.Reset();
+    CHECK_FALSE(p.Ready(2));
+    CHECK(p.Pages().empty());
+    p.Inspect(std::span{data}.first(data.size() - 1), hash);
+    CHECK(p.Pages().empty());
+    for (const auto offset : {80, 85, 89, 91}) {
+        p.Reset();
+        auto bad = data;
+        bad[offset] = 0;
+        p.Inspect(bad, hash);
+        CHECK(p.Pages().empty());
+    }
+    CHECK_FALSE(P::Eligible(128, 512));
+    CHECK(P::Eligible(512, 1024));
+    CHECK_FALSE(P::Eligible(512, 1032));
+    CHECK_FALSE(P::Eligible(257, 512));
+    CHECK(P::Eligible(256, 512));
+}
+
+TEST_CASE("HD font metadata supports nonzero first pages and wide sheets", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    using T = P::Thresholds;
+    constexpr u32 glyphs = 3121;
+    constexpr u32 length = (glyphs + 3) * T::RECORD;
+    std::vector<u8> data(32 + length);
+    data[4] = static_cast<u8>(length);
+    data[5] = length >> 8;
+    const auto put = [&](u32 i, u32 code, u8 page, u32 x, u32 y) {
+        auto* r = data.data() + 32 + T::RECORD * i;
+        r[0] = static_cast<u8>(code);
+        r[1] = static_cast<u8>(code >> 8);
+        r[4] = page;
+        r[5] = static_cast<u8>(x);
+        r[6] = static_cast<u8>((x >> 8) | (y << 4));
+        r[7] = static_cast<u8>(y >> 4);
+        r[9] = r[10] = 16;
+        r[11] = 1;
+    };
+    put(0, ' ', 2, 0, 136);
+    put(1, '!', 2, 16, 136);
+    for (u32 i = 0; i < glyphs; ++i)
+        put(i + 2, 0x4e00 + i, 0, i % 64 * 16, i / 64 * 17);
+    put(glyphs + 2, 0xff01, 2, 32, 136);
+    P p;
+    p.Inspect(data, nullptr);
+    REQUIRE(p.Pages().size() == 1);
+    const auto& cells = p.Pages().front().cells;
+    REQUIRE(cells.size() == glyphs);
+    CHECK(cells[63].x == 1008);
+    CHECK(cells.back().y == 816);
+    CHECK(p.Pages().front().marks.empty()); // The punctuation-only sheet is unverified.
+    SECTION("A narrow mark and a fullwidth mark leave the 32 Han samples unchanged") {
+        put(0, ' ', 0, 0, 850);
+        put(1, '!', 0, 16, 859);
+        data[32 + T::RECORD + 9] = 4;
+        put(glyphs + 2, 0xff01, 0, 0, 1008);
+        p.Reset();
+        p.Inspect(data, nullptr);
+        REQUIRE(p.Pages().size() == 1);
+        const auto& page = p.Pages().front();
+        REQUIRE(page.cells.size() == glyphs);
+        REQUIRE(page.marks.size() == 2);
+        CHECK(page.marks[0].code == '!');
+        CHECK(page.marks[0].w == 4);
+        CHECK(page.marks[1].code == 0xff01);
+        CHECK(page.marks[1].y + page.marks[1].h == T::MAX_SIDE);
+
+        // An alias of a space or a Han cell must never be overwritten.
+        put(1, '!', 0, 0, 864);
+        put(glyphs + 2, 0xff01, 0, 0, 0);
+        p.Reset();
+        p.Inspect(data, nullptr);
+        REQUIRE(p.Pages().size() == 1);
+        CHECK(p.Pages().front().marks.empty());
+        REQUIRE(p.Pages().front().cells.size() == glyphs - 1);
+        CHECK(p.Pages().front().cells.front().code == 0x4e01);
+        // A non-punctuation alias straddles two cells, with no other marks on the sheet.
+        put(0, ' ', 2, 0, 136);
+        put(1, '!', 2, 16, 136);
+        put(glyphs + 2, 0xf000, 0, 8, 0);
+        p.Reset();
+        p.Inspect(data, nullptr);
+        REQUIRE(p.Pages().size() == 1);
+        REQUIRE(p.Pages().front().cells.size() == glyphs - 2);
+        CHECK(p.Pages().front().cells.front().code == 0x4e02);
+        put(0, ' ', 2, 0, 136);
+        put(1, '!', 2, 16, 136);
+        put(glyphs + 2, 0xff01, 2, 32, 136);
+    }
+    CHECK(P::BatchSize(16, 16) == 1024);
+    CHECK(P::BatchSize(32, 32) == 256);
+    CHECK(P::BatchSize(9, 16) == 0);
+    for (u32 w = T::MIN_CELL; w <= T::MAX_CELL; ++w) {
+        for (u32 h = T::MIN_CELL; h <= T::MAX_CELL; ++h) {
+            const u32 n = P::BatchSize(w, h);
+            CHECK(n > 0);
+            CHECK(n % T::COLUMNS == 0);
+            CHECK(n * w * h * T::SCALE * T::SCALE <= T::BATCH_BYTES);
+        }
+    }
+    for (u32 x : {991u, 1009u}) {
+        p.Reset();
+        put(65, 0x4e00 + 63, 0, x, 0);
+        p.Inspect(data, nullptr);
+        CHECK(p.Pages().empty());
+    }
+}
+
+TEST_CASE("HD font repeat probes leave shader fallback unchanged", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    Vulkan::UiHd::Draw d{1024, 1024, 40, 40, true, false, true, false, true, false, true, true};
+    CHECK(Vulkan::UiHd::Select(7, d) == 0);
+    CHECK(P::MayProbe(7, d, true, true));
+    CHECK_FALSE(P::MayProbe(7, d, false, true));
+    CHECK_FALSE(P::MayProbe(7, d, true, false));
+    CHECK_FALSE(P::MayProbe(6, d, true, true));
+    CHECK_FALSE(P::MayProbe(0, d, true, true));
+    d.flat = true;
+    CHECK(P::MayProbe(7, d, true, false));
+    CHECK(Vulkan::UiHd::Select(7, d) == 0);
+    for (auto field : {&d.single_plain_texture, &d.original, &d.alpha_mask, &d.source_over,
+                       &d.alpha_only}) {
+        *field = false;
+        CHECK_FALSE(P::MayProbe(7, d, true, false));
+        *field = true;
+    }
+    d.scale_x_eighths = 15;
+    CHECK_FALSE(P::MayProbe(7, d, true, true));
+}
+
+TEST_CASE("HD font cache invalidation and LRU eviction", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    P::Cache cache;
+    cache.Reject({1, 2}, 4);
+    CHECK(cache.Find({1, 2}, 4) == P::Thresholds::MAX_IMAGES);
+    CHECK_FALSE(cache.Find({1, 2}, 5));
+    CHECK_FALSE(cache.Find({1, 3}, 4));
+    for (u32 i = 0; i < P::Thresholds::MAX_IMAGES; ++i)
+        CHECK(cache.Save({i, 4}) == i);
+    CHECK(cache.Find({0, 4}, 4) == 0u);
+    CHECK(cache.Save({16, 4}) == 1u);
+    CHECK_FALSE(cache.Find({1, 4}, 4));
+    CHECK_FALSE(cache.Find({0, 5}, 4));
+    cache.Reset();
+    CHECK_FALSE(cache.Find({16, 4}, 4));
+    CHECK_FALSE(cache.Find({1, 2}, 4));
+}
+
+TEST_CASE("HD font discovery backs off on unchanged draws", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    using T = P::Thresholds;
+    P policy;
+    u64 frame = 5;
+    policy.Started(frame);
+    for (u32 delay : {T::RETRY_FRAMES, 2 * T::RETRY_FRAMES, 4 * T::RETRY_FRAMES,
+                      8 * T::RETRY_FRAMES, T::MAX_RETRY_FRAMES, T::MAX_RETRY_FRAMES}) {
+        policy.Inspect({}, nullptr);
+        REQUIRE(policy.Finished());
+        CHECK_FALSE(policy.Ready(frame + delay - 1));
+        CHECK(policy.Finished());
+        frame += delay;
+        CHECK_FALSE(policy.Ready(frame));
+        CHECK_FALSE(policy.Finished());
+    }
+    policy.Reset();
+    policy.Started(0);
+    policy.Inspect({}, nullptr);
+    CHECK_FALSE(policy.Ready(T::RETRY_FRAMES, false, true));
+    CHECK_FALSE(policy.Finished());
+    CHECK(policy.Background());
+    CHECK_FALSE(policy.Ready(T::RETRY_FRAMES + 1, false, true));
+    CHECK(policy.Background());
+    CHECK_FALSE(policy.Ready(T::RETRY_FRAMES + 2));
+    CHECK_FALSE(policy.Background());
+}
+
+TEST_CASE("HD font background discovery keeps its full slice before the first page",
+          "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    P policy;
+    policy.Started(0);
+    policy.Inspect({}, nullptr);
+    CHECK_FALSE(policy.Ready(P::T::RETRY_FRAMES, false, true));
+    REQUIRE(policy.Background());
+    const std::vector<u8> ram(P::T::SLICE);
+    policy.Inspect(ram, nullptr);
+    CHECK(policy.Finished());
+}
+
+TEST_CASE("HD font scans make progress after normal waits and during busy composition",
+          "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    P::Schedule schedule;
+    for (unsigned i = 0; i < 100; ++i)
+        CHECK_FALSE(schedule.Due(false, true));
+    CHECK(schedule.Due(true, false));
+    for (unsigned i = 1; i < P::Thresholds::BUSY_INTERVAL; ++i)
+        CHECK_FALSE(schedule.Due(true, true));
+    CHECK(schedule.Due(true, true));
+    CHECK_FALSE(schedule.Due(true, true));
+    schedule.Reset();
+    CHECK(schedule.Due(true, false));
+}
+
+TEST_CASE("HD font five-page draws stabilize and admit a new scene", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    for (const u64 interval : {1u, 2u, 4u}) {
+        P::Cache cache;
+        unsigned jobs{};
+        std::optional<P::Key> pending;
+        for (u64 frame = 0; frame < 120; ++frame) {
+            if (pending) {
+                REQUIRE(cache.CanAdmit());
+                cache.Save(*pending);
+                pending.reset();
+            }
+            if (frame % interval)
+                continue;
+            for (unsigned i = 0; i <= P::T::MAX_IMAGES; ++i) {
+                // After warm-up the missing page is visited first.
+                const P::Key key{(i + (frame < 20)) % (P::T::MAX_IMAGES + 1), 1};
+                if (!cache.Find(key, 1, frame) && !pending && cache.CanAdmit()) {
+                    pending = key;
+                    ++jobs;
+                }
+            }
+        }
+        CHECK(jobs == P::T::MAX_IMAGES);
+        cache.Find({99, 1}, 1, 120);
+        CHECK_FALSE(cache.CanAdmit());
+        cache.Find({99, 1}, 1, 121);
+        CHECK(cache.CanAdmit());
+    }
+}
+
+TEST_CASE("HD font uploads reuse only the same content and geometry", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    P::Cache cache;
+    const P::Key key{77, 256, 128, 4};
+    const auto slot = cache.Save(key);
+    for (u64 frame = 1; frame <= 120; ++frame) {
+        CHECK(cache.Find({77, 256, 128, 4}, 1, frame) == slot);
+    }
+    CHECK_FALSE(cache.Find({78, 256, 128, 4}, 1));
+    CHECK_FALSE(cache.Find({77, 128, 256, 4}, 1));
+    CHECK_FALSE(cache.Find({77, 256, 128, 8}, 1));
+    CHECK(cache.Resident(slot));
+    cache.Revalidate({{256, 128, 4, 77, {}}}, {});
+    CHECK_FALSE(cache.Resident(slot));
+    CHECK_FALSE(cache.Find(key, 2));
+}
+
+TEST_CASE("HD font page eviction does not exhaust verification", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    using T = P::Thresholds;
+    P policy;
+    P::Cache cache;
+    constexpr auto pages = T::MAX_IMAGES + 1;
+    for (u32 frame = 0; frame < 3 * T::MAX_FAILURES; ++frame) {
+        const P::Key key{frame % pages, 1};
+        REQUIRE_FALSE(cache.Find(key, pages));
+        REQUIRE(policy.CanAttempt(frame));
+        REQUIRE(cache.Save(key) < T::MAX_IMAGES);
+        policy.Succeeded();
+    }
+    for (u32 i = 1; i < T::MAX_FAILURES; ++i)
+        policy.Failed(400);
+    CHECK(policy.CanAttempt(400));
+    policy.Succeeded();
+    for (u32 i = 0; i < T::MAX_FAILURES; ++i) {
+        REQUIRE(policy.CanAttempt(401));
+        policy.Failed(401);
+    }
+    CHECK_FALSE(policy.CanAttempt(401 + T::RETRY_FRAMES - 1));
+    CHECK(policy.CanAttempt(401 + T::RETRY_FRAMES));
+}
+
+TEST_CASE("HD font allocation deferral preserves resident pages", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    P policy;
+    P::Cache cache;
+    const auto resident = cache.Save({1, 1});
+    policy.Defer(10);
+    CHECK_FALSE(policy.CanAttempt(11));
+    CHECK(cache.Find({1, 1}, 1) == resident);
+    CHECK_FALSE(cache.Find({2, 1}, 1));
+    CHECK(policy.CanAttempt(10 + P::Thresholds::RETRY_FRAMES));
+    policy.Defer(400);
+    policy.Reset();
+    CHECK(policy.CanAttempt(401));
+}
+
+TEST_CASE("HD font masks reject flat, mismatched and ambiguous samples", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    const P::Cell c{0x8b66, 0, 0, 16, 16};
+    std::array<u8, 256> x{}, y{};
+    CHECK(P::Similarity(x, 16, c, x) == 0);
+    for (u32 i = 0; i < 16; ++i) {
+        x[16 * i + i] = 255;
+        y[16 * i + 15 - i] = 255;
+    }
+    CHECK(P::Similarity(x, 16, c, x) > 0.99);
+    CHECK(P::Similarity(x, 16, c, y) < 0.15);
+    CHECK(P::Similarity(x, 15, c, x) == 0);
+    CHECK(P::Matches(30, 23, 12));
+    CHECK_FALSE(P::Matches(20, 23, 12));
+    CHECK_FALSE(P::Matches(31, 23, 22));
+    CHECK_FALSE(P::Matches(32, 5, 1));
+}
+
+TEST_CASE("HD font standard sheets require valid TGLP and CMAP bounds", "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    const auto hash = [](std::span<const u8> bytes) -> std::uint64_t { return bytes.size(); };
+    constexpr u32 map = 84 + 32768;
+    std::vector<u8> data(map + 28);
+    auto write = [&](u32 pos, u32 n) {
+        for (u32 i = 0; i < 4; ++i)
+            data[pos + i] = static_cast<u8>(n >> (i * 8));
+    };
+    std::memcpy(data.data(), "CFNU", 4);
+    write(4, 0x14feff);
+    write(12, map + 28);
+    std::memcpy(data.data() + 20, "FINF", 4);
+    write(24, 32);
+    write(36, 0x1000 + 60);
+    write(44, 0x1000 + map + 8);
+    std::memcpy(data.data() + 52, "TGLP", 4);
+    write(56, map - 52);
+    write(60, 0x1010);
+    write(64, 32768);
+    write(68, 0xb0001);
+    write(72, 0xf000f);
+    write(76, 0x1000100);
+    write(80, 0x1000 + 84);
+    std::memcpy(data.data() + map, "CMAP", 4);
+    write(map + 4, 28);
+    write(map + 8, 0x8b668b66);
+    const auto scan = [&](P& policy) {
+        policy.Inspect(data, hash);
+        // A valid TGLP ends this slice. Publish only after scanning the rest of the buffer.
+        if (!policy.Finished()) {
+            CHECK(policy.Pages().empty());
+            policy.Inspect(data, hash);
+        }
+        REQUIRE(policy.Finished());
+    };
+    for (u32 kind = 0; kind < 3; ++kind) {
+        P p;
+        write(map + 12, kind);
+        write(map + 20, kind == 2 ? 0x8b660001 : 16);
+        write(map + 24, 16);
+        scan(p);
+        REQUIRE(p.Pages().size() == 1);
+        CHECK(p.Pages()[0].hash == 32768);
+        const auto& cell = p.Pages()[0].cells.at(0);
+        CHECK(cell.code == 0x8b66);
+        CHECK(cell.x == 18);
+        CHECK(cell.y == 18);
+    }
+    SECTION("A uniquely mapped FINF missing-glyph cell remains original") {
+        P alternate;
+        write(30, 16);
+        scan(alternate);
+        CHECK(alternate.Pages().empty());
+        write(30, 0);
+    }
+    SECTION("Exact sheet hashes allow punctuation without Han, but never an alias") {
+        P marks;
+        write(map + 8, 0x30023001); // Ideographic comma and full stop.
+        write(map + 12, 1);
+        write(map + 20, 0x00110010);
+        scan(marks);
+        REQUIRE(marks.Pages().size() == 1);
+        CHECK(marks.Pages().front().cells.empty());
+        REQUIRE(marks.Pages().front().marks.size() == 2);
+        CHECK(marks.Pages().front().marks[1].code == 0x3002);
+        marks.Reset();
+        write(map + 20, 0x00100010);
+        scan(marks);
+        CHECK(marks.Pages().empty());
+        write(map + 8, 0x8b668b66);
+        write(map + 12, 2);
+        write(map + 20, 0x8b660001);
+    }
+    P p;
+    write(map + 16, 0x1000 + map + 8);
+    scan(p);
+    CHECK(p.Pages().empty());
+    p.Reset();
+    write(map + 16, 0);
+    write(80, 0x1000 + 85);
+    scan(p);
+    CHECK(p.Pages().empty());
 }
 
 } // namespace

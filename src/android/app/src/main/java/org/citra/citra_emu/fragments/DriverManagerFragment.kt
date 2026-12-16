@@ -12,7 +12,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
-import androidx.documentfile.provider.DocumentFile
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.lifecycleScope
@@ -20,13 +19,17 @@ import androidx.navigation.findNavController
 import androidx.recyclerview.widget.GridLayoutManager
 import com.google.android.material.transition.MaterialSharedAxis
 import java.io.IOException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.citra.citra_emu.R
 import org.citra.citra_emu.adapters.DriverAdapter
 import org.citra.citra_emu.databinding.FragmentDriverManagerBinding
 import org.citra.citra_emu.utils.FileUtil.inputStream
 import org.citra.citra_emu.utils.GpuDriverHelper
+import org.citra.citra_emu.utils.driverDigest
 import org.citra.citra_emu.viewmodel.DriverViewModel
 import org.citra.citra_emu.viewmodel.HomeViewModel
 
@@ -90,18 +93,20 @@ class DriverManagerFragment : Fragment() {
 
         viewLifecycleOwner.lifecycleScope.apply {
             launch {
-                driverViewModel.driverList.collectLatest {
-                    (binding.listDrivers.adapter as DriverAdapter).submitList(it)
+                driverViewModel.isDriverReady.collect { ready ->
+                    if (ready) {
+                        binding.driverStatus.text = GpuDriverHelper.statusText()
+                        (binding.listDrivers.adapter as DriverAdapter).apply {
+                            notifyItemRangeChanged(0, itemCount)
+                        }
+                    }
                 }
             }
             launch {
-                driverViewModel.newDriverInstalled.collect {
-                    if (_binding != null && it) {
-                        (binding.listDrivers.adapter as DriverAdapter).apply {
-                            notifyItemChanged(driverViewModel.previouslySelectedDriver)
-                            notifyItemChanged(driverViewModel.selectedDriver)
-                            driverViewModel.setNewDriverInstalled(false)
-                        }
+                driverViewModel.driverList.collectLatest {
+                    val adapter = binding.listDrivers.adapter as DriverAdapter
+                    adapter.submitList(it) {
+                        adapter.notifyItemRangeChanged(0, adapter.itemCount)
                     }
                 }
             }
@@ -110,10 +115,11 @@ class DriverManagerFragment : Fragment() {
         setInsets()
     }
 
-    // Start installing requested driver
     override fun onStop() {
         super.onStop()
-        driverViewModel.onCloseDriverManager()
+        // Opening the system file picker, backgrounding and rotation also stop the
+        // fragment. Only popping the manager should commit the pending selection.
+        if (isRemoving) driverViewModel.onCloseDriverManager()
     }
 
     private fun setInsets() = ViewCompat.setOnApplyWindowInsetsListener(
@@ -136,6 +142,11 @@ class DriverManagerFragment : Fragment() {
         binding.listDrivers.layoutParams = mlplistDrivers
 
         val fabSpacing = resources.getDimensionPixelSize(R.dimen.spacing_fab)
+        binding.driverStatus.updatePadding(
+            left = leftInsets + resources.getDimensionPixelSize(R.dimen.spacing_large),
+            right = rightInsets + resources.getDimensionPixelSize(R.dimen.spacing_large)
+        )
+
         val mlpFab =
             binding.buttonInstall.layoutParams as ViewGroup.MarginLayoutParams
         mlpFab.leftMargin = leftInsets + fabSpacing
@@ -157,33 +168,51 @@ class DriverManagerFragment : Fragment() {
                 return@registerForActivityResult
             }
 
+            val model = driverViewModel
+            val invalid = getString(R.string.select_gpu_driver_error)
+            val duplicate = getString(R.string.driver_already_installed)
+            val conflict = getString(R.string.gp_driver_package_conflict)
             IndeterminateProgressDialogFragment.newInstance(
-                requireActivity(),
                 R.string.installing_driver,
                 false
             ) {
-                // Ignore file exceptions when a user selects an invalid zip
-                val driverFile: DocumentFile
                 try {
-                    driverFile = GpuDriverHelper.copyDriverToExternalStorage(result)
-                        ?: throw IOException("Driver failed validation!")
-                } catch (_: IOException) {
-                    return@newInstance getString(R.string.select_gpu_driver_error)
-                }
-
-                val driverData = GpuDriverHelper.getMetadataFromZip(driverFile.inputStream())
-                val driverInList =
-                    driverViewModel.driverList.value.firstOrNull {
-                        it.second == driverData && it.first != GpuDriverHelper.BUILT_IN_DRIVER
+                    val metadata = GpuDriverHelper.getMetadataFromZip(result.inputStream())
+                    if (metadata.name.isNullOrBlank()) return@newInstance invalid
+                    // The picker may return to a newly recreated activity with a slow provider.
+                    model.areDriversLoading.first { !it }
+                    val pending = withContext(Dispatchers.Main.immediate) {
+                        model.pendingDriver(metadata)
                     }
-                if (driverInList != null) {
-                    driverFile.delete()
-                    return@newInstance getString(R.string.driver_already_installed)
-                } else {
-                    driverViewModel.addDriver(Pair(driverFile.uri, driverData))
-                    driverViewModel.setNewDriverInstalled(true)
+                    if (pending != null) {
+                        val same = try {
+                            driverDigest(pending.first.inputStream()).contentEquals(
+                                driverDigest(result.inputStream())
+                            )
+                        } catch (_: IOException) {
+                            false
+                        } catch (_: SecurityException) {
+                            false
+                        }
+                        if (!same) return@newInstance conflict
+                        return@newInstance withContext(Dispatchers.Main.immediate) {
+                            if (model.restorePendingDriver(pending)) Any() else conflict
+                        }
+                    }
+                    if (model.driverList.value.any {
+                            it.second == metadata && it.first != GpuDriverHelper.BUILT_IN_DRIVER
+                        }
+                    ) return@newInstance duplicate
+                    val driverFile = GpuDriverHelper.copyDriverToExternalStorage(result, metadata)
+                        ?: return@newInstance invalid
+                    withContext(Dispatchers.Main.immediate) {
+                        model.addDriver(driverFile.uri to metadata)
+                    }
+                } catch (_: IOException) {
+                    invalid
+                } catch (_: SecurityException) {
+                    invalid
                 }
-                return@newInstance Any()
             }.show(childFragmentManager, IndeterminateProgressDialogFragment.TAG)
         }
 }

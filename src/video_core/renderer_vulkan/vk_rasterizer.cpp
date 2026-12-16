@@ -4,6 +4,7 @@
 
 #include "common/gpu_fault.h"
 #include <cmath>
+#include <thread>
 #include "common/alignment.h"
 #include "common/checked.h"
 #include "common/data_cache.h"
@@ -23,6 +24,7 @@
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
+#include "video_core/renderer_vulkan/vk_font_atlas.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -261,6 +263,15 @@ void RasterizerVulkan::TickFrame() {
     pipeline_cache.SaveDriverPipelineDiskCacheWhenDue();
     res_cache.TickFrame();
     runtime.FreeRetired();
+#ifdef __ANDROID__
+    if (fonts) {
+        if (!fonts_disabled) {
+            fonts->Poll(runtime, frame_count);
+        } else if (fonts->DrainDisabled()) {
+            fonts.reset();
+        }
+    }
+#endif
     ++frame_count;
     stand_in_cpu_vertices = 0;
     stand_in_cpu_worst_frame_ms = std::max(stand_in_cpu_worst_frame_ms, stand_in_cpu_frame_ms);
@@ -1688,6 +1699,14 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         }
     }
 
+    // A mandatory CPU fallback already has its final static state. Overlap
+    // compilation with LUT, uniform and vertex uploads. Still prefer a ready
+    // stand-in and keep the normal wait if neither pipeline is ready.
+    GraphicsPipeline* early_pipeline = nullptr;
+    if (!accelerate && waiting_cpu_batch && !stand_in_cpu_draw) {
+        early_pipeline = pipeline_cache.FindPipeline(pipeline_info, !stand_in, !stand_in);
+    }
+
     // Sync the LUTs within the texture buffer
     SyncAndUploadLUTs();
     UploadUniforms(accelerate);
@@ -1851,7 +1870,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         if (stand_in) {
             RefreshStandIn();
         }
-        if (stand_in || stand_in_cpu_draw) {
+        draw.pipeline = early_pipeline;
+        if (!draw.pipeline && (stand_in || stand_in_cpu_draw)) {
             draw.pipeline = pipeline_cache.FindPipeline(pipeline_info, false, false);
             if (!draw.pipeline && stand_in) {
                 draw.pipeline = FindStandIn(draw.info, draw.bindings, own_shader);
@@ -1859,7 +1879,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
             }
         }
         // (A draw shaded here only so as not to be left out is not waited for: StandInOnCpu)
-        bool waited = false;
+        bool waited = early_pipeline && !stand_in;
         if (!draw.pipeline && !stand_in_cpu_draw) {
             draw.pipeline = pipeline_cache.FindPipeline(pipeline_info, true);
             waited = true;
@@ -1966,9 +1986,10 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     // draw before them had, and then that draw's set is used again instead of a new one being
     // taken and written; the writing alone was 2% of the emulation thread in one game. Not
     // with a cube in unit 0, which fills its bindings itself and needs the set for that.
-    const bool cube =
-        pica_textures[0].enabled && (pica_textures[0].config.type == TextureType::ShadowCube ||
-                                     pica_textures[0].config.type == TextureType::TextureCube);
+    const auto is_cube = [](TextureType type) {
+        return type == TextureType::TextureCube || type == TextureType::ShadowCube;
+    };
+    const bool cube = pica_textures[0].enabled && is_cube(pica_textures[0].config.type.Value());
     std::array<TextureBinding, 4> wanted{};
     bool reusable = !cube;
     draw_reads_known = !cube;
@@ -1976,6 +1997,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     if (cube) {
         texture_set = pipeline_cache.Acquire(DescriptorHeapType::Texture);
     }
+    const auto empty_view = [&](bool cube_view) -> vk::ImageView {
+        if (instance.IsNullDescriptorSupported())
+            return {};
+        const auto id = cube_view ? VideoCore::NULL_SURFACE_CUBE_ID : VideoCore::NULL_SURFACE_ID;
+        return res_cache.GetSurface(id).ImageView();
+    };
     const auto bind = [&](u32 binding, vk::ImageView view, vk::Sampler sampler) {
         if (cube) {
             update_queue.AddImageSampler(texture_set, binding, 0, view, sampler);
@@ -1994,29 +2021,20 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         // a unit it switches off.)
         if (!texture.enabled) {
             const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
-            switch (texture.config.type.Value()) {
-            case TextureType::TextureCube:
-            case TextureType::ShadowCube: {
-                if (instance.IsNullDescriptorSupported()) {
-                    bind(texture_index, vk::ImageView{}, null_sampler.Handle());
-                } else {
-                    Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_CUBE_ID);
-                    bind(texture_index, null_surface.ImageView(), null_sampler.Handle());
-                }
-                break;
-            }
-            default: {
-                if (instance.IsNullDescriptorSupported()) {
-                    bind(texture_index, vk::ImageView{}, null_sampler.Handle());
-                } else {
-                    Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
-                    bind(texture_index, null_surface.ImageView(), null_sampler.Handle());
-                }
-                break;
-            }
-            }
+            const auto view = empty_view(is_cube(texture.config.type.Value()));
+            bind(texture_index, view, null_sampler.Handle());
             continue;
         }
+
+        const auto set_size = [&](u32 width, u32 height, bool shadow = false) {
+            const auto w = static_cast<f32>(width);
+            const auto h = static_cast<f32>(height);
+            const Common::Vec4f size{w, h, shadow ? 1.f / w : 0.f, shadow ? 1.f / h : 0.f};
+            if (fs_data.tex_size[texture_index] != size) {
+                fs_data.tex_size[texture_index] = size;
+                fs_data_dirty = true;
+            }
+        };
 
         // Handle special tex0 configurations
         if (texture_index == 0) {
@@ -2025,14 +2043,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 Surface& surface = res_cache.GetTextureSurface(texture);
                 // The shader looks the shadow map up by texel, and is told its size
                 const auto shadow_extent = surface.RealExtent();
-                const Common::Vec4f shadow_size{static_cast<f32>(shadow_extent.width),
-                                                static_cast<f32>(shadow_extent.height),
-                                                1.f / static_cast<f32>(shadow_extent.width),
-                                                1.f / static_cast<f32>(shadow_extent.height)};
-                if (fs_data.tex_size[texture_index] != shadow_size) {
-                    fs_data.tex_size[texture_index] = shadow_size;
-                    fs_data_dirty = true;
-                }
+                set_size(shadow_extent.width, shadow_extent.height, true);
                 // The shader gathers the texels, which hold depths as integers: a sampler
                 // that filters has no business with those
                 Sampler& sampler = res_cache.GetSampler(texture.config, true);
@@ -2056,9 +2067,11 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
 
         // Bind the texture provided by the rasterizer cache
         Surface& surface = res_cache.GetTextureSurface(texture);
+        using Format = VideoCore::PixelFormat;
+        const auto fmt = surface.pixel_format;
         const u8 hd_mode = texture_index == 0 ? UiHd::mode.load(std::memory_order_relaxed) : 0;
+        Surface* redrawn = nullptr;
         if (hd_mode) [[unlikely]] {
-            using Format = VideoCore::PixelFormat;
             using Flags = VideoCore::SurfaceFlagBits;
             using Config = Pica::TexturingRegs::TextureConfig;
             using FB = Pica::FramebufferRegs;
@@ -2066,9 +2079,11 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             const auto& config = texture.config;
             const auto& m = regs.framebuffer.output_merger;
             const auto& blend = m.alpha_blending;
-            const auto fmt = surface.pixel_format;
             const auto scale = framebuffer->Scaling();
-            ui_hd = UiHd::Select(hd_mode, {
+            const bool alpha_only = fmt == Format::A4 || fmt == Format::A8;
+            const bool unlit = regs.lighting.disable &&
+                               m.fragment_operation_mode == FB::FragmentOperationMode::Default;
+            const UiHd::Draw draw{
                 .width = surface.width,
                 .height = surface.height,
                 .scale_x_eighths = scale.EighthsX(),
@@ -2078,17 +2093,15 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                         config.lod.max_level == 0 && surface.levels == 1,
                 .clamped = config.wrap_s <= Config::ClampToBorder &&
                            config.wrap_t <= Config::ClampToBorder,
-                .alpha_mask = fmt == Format::A4 || fmt == Format::A8 ||
-                              fmt == Format::IA4 || fmt == Format::IA8,
+                .alpha_mask = alpha_only || fmt == Format::IA4 || fmt == Format::IA8,
                 .color_with_alpha = fmt == Format::RGBA4 || fmt == Format::RGBA8 ||
                                     fmt == Format::RGB5A1,
                 .source_over = m.alphablend_enable && blend.blend_equation_rgb == FB::BlendEquation::Add &&
                                (blend.factor_source_rgb == Factor::SourceAlpha ||
                                 blend.factor_source_rgb == Factor::One) &&
                                blend.factor_dest_rgb == Factor::OneMinusSourceAlpha,
-                .flat = regs.lighting.disable && !m.depth_write_enable &&
-                        (!m.depth_test_enable || m.depth_test_func == FB::CompareFunc::Always) &&
-                        m.fragment_operation_mode == FB::FragmentOperationMode::Default,
+                .flat = unlit && !m.depth_write_enable &&
+                        (!m.depth_test_enable || m.depth_test_func == FB::CompareFunc::Always),
                 .original = !surface.IsScaled() && !surface.IsCustom() &&
                             !True(surface.flags & (Flags::RenderTarget | Flags::ShadowSource)) &&
                             !surface.HasPartsLeftBehind() && surface.FramebufferView() != color_view &&
@@ -2096,14 +2109,38 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                             surface.width == config.width && surface.height == config.height &&
                             Settings::values.texture_filter.GetValue() == Settings::TextureFilter::NoFilter &&
                             Settings::values.texture_sampling.GetValue() != Settings::TextureSampling::NearestNeighbor,
-                .alpha_only = fmt == Format::A4 || fmt == Format::A8,
-            });
+                .alpha_only = alpha_only,
+            };
+            ui_hd = UiHd::Select(hd_mode, draw);
+#ifdef __ANDROID__
+            // Repeat and depth-tested draws are never sent through ordinary UI sharpening.
+            // Only a positively identified font can supply a replacement for such a draw.
+            if (!fonts_disabled && surface.font_source_hash &&
+                surface.font_source_tick == surface.ModificationTick() &&
+                VideoCore::FontAtlasPolicy::MayProbe(
+                    hd_mode, draw, config.wrap_s == Config::Repeat && config.wrap_t == Config::Repeat,
+                    unlit && m.depth_test_enable &&
+                        m.depth_test_func == FB::CompareFunc::LessThanOrEqual)) {
+                try {
+                    if (!fonts)
+                        fonts = std::make_unique<FontAtlasCache>();
+                    redrawn = fonts->Lookup(surface, memory, frame_count);
+                    if (fonts->NeedsInspection()) {
+                        font_refresh.store(fonts->BackgroundInspection(), std::memory_order_relaxed);
+                        font_scan_pending.store(true, std::memory_order_release);
+                    }
+                } catch (const std::bad_alloc&) {
+                    fonts_disabled = true;
+                    font_scan_pending.store(false, std::memory_order_relaxed);
+                }
+            }
+#endif
         }
         // The remapped coordinates require linear interpolation. Keep the guest sampler
         // and every other texture binding unchanged, even if they share the same atlas.
         Sampler& sampler = [&]() -> Sampler& {
-            if (texture_index == 0 && ui_hd) {
-                if (!(ui_hd_reported & (1u << ui_hd))) {
+            if (texture_index == 0 && (ui_hd || redrawn)) {
+                if (ui_hd && !(ui_hd_reported & (1u << ui_hd))) {
                     LOG_INFO(Render_Vulkan, "[UIHD] First matching texture {}x{} ({}) adaptive mode={}",
                              surface.width, surface.height,
                              VideoCore::PixelFormatAsString(surface.pixel_format), ui_hd);
@@ -2131,34 +2168,29 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                                surface.GetInternalBytesPerPixel(),
                 pixels * VideoCore::GetFormatBpp(surface.pixel_format) / 8, first);
         }
-        // The fragment shader works the level of detail out from the size of the host texture,
-        // which it is told instead of asking the texture for it at every fragment
-        const auto extent = surface.RealExtent();
-        const Common::Vec4f tex_size{static_cast<f32>(extent.width),
-                                     static_cast<f32>(extent.height), 0.f, 0.f};
-        if (fs_data.tex_size[texture_index] != tex_size) {
-            fs_data.tex_size[texture_index] = tex_size;
-            fs_data_dirty = true;
-        }
-        const vk::ImageView surface_view = surface.FramebufferView();
-        vk::ImageView texture_view;
-        if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::SkipEtcTextures) &&
-            (surface.pixel_format == VideoCore::PixelFormat::ETC1 ||
-             surface.pixel_format == VideoCore::PixelFormat::ETC1A4)) [[unlikely]] {
-            Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
-            bind(texture_index, null_surface.ImageView(), sampler.Handle());
+        if (redrawn) {
+            ui_hd = 0; // Already rasterized at display scale. Keep the linear sampler.
+            set_size(redrawn->width, redrawn->height);
+            bind(texture_index, redrawn->ImageView(), sampler.Handle());
+            reads(*redrawn);
             continue;
         }
-        if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::SkipNarrowTextures) &&
-            (surface.pixel_format == VideoCore::PixelFormat::IA8 ||
-             surface.pixel_format == VideoCore::PixelFormat::RG8 ||
-             surface.pixel_format == VideoCore::PixelFormat::I8 ||
-             surface.pixel_format == VideoCore::PixelFormat::A8 ||
-             surface.pixel_format == VideoCore::PixelFormat::IA4 ||
-             surface.pixel_format == VideoCore::PixelFormat::I4 ||
-             surface.pixel_format == VideoCore::PixelFormat::A4)) [[unlikely]] {
-            Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
-            bind(texture_index, null_surface.ImageView(), sampler.Handle());
+        // Report the size of the bound view for LOD. An averaged view below has
+        // native dimensions, so don't dirty the uniforms with the scaled size first.
+        const auto extent = surface.RealExtent();
+        const auto bind_host = [&](vk::ImageView view) {
+            set_size(extent.width, extent.height);
+            bind(texture_index, view, sampler.Handle());
+        };
+        const vk::ImageView surface_view = surface.FramebufferView();
+        vk::ImageView texture_view;
+        const auto experiments = Common::TraceMarkers::Experiments4();
+        if (((experiments & Common::TraceMarkers::SkipEtcTextures) &&
+             (fmt == Format::ETC1 || fmt == Format::ETC1A4)) ||
+            ((experiments & Common::TraceMarkers::SkipNarrowTextures) &&
+             (fmt == Format::IA8 || fmt == Format::RG8 || fmt == Format::I8 || fmt == Format::A8 ||
+              fmt == Format::IA4 || fmt == Format::I4 || fmt == Format::A4))) [[unlikely]] {
+            bind_host(res_cache.GetSurface(VideoCore::NULL_SURFACE_ID).ImageView());
             continue;
         }
         if (surface.keeps_etc_blocks) {
@@ -2180,12 +2212,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 (void)surface.ImageView();
                 vk::Image averaged_image{};
                 texture_view = runtime.AveragedSampleView(surface, averaged_image);
-                const Common::Vec4f averaged_size{static_cast<f32>(surface.width),
-                                                  static_cast<f32>(surface.height), 0.f, 0.f};
-                if (fs_data.tex_size[texture_index] != averaged_size) {
-                    fs_data.tex_size[texture_index] = averaged_size;
-                    fs_data_dirty = true;
-                }
+                set_size(surface.width, surface.height);
                 bind(texture_index, texture_view, sampler.Handle());
                 reads_image(averaged_image);
                 continue;
@@ -2201,7 +2228,6 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 // Ultimate copies the scene out of its target with such a draw, which reads
                 // the picture and none of the rows and columns beside it: 1.56 million pixels
                 // a frame at 7x). A filtered sample takes in the texel next to it as well.
-                using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
                 const VideoCore::DrawTexelBounds& bounds = *texel_bounds;
                 const f32 scale_x =
                     static_cast<f32>(surface.GetScaledWidth()) / static_cast<f32>(surface.width);
@@ -2233,12 +2259,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                              "from the framebuffer",
                              texture_index);
             own_pixel |= 1u << texture_index;
-            if (instance.IsNullDescriptorSupported()) {
-                bind(texture_index, vk::ImageView{}, sampler.Handle());
-            } else {
-                Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
-                bind(texture_index, null_surface.ImageView(), sampler.Handle());
-            }
+            bind_host(empty_view(false));
             continue;
         } else if (may_swap && surface.CanSwapForOverwrite()) {
             // The draw samples what it draws to and leaves nothing of it in the rectangle it
@@ -2256,7 +2277,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             reusable = false;
             texture_view = surface.CopyImageView();
         }
-        bind(texture_index, texture_view, sampler.Handle());
+        bind_host(texture_view);
         reads(surface);
     }
 
@@ -2389,13 +2410,17 @@ void RasterizerVulkan::FlushRegion(PAddr addr, u32 size) {
             Common::Hitches::NoteGpuCall(Common::Hitches::GpuCall::MemoryReadNewer);
         }
         res_cache.NoteCpuRead(addr, size);
-        res_cache.NoteReadbackForGame(addr, size);
         CITRA_FRAME_DUMP(
             "game reads {:08X}+{}: the GPU holds newer there {}, on its page {}", addr, size,
             res_cache.HoldsNewer(addr, size),
             res_cache.HoldsNewer(addr & ~Memory::CITRA_PAGE_MASK, Memory::CITRA_PAGE_SIZE));
     }
-    res_cache.FlushRegion(addr, size);
+    // A software blit can also flush on the decoder. Only the emulation
+    // thread may create exemptions in the guest memory access tables.
+    const bool game_read =
+        !reading_draw_data &&
+        Core::System::GetInstance().GetCoreLoopThreadId() == std::this_thread::get_id();
+    res_cache.FlushRegion(addr, size, game_read);
 }
 
 bool RasterizerVulkan::MayReadInPlace(PAddr addr, u32 size) {
@@ -2444,6 +2469,27 @@ void RasterizerVulkan::FlushAndInvalidateRegion(PAddr addr, u32 size) {
     res_cache.InvalidateRegion(addr, size);
 }
 
+#ifdef __ANDROID__
+bool RasterizerVulkan::FontInspectionDue(bool busy) {
+    return font_schedule.Due(font_scan_pending.load(std::memory_order_acquire) &&
+                                 UiHd::mode.load(std::memory_order_relaxed) == 7,
+                             busy, font_refresh.load(std::memory_order_relaxed));
+}
+
+void RasterizerVulkan::InspectFontTables() {
+    if (fonts && !fonts_disabled) {
+        try {
+            fonts->Inspect(memory);
+            font_scan_pending.store(fonts->NeedsInspection(), std::memory_order_relaxed);
+        } catch (const std::bad_alloc&) {
+            // Keep submitted images alive. A partial scan is never used again.
+            fonts_disabled = true;
+            font_scan_pending.store(false, std::memory_order_relaxed);
+        }
+    }
+}
+#endif
+
 void RasterizerVulkan::ClearAll(bool flush) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ClearAll");
     renderpass_cache.ResetForStateLoad();
@@ -2452,8 +2498,17 @@ void RasterizerVulkan::ClearAll(bool flush) {
     in_place_data.Reset();
 }
 
-void RasterizerVulkan::ResetHeuristics() {
+void RasterizerVulkan::ResetHeuristics([[maybe_unused]] bool preserve_fonts) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ResetHeuristics");
+#ifdef __ANDROID__
+    if (!preserve_fonts) {
+        fonts.reset();
+        fonts_disabled = false;
+        font_scan_pending.store(false, std::memory_order_relaxed);
+        font_schedule.Reset();
+        font_refresh.store(false, std::memory_order_relaxed);
+    }
+#endif
     if (depth_first) {
         depth_first->policy.Reset();
     }

@@ -157,7 +157,7 @@ struct StreamBuffer {
     void ReserveWatches(std::vector<Watch>& w,size_t n){w.resize(w.size()+n);}
     void Commit(u32);
     void Map(u32 size,u64 alignment) {
-        constexpr u64 stream_buffer_size=4096;
+        constexpr u64 stream_buffer_size=4096, wrapped=0;
         offset=(offset+alignment-1)/alignment*alignment;
 """
 code += section(stream, "    bool invalidate{false};","    return std::make_tuple")

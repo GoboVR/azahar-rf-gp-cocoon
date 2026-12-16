@@ -95,6 +95,8 @@ public:
         static constexpr u32 SCREEN_PIXELS = 240 * 320;
         /// Coordinate slack (in rows) when mapping texture V coordinates back to target rows.
         static constexpr f32 ROW_SLACK = 1.f / 32.f;
+        /// Cap the rotating display buffers and their snapshots in each cached look.
+        static constexpr std::size_t MAX_SHOWN_PLACES = 16;
         /// Number of recent two-frame analyses cached to cover double/triple buffer alternation.
         static constexpr std::size_t KEPT_LOOKS = 4;
         /// Maximum steps per frame eligible for caching in `kept_looks`.
@@ -164,6 +166,8 @@ public:
 
 private:
     struct KeptLook {
+        // TransferRows uses the displayed byte ranges, independent of their last_frame.
+        boost::container::static_vector<MemoryRange, Thresholds::MAX_SHOWN_PLACES> shown_ranges;
         std::vector<LivenessStep> before;
         std::vector<LivenessStep> after;
         u64 before_hash{};

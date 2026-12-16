@@ -277,21 +277,54 @@ int main(){
 """
 code += r"""
     struct System {
-        enum class Signal {None, Load, Save, Shutdown};
+        enum class Signal {None, Load, Save, Shutdown, Reset};
         enum class SaveStateStatus {NONE, LOADING, SAVING};
 
         std::mutex signal_mutex;
-        Signal current_signal=Signal::None;
+        Signal current_signal=Signal::None,after_save=Signal::None;
+        bool changing_title=false;
         u32 signal_param=0;
-        u64 expected_save_state=0;
+        u64 expected_save_state=0, state_generation=2;
         SaveStateStatus save_state_request_status=SaveStateStatus::NONE;
-        bool SendSignal(Signal signal, u32 param, u64 expected_state=0) {
 """
-code += core.split("bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state) {")[1].split("\n}")[0]
+signals = core[core.index("bool System::SendSignal("):core.index("bool System::HasPendingSave(")]
+code += signals.replace("bool System::", "bool ").replace(
+    "u64 expected_state, u64 generation", "u64 expected_state=0, u64 generation=0", 1)
 code += r"""
-        }
     } system;
     using Signal = System::Signal;
+    bool pause_emulation = false, state_requests_ready = false, stop_run = false;
+    std::mutex paused_mutex;
+    auto request = [&](Signal signal, u32 slot, u64 expected, u64 generation=2) {
+"""
+native = (src / "android/app/src/main/jni/native.cpp").read_text(encoding="utf8")
+assert native.index("system.SendSignal(Core::System::Signal::Load,") < native.index("state_requests_ready = true;")
+gate = native.split("static bool RequestState(", 1)[1].split("{", 1)[1].split("\n}", 1)[0]
+code += gate.replace("Core::System::GetInstance()", "system").replace("Core::System::Signal", "Signal")
+code += r"""
+    };
+    auto save = [&](u32 slot, u64 expected, u64 generation=2) {
+        return request(Signal::Save,slot,expected,generation);
+    };
+    assert(!request(Signal::Load,0,0));
+    assert(!save(0,0)); // Shader cache loading
+    assert(system.SendSignal(Signal::Load,0));
+    state_requests_ready = true;
+    assert(!save(0,0) && system.current_signal == Signal::Load);
+    system.current_signal = Signal::None;
+    pause_emulation = true;
+    assert(!request(Signal::Load,0,0));
+    assert(!save(0,0));
+    pause_emulation = false;
+    stop_run = true;
+    assert(!request(Signal::Load,0,0));
+    assert(!save(0,0));
+    stop_run = false;
+    assert(!save(0,0,1)); // Request queued for the previous game.
+    assert(!system.SendSignal(Signal::Load,0,0,1));
+    assert(save(0,0));
+    system.current_signal = Signal::None;
+    std::cout<<"Startup load reservation, paused and stopped save gates passed\n";
     assert(system.SendSignal(Signal::Load,1));
     assert(!system.SendSignal(Signal::Load,2) && system.signal_param==1);
     assert(!system.SendSignal(Signal::Save,2));
@@ -326,8 +359,8 @@ constexpr std::string_view g_scm_rev{"b36570a5ad88ab60a60714a3f1634e0df85a6371"}
 }
 namespace Core {
 """
-test += types[types.index("struct SaveStateInfo"):types.index("std::vector<SaveStateInfo> ListSaveStates")]
-test += savestate[savestate.index("#pragma pack(push"):savestate.index("void System::SaveState(u32 slot,")]
+test += types[types.index("struct SaveStateInfo"):types.index(";", types.index("std::vector<SaveStateInfo> ListSaveStates")) + 1] + "\n"
+test += savestate[savestate.index("#pragma pack(push"):savestate.index("static CSTHeader MakeStateHeader(")]
 test += r"""
 void CheckListing() {
     using namespace FileUtil;
@@ -335,6 +368,8 @@ void CheckListing() {
     probes=listings=0;
     for(int i=0;i<5000;++i)disk[std::to_string(i)+".00.cst"]={};
     assert(ListSaveStates(42,0,true).empty() && probes==36 && listings==0);
+    probes=0;
+    assert(ListSaveStates(42,0,true,true).empty() && probes==3 && listings==0);
     CSTHeader h{};
     h.filetype=header_magic_bytes;
     h.program_id=42;

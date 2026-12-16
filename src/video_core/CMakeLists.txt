@@ -137,6 +137,9 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     heuristics/late_readback_policy.h
     heuristics/pacing_policy.h
     heuristics/resolution_policy.h
+    heuristics/presentation_policy.h
+    heuristics/secondary_output_policy.h
+    heuristics/font_atlas_policy.h
     heuristics/scale_policy.h
     heuristics/subpixel_cull_policy.h
     liveness/column_use.h
@@ -231,6 +234,8 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_master_semaphore.h
         renderer_vulkan/vk_memory_util.cpp
         renderer_vulkan/vk_memory_util.h
+        renderer_vulkan/vk_font_atlas.cpp
+        renderer_vulkan/vk_font_atlas.h
         renderer_vulkan/vk_rasterizer.cpp
         renderer_vulkan/vk_rasterizer.h
         renderer_vulkan/vk_rasterizer_cache.cpp
@@ -242,6 +247,7 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_scheduler.h
         renderer_vulkan/vk_resource_pool.cpp
         renderer_vulkan/vk_resource_pool.h
+        renderer_vulkan/vk_resource_pool_policy.h
         renderer_vulkan/vk_image_memory.cpp
         renderer_vulkan/vk_image_memory.h
         renderer_vulkan/vk_instance.cpp

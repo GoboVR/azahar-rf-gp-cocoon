@@ -9,4 +9,6 @@
     <string name="state_slot_unavailable">槽位 %1$d · 无法读取（已保护）</string>
     <string name="state_slot_changed">槽位已变化、无法读取或存档版本不兼容。本次未覆盖原档，请重新打开菜单或选择其他槽位。</string>
     <string name="state_model_mismatch">即时存档与当前模拟机型不符。请切回保存时使用的旧 3DS 或新 3DS 模式，重启游戏后再读档。</string>
+    <string name="state_resume_first">请先恢复游戏，再进行即时存读档。</string>
+    <string name="state_slot_incompatible">槽位 %1$d · 版本不兼容（已保护）</string>
 </resources>

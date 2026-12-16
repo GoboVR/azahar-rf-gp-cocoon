@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/android_session.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -569,14 +570,13 @@ void PollReapplyRequest() {
     last_request = request;
     if (request > 0) {
         LOG_INFO(Frontend, "Applying the settings anew on request");
-        std::thread([] { Core::System::GetInstance().ApplySettings(); }).detach();
+        AndroidSession::RequestSettingsUpdate();
     }
 }
 
 /// Reads the settings files and applies them when `debug.azahar.reload_settings` changes, as the
 /// app does after a setting was changed in its settings screen while a game runs
-/// (NativeLibrary.reloadSettings): the files first, then the same applying, off the emulation
-/// thread.
+/// (NativeLibrary.reloadSettings). Only file parsing runs on this background thread.
 void PollReloadSettingsRequest() {
     static int last_request = 0;
     char value[PROP_VALUE_MAX]{};
@@ -589,10 +589,8 @@ void PollReloadSettingsRequest() {
     if (request > 0) {
         LOG_INFO(Frontend, "Reading the settings files and applying them on request");
         std::thread([] {
-            auto& system = Core::System::GetInstance();
-            Config config(Core::running_title_id.load());
-            system.ApplySettings();
-            LOG_INFO(Frontend, "Settings files read and applied");
+            AndroidSession::ReloadSettings();
+            LOG_INFO(Frontend, "Settings files read and queued");
         }).detach();
     }
 }
@@ -620,13 +618,7 @@ void PollLayoutRequest() {
     LOG_INFO(Frontend, "Switching the screen layout from {} to {} on request",
              static_cast<u32>(current), static_cast<u32>(other));
     Settings::values.layout_option = std::exchange(other, current);
-    std::thread([] {
-        auto& system = Core::System::GetInstance();
-        system.ApplySettings();
-        if (system.IsPoweredOn()) {
-            system.GPU().Renderer().UpdateCurrentFramebufferLayout(false);
-        }
-    }).detach();
+    AndroidSession::RequestSettingsUpdate(true);
 }
 
 /// Does what a game's start of a capture does with a camera that gives a picture of the user's

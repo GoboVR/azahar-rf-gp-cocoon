@@ -7,11 +7,12 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <cstddef>
-#include <optional>
 #include <unordered_map>
+#include "common/gpu_fault.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
+#include "video_core/renderer_vulkan/vk_resource_pool_policy.h"
 
 namespace Vulkan {
 
@@ -19,47 +20,22 @@ ResourcePool::ResourcePool(MasterSemaphore* master_semaphore_, std::size_t grow_
     : master_semaphore{master_semaphore_}, grow_step{grow_step_} {}
 
 std::size_t ResourcePool::CommitResource() {
-    u64 gpu_tick = master_semaphore->KnownGpuTick();
-    const auto search = [this, gpu_tick](std::size_t begin,
-                                         std::size_t end) -> std::optional<std::size_t> {
-        for (std::size_t iterator = begin; iterator < end; ++iterator) {
-            if (gpu_tick >= ticks[iterator]) {
-                ticks[iterator] = master_semaphore->CurrentTick();
-                return iterator;
-            }
-        }
-        return std::nullopt;
-    };
-
-    // Try to find a free resource from the hinted position to the end.
-    auto found = search(hint_iterator, ticks.size());
-    if (!found) {
-        // Refresh semaphore to query updated results
-        master_semaphore->Refresh();
-        gpu_tick = master_semaphore->KnownGpuTick();
-        found = search(hint_iterator, ticks.size());
-    }
-    if (!found) {
-        // Search from beginning to the hinted position.
-        found = search(0, hint_iterator);
-        if (!found) {
-            // Both searches failed, the pool is full; handle it.
-            const std::size_t free_resource = ManageOverflow();
-
-            ticks[free_resource] = master_semaphore->CurrentTick();
-            found = free_resource;
-        }
-    }
-
-    // Free iterator is hinted to the resource after the one that's been commited.
-    hint_iterator = (*found + 1) % ticks.size();
-    return *found;
+    const auto ready = ResourcePoolPolicy::FindFree(
+        ticks, hint_iterator, master_semaphore->KnownGpuTick(), [this] {
+            master_semaphore->Refresh();
+            GpuFault::Check();
+            return master_semaphore->KnownGpuTick();
+        });
+    const std::size_t index = ready ? *ready : ManageOverflow();
+    ticks[index] = master_semaphore->CurrentTick();
+    hint_iterator = (index + 1) % ticks.size();
+    return index;
 }
 
 std::size_t ResourcePool::ManageOverflow() {
     const std::size_t old_capacity = ticks.size();
-    ticks.resize(old_capacity + grow_step);
     Allocate(old_capacity, old_capacity + grow_step);
+    ticks.resize(old_capacity + grow_step);
     return old_capacity;
 }
 
@@ -93,7 +69,10 @@ void CommandPool::Allocate(std::size_t begin, std::size_t end) {
     const vk::Device device = instance.GetDevice();
     const auto result =
         device.allocateCommandBuffers(&buffer_alloc_info, cmd_buffers.data() + begin);
-    ASSERT(result == vk::Result::eSuccess);
+    if (result != vk::Result::eSuccess) {
+        GpuFault::Driver("command buffer allocation", static_cast<int>(result));
+        throw GpuFault::Cancelled{};
+    }
 
     if (instance.HasDebuggingToolAttached()) {
         for (std::size_t i = begin; i < end; ++i) {
@@ -149,32 +128,32 @@ void DescriptorHeap::Allocate(std::size_t begin, std::size_t end) {
     std::array<vk::DescriptorSetLayout, DESCRIPTOR_SET_BATCH> layouts;
     layouts.fill(*descriptor_set_layout);
 
-    u32 current_pool = 0;
     vk::DescriptorSetAllocateInfo alloc_info = {
-        .descriptorPool = *pools[current_pool],
         .descriptorSetCount = DESCRIPTOR_SET_BATCH,
         .pSetLayouts = layouts.data(),
     };
 
-    // Attempt to allocate the descriptor set batch. If the pool has run out of space, use a new
-    // one.
-    while (true) {
-        const auto result =
-            device.allocateDescriptorSets(&alloc_info, descriptor_sets.data() + begin);
-        if (result == vk::Result::eSuccess) {
-            break;
+    using Allocation = ResourcePoolPolicy::Allocation;
+    vk::Result result{};
+    const bool allocated = ResourcePoolPolicy::AllocateBatch(pools.size(), [&](std::size_t i) {
+        if (i == pools.size()) {
+            AppendDescriptorPool();
         }
-        // eErrorFragmentedPool: pool has space but is too fragmented to allocate.
-        // MoltenVK on iOS/tvOS returns this more frequently than native Vulkan drivers.
+        alloc_info.descriptorPool = *pools[i];
+        result = device.allocateDescriptorSets(&alloc_info, descriptor_sets.data() + begin);
+        if (result == vk::Result::eSuccess) {
+            return Allocation::Success;
+        }
+        // Fragmentation can also require switching pools on MoltenVK.
         if (result == vk::Result::eErrorOutOfPoolMemory ||
             result == vk::Result::eErrorFragmentedPool) {
-            current_pool++;
-            if (current_pool == pools.size()) {
-                LOG_INFO(Render_Vulkan, "Run out of pools, creating new one!");
-                AppendDescriptorPool();
-            }
-            alloc_info.descriptorPool = *pools[current_pool];
+            return Allocation::Exhausted;
         }
+        return Allocation::Failed;
+    });
+    if (!allocated) {
+        GpuFault::Driver("descriptor set allocation", static_cast<int>(result));
+        throw GpuFault::Cancelled{};
     }
 }
 
@@ -190,8 +169,7 @@ void DescriptorHeap::AppendDescriptorPool() {
         .poolSizeCount = static_cast<u32>(pool_sizes.size()),
         .pPoolSizes = pool_sizes.data(),
     };
-    auto& pool = pools.emplace_back();
-    pool = device.createDescriptorPoolUnique(pool_info);
+    pools.push_back(device.createDescriptorPoolUnique(pool_info));
 }
 
 } // namespace Vulkan

@@ -233,7 +233,7 @@ bool ListHandover::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes
                 }
             }
             // (More than a frame draws into: the rest are not told)
-            if (targets->size() < 32) {
+            if (targets->size() < MAX_TARGETS) {
                 targets->emplace_back(addr, span);
             }
         };

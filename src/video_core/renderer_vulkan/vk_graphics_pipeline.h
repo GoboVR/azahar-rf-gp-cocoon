@@ -419,14 +419,17 @@ private:
     std::unordered_map<u64, std::unique_ptr<PipelinePart>> parts;
 };
 
+using PipelineCompletion = std::atomic<std::chrono::steady_clock::time_point>;
+
 class GraphicsPipeline : public Common::AsyncHandle {
 public:
     /// With `parts` the pipeline is put together from parts shared with other pipelines
     explicit GraphicsPipeline(const Instance& instance, RenderManager& renderpass_cache,
-                              const PipelineInfo& info, vk::PipelineCache pipeline_cache,
+                              const PipelineInfo& info, const vk::UniquePipelineCache& pipeline_cache,
                               vk::PipelineLayout layout, std::array<Shader*, 3> stages,
                               Common::ThreadWorker* worker, PipelineParts* parts = nullptr,
-                              Common::ThreadWorker* urgent_worker = nullptr);
+                              Common::ThreadWorker* urgent_worker = nullptr,
+                              PipelineCompletion* completed = nullptr);
     ~GraphicsPipeline();
 
     /// `for_draw` is false when the pipeline is built ahead of any draw, from the disk cache
@@ -459,6 +462,7 @@ private:
     /// draws that can go without on their lists
     Common::ThreadWorker* urgent_worker;
     PipelineParts* parts;
+    PipelineCompletion* completed;
 
     vk::UniquePipeline pipeline;
     /// Built in one piece after `pipeline` was put together from parts. That one stays, as
@@ -467,7 +471,8 @@ private:
     /// The one to draw with
     std::atomic<VkPipeline> current{};
     vk::PipelineLayout pipeline_layout;
-    vk::PipelineCache pipeline_cache;
+    // A retained title may be selected again after the driver cache has been replaced.
+    const vk::UniquePipelineCache& pipeline_cache;
 
     PipelineInfo info;
     std::array<Shader*, 3> stages;

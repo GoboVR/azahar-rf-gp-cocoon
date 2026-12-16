@@ -168,13 +168,21 @@ public:
 
     enum class Signal : u32 { None, Shutdown, Reset, Save, Load };
 
-    bool SendSignal(Signal signal, u32 param = 0, u64 expected_state = 0);
+    bool SendSignal(Signal signal, u32 param = 0, u64 expected_state = 0,
+                    u64 generation = 0);
+
+    u64 StateGeneration() {
+        std::scoped_lock lock{signal_mutex};
+        return changing_title ? 0 : state_generation;
+    }
 
     /// Request reset of the system
     void RequestReset(const std::string& chainload = "", std::optional<u8> mem_mode = {}) {
-        m_chainloadpath = chainload;
-        m_mem_mode = mem_mode;
-        SendSignal(Signal::Reset);
+        std::scoped_lock lock{signal_mutex};
+        if (SendSignalLocked(Signal::Reset, 0, 0, 0)) {
+            m_chainloadpath = chainload;
+            m_mem_mode = mem_mode;
+        }
     }
 
     /// Request shutdown of the system
@@ -182,15 +190,22 @@ public:
         SendSignal(Signal::Shutdown);
     }
 
+    // Synchronous boundaries on the loading thread. No callbacks in the frame loop.
+    enum class LoadStage { Cpu, Services, Renderer, Application };
+    using LoadProgress = std::function<void(LoadStage)>;
+
     /**
      * Load an executable application.
      * @param emu_window Reference to the host-system window used for video output and keyboard
      *                   input.
      * @param filepath String path to the executable application to load on the host file system.
+     * @param progress Optional frontend checkpoints for this load only.
      * @returns ResultStatus code, indicating if the operation succeeded.
      */
     [[nodiscard]] ResultStatus Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
-                                    Frontend::EmuWindow* secondary_window = {});
+                                    Frontend::EmuWindow* secondary_window = {},
+                                    const LoadProgress& progress = {},
+                                    std::optional<u8> reboot_mode = {});
 
     /**
      * Indicates if the emulated system is powered on (all subsystems initialized and able to run an
@@ -204,7 +219,13 @@ public:
     /// Prepare the core emulation for a reschedule
     void PrepareReschedule();
 
+    void PublishFrameTime(std::chrono::microseconds time);
     [[nodiscard]] PerfStats::Results GetAndResetPerfStats();
+    [[nodiscard]] bool HasPendingSave();
+    // Emulation thread only, describes the most recent RunLoop result.
+    bool SaveFailed() const {
+        return save_failed;
+    }
 
     void ReportArticTraffic(u32 bytes) {
         if (perf_stats) {
@@ -403,9 +424,8 @@ public:
         mic_permission_func = permission_func;
     }
 
-    /// Fires the callback when System::Init() is called. Called with
-    /// true when initialization starts, and with false once its done.
-    void RegisterOnInitCallback(const std::function<void(bool)>& init_callback) {
+    enum class WindowPhase { Detach, BeforeRenderer, Ready };
+    void RegisterOnInitCallback(const std::function<void(WindowPhase)>& init_callback) {
         on_init_callback = init_callback;
     }
 
@@ -515,7 +535,8 @@ private:
      */
     [[nodiscard]] ResultStatus Init(Frontend::EmuWindow& emu_window,
                                     Frontend::EmuWindow* secondary_window,
-                                    Kernel::MemoryMode memory_mode, u32 num_cores);
+                                    Kernel::MemoryMode memory_mode, u32 num_cores,
+                                    const LoadProgress& progress = {});
 
     /// Reschedule the core emulation
     void Reschedule();
@@ -609,6 +630,7 @@ private:
     std::atomic_bool is_powered_on{};
 
     SaveStateStatus save_state_status = SaveStateStatus::NONE;
+    bool save_failed{};
     SaveStateStatus save_state_request_status = SaveStateStatus::NONE;
     u32 save_state_slot = 0;
     // Only the accepted save request owns this until finish_request releases it.
@@ -625,14 +647,26 @@ private:
     std::optional<u8> m_mem_mode;
     u64 title_id;
 
+    // Only the emulation thread may walk Timing's timer list.
+    std::mutex perf_mutex;
+    std::optional<std::chrono::microseconds> published_time;
+    void StartPerfInterval();
+
+    bool SendSignalLocked(Signal signal, u32 param, u64 expected_state, u64 generation);
     std::mutex signal_mutex;
-    Signal current_signal;
+    u64 state_generation{};
+    Signal current_signal{};
     u32 signal_param;
 
     std::function<bool()> mic_permission_func;
     bool mic_permission_granted = false;
 
-    std::function<void(bool)> on_init_callback;
+    // Lifecycle requests are protected by signal_mutex, including the gap
+    // between taking a reset signal and publishing the new title.
+    bool changing_title{};
+    Signal after_save{Signal::None};
+
+    std::function<void(WindowPhase)> on_init_callback;
 
     boost::optional<Service::APT::DeliverArg> restore_deliver_arg;
     boost::optional<Service::APT::SysMenuArg> restore_sys_menu_arg;

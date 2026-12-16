@@ -125,12 +125,6 @@ void TwinPassRule::OnGameAccess(PAddr from, PAddr to, bool write) {
 void TwinPassRule::OnSettle() {
     MeasureApart();
     CarryOutCopy("what the GPU drew is written out");
-    // Surfaces are made anew after this: the copy is looked at afresh
-    kept = {};
-    keep_frames = 0;
-    rows_read = 0;
-    rows_stale = 0;
-    rows_held = 0;
 }
 
 void TwinPassRule::CopyRows(u64 rows) {

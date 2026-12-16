@@ -230,10 +230,12 @@ public:
     explicit CIAFile(Core::System& system_, Service::FS::MediaType media_type,
                      bool from_cdn = false);
     ~CIAFile();
-    void StageInstall(InstallTransaction& batch, bool local_game, bool replacing) {
+    void StageInstall(InstallTransaction& batch, bool local_game, bool replacing,
+                      bool recovered_length = false) {
         transaction = &batch;
         plus_game = local_game && !from_cdn;
-        read_back = plus_game && replacing;
+        read_back = plus_game && (replacing || recovered_length);
+        check_content_hash = plus_game && recovered_length;
     }
     const char* VerificationFailure() const { return verification_failure; }
     bool CheckStagedFiles(const FileSys::CIAContainer& expected,
@@ -318,7 +320,7 @@ private:
     bool is_done = false;
     InstallTransaction* transaction = nullptr;
     bool is_closed = false;
-    bool check_replacement = false;
+    bool check_content_hash = false;
     bool plus_game = false;
     bool read_back = false;
     const char* verification_failure = "integrity";

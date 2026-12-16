@@ -58,13 +58,14 @@ import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.EmulationNavigationDirections
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.utils.CrashLogs
+import org.citra.citra_emu.utils.DriverSwitchGate
 import org.citra.citra_emu.utils.SessionExit
 import org.citra.citra_emu.utils.EmulationSession
 import org.citra.citra_emu.R
@@ -127,7 +128,6 @@ class EmulationFragment :
     private val onShutdown = Runnable { emulationState.stop() }
 
     // Only used if a game is passed through intent on google play variant
-    private var gameFd: Int? = null
 
     private var pendingStartupLoadNotice: Boolean = false
     private var bezel: org.citra.citra_emu.overlay.GameBezel? = null
@@ -176,17 +176,22 @@ class EmulationFragment :
         game = resolvedGame
 
         // A cached fd:// path points at a descriptor the activity already closed, so open a live one
+        var gameFd: ParcelFileDescriptor? = null
         var launchPath = game.path
         if (launchPath.startsWith("fd://")) {
             val uri = GameHelper.getLaunchUri(requireActivity().intent)
-            gameFd = uri?.let {
-                requireContext().contentResolver.openFileDescriptor(it, "r")?.detachFd()
+            gameFd = try {
+                uri?.let { requireContext().contentResolver.openFileDescriptor(it, "r") }
+            } catch (_: java.io.IOException) {
+                null
+            } catch (_: SecurityException) {
+                null
             }
             if (gameFd == null) {
                 abortLaunch()
                 return
             }
-            launchPath = "fd://$gameFd"
+            launchPath = "fd://${gameFd.fd}"
         }
 
         val insertedCartridge = preferences.getString("insertedCartridge", "")
@@ -204,7 +209,7 @@ class EmulationFragment :
         }
         pendingStartupLoadNotice = initialLoadStateSlot >= 0
         emulationState = EmulationState(
-            launchPath, game.titleId, initialLoadStateSlot, emulationActivity.sessionForGame()
+            launchPath, game.titleId, initialLoadStateSlot, emulationActivity.sessionForGame(), gameFd
         )
         screenAdjustmentUtil =
             ScreenAdjustmentUtil(
@@ -501,6 +506,20 @@ class EmulationFragment :
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     if (!emulationViewModel.emulationStarted.value) {
+                        if (!::emulationState.isInitialized || !emulationState.ownsLaunch()) return
+                        val host = requireActivity()
+                        MaterialAlertDialogBuilder(host)
+                            .setTitle(R.string.emulation_close_game)
+                            .setMessage(R.string.emulation_close_game_message)
+                            .setPositiveButton(android.R.string.ok) { _, _ ->
+                                // Do not cancel a replacement session or a re-created activity.
+                                if (activity === host && emulationState.ownsLaunch()) {
+                                    emulationState.stop()
+                                    host.finish()
+                                }
+                            }
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show()
                         return
                     }
 
@@ -516,57 +535,36 @@ class EmulationFragment :
         GameIconUtils.loadGameIcon(requireActivity(), game, binding.loadingImage)
         binding.loadingTitle.text = game.title
 
-        viewLifecycleOwner.lifecycleScope.apply {
-            launch {
-                repeatOnLifecycle(Lifecycle.State.CREATED) {
-                    emulationViewModel.shaderProgress.collectLatest {
-                        if (it > 0 && it != emulationViewModel.totalShaders.value) {
-                            binding.loadingProgressIndicator.isIndeterminate = false
-                            binding.loadingProgressText.visibility = View.VISIBLE
-                            binding.loadingProgressText.text = String.format(
-                                "%d/%d",
-                                emulationViewModel.shaderProgress.value,
-                                emulationViewModel.totalShaders.value
-                            )
-
-                            if (it < binding.loadingProgressIndicator.max) {
-                                binding.loadingProgressIndicator.progress = it
-                            }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.CREATED) {
+                launch {
+                    emulationViewModel.shaderProgress.collect { (message, current, total) ->
+                        val indicator = binding.loadingProgressIndicator
+                        val counting = current > 0 && current < total
+                        indicator.isIndeterminate = !counting
+                        binding.loadingProgressText.visibility =
+                            if (counting) View.VISIBLE else View.GONE
+                        if (counting) {
+                            indicator.max = total
+                            indicator.progress = current
+                            binding.loadingProgressText.text = String.format("%d/%d", current, total)
                         }
-
-                        if (it == emulationViewModel.totalShaders.value) {
-                            binding.loadingText.setText(R.string.loading)
-                            binding.loadingProgressIndicator.isIndeterminate = true
-                            binding.loadingProgressText.visibility = View.GONE
+                        val label = if (message.isEmpty() || current == total) {
+                            getString(R.string.loading)
+                        } else {
+                            message
                         }
+                        if (binding.loadingText.text != label) binding.loadingText.text = label
                     }
                 }
-            }
-            launch {
-                repeatOnLifecycle(Lifecycle.State.CREATED) {
-                    emulationViewModel.totalShaders.collectLatest {
-                        binding.loadingProgressIndicator.max = it
-                    }
-                }
-            }
-            launch {
-                repeatOnLifecycle(Lifecycle.State.CREATED) {
-                    emulationViewModel.shaderMessage.collectLatest {
-                        if (it != "") {
-                            binding.loadingText.text = it
-                        }
-                    }
-                }
-            }
-            launch {
-                repeatOnLifecycle(Lifecycle.State.CREATED) {
-                    emulationViewModel.emulationStarted.collectLatest { started ->
+                launch {
+                    emulationViewModel.emulationStarted.collect { started ->
                         if (started) {
                             bezel?.refresh()
                             ViewUtils.hideView(binding.loadingIndicator)
                             ViewUtils.showView(binding.surfaceInputOverlay)
                             binding.inGameMenu.menu.findItem(R.id.menu_emulation_savestates)
-                                .setVisible(NativeLibrary.getSavestateInfo() != null)
+                                .setVisible(NativeLibrary.getRunningTitleId() != 0L)
                             binding.inGameMenu.menu.findItem(
                                 R.id.menu_application_settings
                             ).isVisible =
@@ -652,10 +650,7 @@ class EmulationFragment :
         }
         EmulationLifecycleUtil.removeHook(onPause)
         EmulationLifecycleUtil.removeHook(onShutdown)
-        if (gameFd != null) {
-            ParcelFileDescriptor.adoptFd(gameFd!!).close()
-            gameFd = null
-        }
+        if (::emulationState.isInitialized) emulationState.closeUnclaimedFile()
         super.onDestroy()
     }
 
@@ -709,7 +704,25 @@ class EmulationFragment :
     }
 
     private fun showStateSubmenu(isSaving: Boolean) {
-        val states = NativeLibrary.getSavestateInfo() ?: run {
+        if (emulationState.isPaused) {
+            Toast.makeText(context, R.string.state_resume_first, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val generation = NativeLibrary.getStateGeneration()
+        if (generation == 0L) return
+        val title = NativeLibrary.getRunningTitleId()
+        viewLifecycleOwner.lifecycleScope.launch {
+            val states = withContext(Dispatchers.IO) { NativeLibrary.getSavestateInfo() }
+            if (!isResumed || !isDrawerOpen() || title != NativeLibrary.getRunningTitleId()) return@launch
+            if (generation != NativeLibrary.getStateGeneration()) return@launch
+            showStateSlots(isSaving, states, generation)
+        }
+    }
+
+    private fun showStateSlots(
+        isSaving: Boolean, states: Array<NativeLibrary.SaveStateInfo>?, generation: Long
+    ) {
+        if (states == null) {
             Toast.makeText(context, R.string.state_busy, Toast.LENGTH_SHORT).show()
             return
         }
@@ -726,7 +739,9 @@ class EmulationFragment :
         }
         for (request in requests) {
             val state = bySlot[request]
-            val text = if (state?.unavailable == true) {
+            val text = if (state?.buildMismatch == true) {
+                getString(R.string.state_slot_incompatible, state.baseSlot)
+            } else if (state?.unavailable == true) {
                 getString(R.string.state_slot_unavailable, state.baseSlot)
             } else if (state != null) {
                 state.label(requireContext())
@@ -738,8 +753,8 @@ class EmulationFragment :
             val enabled = if (isSaving) state == null || state.isReadable else state?.isReadable == true
             popupMenu.menu.add(text).setEnabled(enabled)
                 .setOnMenuItemClickListener {
-                    val accepted = if (isSaving) NativeLibrary.saveState(request, state?.token ?: 1L)
-                        else NativeLibrary.loadState(request)
+                    val accepted = if (isSaving) NativeLibrary.saveState(request, state?.token ?: 1L, generation)
+                        else NativeLibrary.loadState(request, generation)
                     if (accepted && !isSaving) {
                         scheduleBundledModNoticeCheck()
                         binding.drawerLayout.close()
@@ -1888,15 +1903,19 @@ class EmulationFragment :
         private val gamePath: String,
         private val titleId: Long,
         private var startupLoadStateSlot: Int,
-        private val owner: EmulationSession
+        private val owner: EmulationSession,
+        private var gameFd: ParcelFileDescriptor?
     ) {
-        private var state: State
-        private var surface: Surface? = null
-
-        init {
-            // Starting state is stopped.
-            state = State.STOPPED
+        @Synchronized
+        fun closeUnclaimedFile() {
+            gameFd?.close()
+            gameFd = null
         }
+
+        fun ownsLaunch() = owner.active
+
+        private var state = State.STOPPED
+        private var surface: Surface? = null
 
         @get:Synchronized
         val isStopped: Boolean
@@ -2027,29 +2046,15 @@ class EmulationFragment :
                     val slotToLoad = startupLoadStateSlot
                     startupLoadStateSlot = -1
                     val launch = owner.id
+                    // Transfer the fd to the worker. Closing the Activity during
+                    // Load must not recycle a descriptor the loader may still dup.
+                    val launchFile = gameFd
+                    gameFd = null
                     Thread({
-                        Log.debug("[EmulationFragment] Starting emulation thread.")
-                        // The worker shares this read lock, so a launch can still interrupt staging.
-                        val directory = CiaQueue.directoryLock.readLock()
-                        directory.lock()
                         try {
-                            // Serialize the marker too. A replacement game must not overwrite
-                            // the old marker until native shutdown and its log snapshot finish.
-                            synchronized(sessionLock) {
-                                if (!owner.active) return@synchronized
-                                val session = CrashLogs.begin(titleId)
-                                val result = NativeLibrary.run(gamePath, launch, slotToLoad)
-                                val exit = SessionExit(result, NativeLibrary.CoreError.ShutdownRequested.value)
-                                CrashLogs.finish(session, exit.diagnostic)
-                                if (exit.activityResult != 0) {
-                                    Handler(Looper.getMainLooper()).post {
-                                        owner.queueExit(exit.activityResult)
-                                        NativeLibrary.deliverSessionEvents(owner)
-                                    }
-                                }
-                            }
+                            runWorker(launch, slotToLoad)
                         } finally {
-                            directory.unlock()
+                            launchFile?.close()
                         }
                     }, "NativeEmulation").start()
                 }
@@ -2066,6 +2071,40 @@ class EmulationFragment :
                 }
             }
             state = State.RUNNING
+        }
+
+        private fun runWorker(launch: Long, slotToLoad: Int) {
+            Log.debug("[EmulationFragment] Starting emulation thread.")
+            DriverSwitchGate.awaitReady()
+            if (!owner.active) return
+            // The worker shares this read lock, so a launch can still interrupt staging.
+            val directory = CiaQueue.directoryLock.readLock()
+            directory.lock()
+            try {
+                // Serialize the marker too. A replacement game must not overwrite
+                // the old marker until native shutdown and its log snapshot finish.
+                synchronized(sessionLock) {
+                    if (!owner.active) return@synchronized
+                    val session = CrashLogs.begin(titleId)
+                    val result = NativeLibrary.run(gamePath, launch, slotToLoad)
+                    val exit = SessionExit(result, NativeLibrary.CoreError.ShutdownRequested.value)
+                    if (exit.saveFailed) {
+                        Handler(Looper.getMainLooper()).post {
+                            Toast.makeText(CitraApplication.appContext, R.string.gp_save_failed_exit,
+                                Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    CrashLogs.finish(session, exit.diagnostic)
+                    if (exit.activityResult != 0) {
+                        Handler(Looper.getMainLooper()).post {
+                            owner.queueExit(exit.activityResult)
+                            NativeLibrary.deliverSessionEvents(owner)
+                        }
+                    }
+                }
+            } finally {
+                directory.unlock()
+            }
         }
 
         private enum class State {

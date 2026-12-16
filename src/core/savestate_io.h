@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <limits>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -19,6 +19,9 @@ namespace Core::StateIO {
 // Protect the short rename sequence against a concurrent Android slot listing.
 inline std::mutex slot_mutex;
 
+inline constexpr std::size_t BlockSize = 128 * 1024;
+inline constexpr std::array<u8, 4> ZstdMagic{0x28, 0xb5, 0x2f, 0xfd};
+
 // Both directions must accept the same upper bound.
 inline void CheckStateSize(std::size_t size) {
     if (!size || size > 1024ULL * 1024 * 1024) {
@@ -29,37 +32,38 @@ inline void CheckStateSize(std::size_t size) {
 inline auto Reader(FileUtil::IOFile& file) {
     return [&file](u8* dst, std::size_t len) -> std::size_t {
         const auto n = file.ReadBytes(dst, len);
-        return file.IsGood() && n <= len ? n : std::numeric_limits<std::size_t>::max();
+        if (!file.IsGood() || n > len) {
+            throw std::runtime_error("I/O error reading ZSTD stream");
+        }
+        return n;
     };
 }
 
 // Validate before touching guest state. Reuse small compressed payloads instead of
 // fetching them twice. Larger files retain the bounded-memory streaming path.
 inline std::vector<u8> Preflight(FileUtil::IOFile& file, std::size_t offset) {
-    constexpr std::array<u8, 4> magic{0x28, 0xb5, 0x2f, 0xfd};
     constexpr std::size_t cache_limit = 8 * 1024 * 1024;
     const auto size = file.GetSize();
-    if (size <= offset + magic.size() || file.Tell() != offset) {
+    if (size <= offset || size - offset <= ZstdMagic.size() || file.Tell() != offset) {
         throw std::runtime_error("Missing or invalid savestate payload");
     }
+    const auto payload_size = size - offset;
+    const bool cache_payload = payload_size <= cache_limit;
     std::vector<u8> cached;
-    if (size - offset <= cache_limit) {
-        cached.reserve(static_cast<std::size_t>(size - offset));
+    if (cache_payload) {
+        cached.reserve(static_cast<std::size_t>(payload_size));
     }
     bool first = true;
-    Common::Compression::ZstdIStreamBuf input{[&](u8* dst, std::size_t len) {
-        const auto n = Reader(file)(dst, len);
-        if (n > len) {
-            return n;
-        }
+    Common::Compression::ZstdIStreamBuf input{[&, read = Reader(file)](u8* dst, std::size_t len) {
+        const auto n = read(dst, len);
         if (first) {
-            if (n < magic.size() || !std::equal(magic.begin(), magic.end(), dst)) {
+            if (n < ZstdMagic.size() || !std::equal(ZstdMagic.begin(), ZstdMagic.end(), dst)) {
                 throw std::runtime_error("Missing or invalid savestate payload");
             }
             first = false;
         }
-        if (size - offset <= cache_limit) {
-            if (n > size - offset - cached.size()) {
+        if (cache_payload) {
+            if (n > payload_size - cached.size()) {
                 throw std::runtime_error("Savestate changed during read");
             }
             cached.insert(cached.end(), dst, dst + n);
@@ -67,9 +71,9 @@ inline std::vector<u8> Preflight(FileUtil::IOFile& file, std::size_t offset) {
         return n;
     }};
     input.RequireSingleFrame();
-    std::vector<char> scratch(128 * 1024);
+    auto scratch = std::make_unique_for_overwrite<char[]>(BlockSize);
     std::size_t total = 0;
-    while (const auto n = input.sgetn(scratch.data(), scratch.size())) {
+    while (const auto n = input.sgetn(scratch.get(), BlockSize)) {
         total += n;
         CheckStateSize(total);
     }
@@ -93,12 +97,12 @@ inline bool Matches(const std::string& path, std::span<const u8> header, std::sp
     if (!file || file.GetSize() != header.size() + data.size()) {
         return false;
     }
-    std::vector<u8> block(128 * 1024);
+    auto block = std::make_unique_for_overwrite<u8[]>(BlockSize);
     for (auto bytes : {header, data}) {
         while (!bytes.empty()) {
-            const auto n = std::min(block.size(), bytes.size());
-            if (file.ReadBytes(block.data(), n) != n || !file.IsGood() ||
-                std::memcmp(block.data(), bytes.data(), n) != 0) {
+            const auto n = std::min(BlockSize, bytes.size());
+            if (file.ReadBytes(block.get(), n) != n || !file.IsGood() ||
+                std::memcmp(block.get(), bytes.data(), n) != 0) {
                 return false;
             }
             bytes = bytes.subspan(n);

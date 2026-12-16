@@ -58,6 +58,10 @@ class FS_USER final : public ServiceFramework<FS_USER, ClientSlot> {
 public:
     explicit FS_USER(Core::System& system);
     ~FS_USER() {
+        DrainRequests();
+    }
+
+    void DrainRequests() {
         fs_async_worker.WaitForRequests();
     }
 

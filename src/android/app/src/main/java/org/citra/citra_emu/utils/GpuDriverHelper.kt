@@ -9,17 +9,15 @@ import android.os.Build
 import androidx.documentfile.provider.DocumentFile
 import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.lang.IllegalStateException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 import org.citra.citra_emu.BuildConfig
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
-import org.citra.citra_emu.utils.FileUtil.asDocumentFile
+import org.citra.citra_emu.R
 import org.citra.citra_emu.utils.FileUtil.inputStream
 
 object GpuDriverHelper {
@@ -40,7 +38,24 @@ object GpuDriverHelper {
     val SYSTEM_DRIVER: Uri = Uri.EMPTY
     val BUILT_IN_DRIVER: Uri = Uri.parse("driver:built-in")
 
-    private var isBuiltInDriverUsed = false
+    private const val CUSTOM_TRIAL = "custom_driver_trial"
+    private const val CUSTOM_SOURCE = ".gp-source"
+
+    private fun sourceId(uri: Uri): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(uri.toString().toByteArray()).joinToString("") { "%02x".format(it) }
+
+    private data class Active(
+        val requested: GpuDriverMetadata?,
+        val builtIn: Boolean,
+        val result: DriverTrial.Result,
+        val source: String? = null
+    ) {
+        val actual = requested?.takeIf { result.loader == DriverTrial.REQUESTED }
+            ?: GpuDriverMetadata()
+    }
+
+    @Volatile
+    private var active = Active(null, false, DriverTrial.Result(DriverTrial.UNAVAILABLE))
     private var fileRedirectionPath: String? = null
     var driverInstallationPath: String? = null
     private var hookLibPath: String? = null
@@ -51,15 +66,20 @@ object GpuDriverHelper {
             val root = DocumentFile.fromTreeUri(
                 CitraApplication.appContext,
                 Uri.parse(DirectoryInitialization.userPath)
-            )!!
+            ) ?: throw IOException("Missing driver storage")
             var driverDirectory = root.findFile("gpu_drivers")
             if (driverDirectory == null) {
                 driverDirectory = FileUtil.createDir(root.uri.toString(), "gpu_drivers")
             }
-            return driverDirectory!!
+            return driverDirectory ?: throw IOException("Cannot access GPU driver directory")
         }
 
-    fun initializeDriverParameters() {
+    private fun selection() = DriverSelection(File(driverInstallationPath!!)) {
+        Log.error("[GP-Driver] $it")
+    }
+
+    @Synchronized
+    fun initializeDriverParameters(retry: Boolean = false) {
         try {
             // Initialize the file redirection directory.
             fileRedirectionPath =
@@ -72,7 +92,16 @@ object GpuDriverHelper {
             throw RuntimeException(e)
         }
 
-        // Initialize directories.
+        // Recover a process exit between moving the old selection and committing the new one.
+        if (!selection().recover()) {
+            Log.error("[GP-Driver] Cannot recover previous GPU driver")
+            hookLibPath = CitraApplication.appContext.applicationInfo.nativeLibraryDir + "/"
+            val loader = NativeLibrary.initializeGpuDriver(
+                hookLibPath, driverInstallationPath, null, fileRedirectionPath, false, false
+            )
+            active = Active(null, false, DriverTrial.Result(loader, DriverTrial.Issue.STORAGE))
+            return
+        }
         initializeDirectories()
 
         // Profiling builds take a driver package left for them, so that driver builds can be
@@ -84,66 +113,64 @@ object GpuDriverHelper {
         // Initialize hook libraries directory.
         hookLibPath = CitraApplication.appContext.applicationInfo.nativeLibraryDir + "/"
 
-        // Initialize GPU driver: the one that was installed, the one the app comes with, or the
-        // system's.
-        isBuiltInDriverUsed = initializeBuiltInDriver()
-        if (!isBuiltInDriverUsed) {
-            NativeLibrary.initializeGpuDriver(
-                hookLibPath,
-                driverInstallationPath,
-                customDriverData.libraryName,
-                fileRedirectionPath,
-                false
+        val installation = File(driverInstallationPath!!)
+        val custom = File(installation, META_JSON_FILENAME).isFile
+        val useSystem = File(installation, SYSTEM_DRIVER_FILENAME).exists()
+        val builtIn = !useSystem && !custom
+        val driver = when {
+            useSystem -> null
+            custom -> customDriverData
+            else -> builtInDriverData
+        }
+        val directory = if (builtIn) hookLibPath!! else driverInstallationPath!!
+        fun system() = NativeLibrary.initializeGpuDriver(
+            hookLibPath, driverInstallationPath, null, fileRedirectionPath, false, false
+        )
+        val result = if (driver == null) {
+            DriverTrial.Result(system())
+        } else if (!isValidPackage(driver, File(directory))) {
+            DriverTrial.Result(system(), DriverTrial.Issue.INVALID)
+        } else {
+            val library = File(directory, driver.libraryName!!)
+            val record = File(
+                CitraApplication.appContext.filesDir,
+                if (builtIn) BUILT_IN_DRIVER_TRIAL_FILENAME else CUSTOM_TRIAL
             )
-        }
-    }
-
-    /**
-     * Uses the driver the app comes with, unless another was chosen or it does not work here. It
-     * has to show that it works once per build of the app and of the system, and the outcome is
-     * kept: a trial that is still noted as running when the app starts is one the app did not
-     * survive.
-     */
-    private fun initializeBuiltInDriver(): Boolean {
-        val driver = builtInDriverData ?: return false
-        if (customDriverData.name != null ||
-            File(driverInstallationPath + SYSTEM_DRIVER_FILENAME).exists()
-        ) {
-            return false
-        }
-
-        val build = "${BuildConfig.VERSION_CODE} ${Build.FINGERPRINT}"
-        val trial = File(CitraApplication.appContext.filesDir, BUILT_IN_DRIVER_TRIAL_FILENAME)
-        val outcome = try {
-            trial.readText()
-        } catch (_: IOException) {
-            ""
-        }
-        if (outcome == "fails $build" || outcome == "running $build") {
-            Log.warning("[GpuDriverHelper] ${driver.name} is not used, earlier trial: $outcome")
-            return false
-        }
-
-        val isProven = outcome == "works $build"
-        if (!isProven) {
-            // On the storage before the driver is touched, in case the device does not survive it
-            FileOutputStream(trial).use {
-                it.write("running $build".toByteArray())
-                it.fd.sync()
+            val build = "${BuildConfig.VERSION_CODE} ${Build.FINGERPRINT}"
+            val key = if (builtIn) build else {
+                "$build ${driver.version} ${library.name} ${library.length()} ${library.lastModified()}"
+            }
+            DriverTrial.load(record, key, retry, ::system) { probe ->
+                Log.info("[GP-Driver] candidate probe=$probe retry=$retry")
+                NativeLibrary.initializeGpuDriver(
+                    hookLibPath, directory, driver.libraryName, fileRedirectionPath, probe,
+                    builtIn || library.name.contains("freedreno", ignoreCase = true) ||
+                        driver.name.orEmpty().contains("Turnip", ignoreCase = true)
+                )
             }
         }
-        val works = NativeLibrary.initializeGpuDriver(
-            hookLibPath,
-            hookLibPath,
-            driver.libraryName,
-            fileRedirectionPath,
-            !isProven
-        )
-        if (!isProven) {
-            trial.writeText((if (works) "works " else "fails ") + build)
+        // Older installations have no source record. Keep their metadata match
+        // until the user explicitly installs a package again.
+        val origin = File(installation, CUSTOM_SOURCE)
+        val sourceId = if (custom && !useSystem) runCatching {
+            if (origin.length() == 64L) origin.readText() else null
+        }.getOrNull() else null
+        active = Active(driver, builtIn && driver != null, result, sourceId)
+        val source = when {
+            driver == null -> "system"
+            builtIn -> "built-in"
+            else -> "custom"
         }
-        Log.info("[GpuDriverHelper] The app's own driver ${driver.name}: taken $works")
-        return works
+        Log.info("[GP-Driver] requested=$source loader=${result.loader} issue=${result.issue}")
+    }
+
+    private fun isValidPackage(driver: GpuDriverMetadata, directory: File? = null): Boolean {
+        val name = driver.libraryName ?: return false
+        if (driver.name.isNullOrBlank() || driver.version.isNullOrBlank() ||
+            driver.minApi !in 1..Build.VERSION.SDK_INT || !name.endsWith(".so") ||
+            name != File(name).name
+        ) return false
+        return directory == null || File(directory, name).let { it.isFile && it.length() > 0 }
     }
 
     /**
@@ -158,18 +185,16 @@ object GpuDriverHelper {
             return
         }
         try {
-            val installation = File(driverInstallationPath!!)
-            installation.deleteRecursively()
-            installation.mkdirs()
-            File(CitraApplication.appContext.filesDir, BUILT_IN_DRIVER_TRIAL_FILENAME).delete()
-            if (zip.length() > 0) {
-                FileUtil.unzipToInternalStorage(
-                    BufferedInputStream(zip.inputStream()),
-                    installation
-                )
-            } else {
-                File(installation, SYSTEM_DRIVER_FILENAME).createNewFile()
+            val installed = selection().replace { staged ->
+                if (zip.length() > 0) {
+                    FileUtil.unzipToInternalStorage(BufferedInputStream(zip.inputStream()), staged)
+                    true
+                } else {
+                    File(staged, SYSTEM_DRIVER_FILENAME).createNewFile()
+                }
             }
+            if (!installed) throw IOException("Cannot switch test driver")
+            File(CitraApplication.appContext.filesDir, BUILT_IN_DRIVER_TRIAL_FILENAME).delete()
             Log.info("[GpuDriverHelper] Test driver of ${zip.length()} bytes installed")
         } catch (e: Exception) {
             Log.error("[GpuDriverHelper] Test driver ${zip.path} not installed: $e")
@@ -178,19 +203,30 @@ object GpuDriverHelper {
     }
 
     fun getDrivers(): MutableList<Pair<Uri, GpuDriverMetadata>> {
-        val driverZips = driverStoragePath.listFiles()
+        val driverZips = try {
+            driverStoragePath.listFiles()
+        } catch (_: IOException) {
+            emptyArray()
+        } catch (_: SecurityException) {
+            emptyArray()
+        }
         val drivers: MutableList<Pair<Uri, GpuDriverMetadata>> =
             driverZips
                 .filter { it.isFile }
                 .mapNotNull {
-                    val metadata = getMetadataFromZip(it.inputStream())
+                    val metadata = try {
+                        getMetadataFromZip(it.inputStream())
+                    } catch (_: IOException) {
+                        return@mapNotNull null
+                    } catch (_: SecurityException) {
+                        return@mapNotNull null
+                    }
                     metadata.name?.let { _ -> Pair(it.uri, metadata) }
                 }
                 .sortedByDescending { it: Pair<Uri, GpuDriverMetadata> -> it.second.name }
                 .distinct()
                 .toMutableList()
 
-        // TODO: Get system driver information
         drivers.add(0, Pair(SYSTEM_DRIVER, GpuDriverMetadata()))
         // The default comes first
         builtInDriverData?.let { drivers.add(0, Pair(BUILT_IN_DRIVER, it)) }
@@ -200,28 +236,27 @@ object GpuDriverHelper {
     /**
      * Goes back to the default: the driver the app comes with, if it works here, or the system's.
      */
-    fun installDefaultDriver() {
-        File(driverInstallationPath!!).deleteRecursively()
-        initializeDriverParameters()
+    @Synchronized
+    fun installDefaultDriver(retry: Boolean = false) {
+        if (!selection().replace { true }) throw IOException("Cannot select default driver")
+        initializeDriverParameters(retry)
     }
 
     /**
      * The default, when it was asked for: a driver that did not work gets another trial.
      */
     fun installBuiltInDriver() {
-        File(CitraApplication.appContext.filesDir, BUILT_IN_DRIVER_TRIAL_FILENAME).delete()
-        installDefaultDriver()
+        installDefaultDriver(retry = true)
     }
 
+    @Synchronized
     fun installSystemDriver() {
-        val installation = File(driverInstallationPath!!)
-        installation.deleteRecursively()
-        installation.mkdirs()
-        File(installation, SYSTEM_DRIVER_FILENAME).createNewFile()
+        val installed = selection().replace { File(it, SYSTEM_DRIVER_FILENAME).createNewFile() }
+        if (!installed) throw IOException("Cannot select system driver")
         initializeDriverParameters()
     }
 
-    fun copyDriverToExternalStorage(driverUri: Uri): DocumentFile? {
+    fun copyDriverToExternalStorage(driverUri: Uri, expected: GpuDriverMetadata): DocumentFile? {
         // Ensure we have directories.
         initializeDirectories()
 
@@ -229,94 +264,36 @@ object GpuDriverHelper {
         val copiedFile =
             FileUtil.copyToExternalStorage(driverUri, driverStoragePath) ?: return null
 
-        // Validate driver
-        val metadata = getMetadataFromZip(copiedFile.inputStream())
-        if (metadata.name == null) {
-            copiedFile.delete()
-            return null
-        }
-
-        if (metadata.minApi > Build.VERSION.SDK_INT) {
+        val copied = getMetadataFromZip(copiedFile.inputStream())
+        if (copied != expected || !isValidPackage(copied)) {
             copiedFile.delete()
             return null
         }
         return copiedFile
     }
 
-    /**
-     * Copies driver zip into user data directory so that it can be exported along with
-     * other user data and also unzipped into the installation directory
-     */
-    fun installCustomDriverComplete(driverUri: Uri): Boolean {
-        // Revert to the default in the event the specified driver is bad.
-        installDefaultDriver()
-
-        // Ensure we have directories.
-        initializeDirectories()
-
-        // Copy the zip file URI to user data
-        val copiedFile =
-            FileUtil.copyToExternalStorage(driverUri, driverStoragePath) ?: return false
-
-        // Validate driver
-        val metadata = getMetadataFromZip(copiedFile.inputStream())
-        if (metadata.name == null) {
-            copiedFile.delete()
-            return false
-        }
-
-        if (metadata.minApi > Build.VERSION.SDK_INT) {
-            copiedFile.delete()
-            return false
-        }
-
-        // Unzip the driver.
-        try {
-            FileUtil.unzipToInternalStorage(
-                BufferedInputStream(copiedFile.inputStream()),
-                File(driverInstallationPath!!)
-            )
-        } catch (e: SecurityException) {
-            return false
-        }
-
-        // Initialize the driver parameters.
-        initializeDriverParameters()
-
-        return true
-    }
-
-    /**
-     * Unzips driver into private installation directory
-     */
+    /** Validate the extracted files before replacing any active selection. */
+    @Synchronized
     fun installCustomDriverPartial(driver: Uri): Boolean {
-        // Revert to the default in the event the specified driver is bad.
-        installDefaultDriver()
-
-        // Ensure we have directories.
-        initializeDirectories()
-
-        // Validate driver
-        val metadata = getMetadataFromZip(driver.inputStream())
-        if (metadata.name == null) {
-            driver.asDocumentFile()?.delete()
-            return false
-        }
-
-        // Unzip the driver to the private installation directory
         try {
-            FileUtil.unzipToInternalStorage(
-                BufferedInputStream(driver.inputStream()),
-                File(driverInstallationPath!!)
-            )
-        } catch (e: SecurityException) {
+            val installed = selection().replace { staged ->
+                FileUtil.unzipToInternalStorage(BufferedInputStream(driver.inputStream()), staged)
+                val metadata = GpuDriverMetadata(File(staged, META_JSON_FILENAME))
+                val origin = File(staged, CUSTOM_SOURCE)
+                if (!isValidPackage(metadata, staged) || File(staged, SYSTEM_DRIVER_FILENAME).exists() ||
+                    !origin.createNewFile()
+                ) return@replace false
+                origin.writeText(sourceId(driver))
+                true
+            }
+            if (!installed) return false
+            initializeDriverParameters(retry = true)
+            return active.result.loader == DriverTrial.REQUESTED
+        } catch (_: IOException) {
+            return false
+        } catch (_: SecurityException) {
             return false
         }
-
-        // Initialize the driver parameters.
-        initializeDriverParameters()
-
-        return true
     }
 
     /**
@@ -330,7 +307,7 @@ object GpuDriverHelper {
             ZipInputStream(driver).use { zis ->
                 var entry: ZipEntry? = zis.nextEntry
                 while (entry != null) {
-                    if (!entry.isDirectory && entry.name.lowercase().contains(".json")) {
+                    if (!entry.isDirectory && entry.name == META_JSON_FILENAME) {
                         val size = if (entry.size == -1L) 0L else entry.size
                         return GpuDriverMetadata(zis, size)
                     }
@@ -375,18 +352,68 @@ object GpuDriverHelper {
         }
     }
 
-    // The driver that is used; without a name it is the system's.
-    val currentDriverData: GpuDriverMetadata
-        get() = if (isBuiltInDriverUsed) builtInDriverData!! else customDriverData
+    val currentDriverLabel: String
+        get() {
+            val state = active
+            val context = CitraApplication.appContext
+            return when (state.result.loader) {
+                DriverTrial.REQUESTED -> state.actual.name.orEmpty()
+                DriverTrial.SYSTEM -> context.getString(R.string.system_gpu_driver)
+                else -> context.getString(R.string.gp_driver_unavailable)
+            }
+        }
 
-    /**
-     * Whether this entry of the list of drivers is the one that is used. The app can come with a
-     * driver whose package was also installed: the two have the same metadata.
-     */
-    fun isCurrentDriver(driver: Pair<Uri, GpuDriverMetadata>): Boolean =
-        isBuiltInDriverUsed == (driver.first == BUILT_IN_DRIVER) &&
-            driver.second == currentDriverData
+    fun statusText(): String {
+        val context = CitraApplication.appContext
+        val state = active
+        val label = when {
+            state.result.loader != DriverTrial.REQUESTED -> currentDriverLabel
+            state.builtIn -> context.getString(R.string.gp_driver_builtin, currentDriverLabel)
+            else -> context.getString(R.string.gp_driver_custom, currentDriverLabel)
+        }
+        val issue = when (state.result.issue) {
+            DriverTrial.Issue.INTERRUPTED -> R.string.gp_driver_interrupted
+            DriverTrial.Issue.FAILED -> R.string.gp_driver_failed
+            DriverTrial.Issue.INVALID -> R.string.gp_driver_invalid
+            DriverTrial.Issue.STORAGE -> R.string.gp_driver_storage
+            DriverTrial.Issue.NONE -> null
+        }
+        val device = NativeLibrary.lastVulkanDevice()
+        return listOfNotNull(
+            context.getString(R.string.gp_driver_active, label),
+            issue?.let { context.getString(it, state.requested?.name.orEmpty()) },
+            if (device.isBlank()) context.getString(R.string.gp_driver_pending)
+            else context.getString(R.string.gp_driver_last, device)
+        ).joinToString("\n")
+    }
 
+    // A legacy selection can match multiple rows. Reinstall on explicit
+    // selection to record the actual source instead of guessing from metadata.
+    fun needsSourceRecord(driver: Pair<Uri, GpuDriverMetadata>): Boolean =
+        driver.first != SYSTEM_DRIVER && driver.first != BUILT_IN_DRIVER && active.source == null
+
+    fun isCurrentDriver(driver: Pair<Uri, GpuDriverMetadata>): Boolean {
+        val state = active
+        return when (state.result.loader) {
+            DriverTrial.SYSTEM -> driver.first == SYSTEM_DRIVER
+            DriverTrial.REQUESTED -> state.builtIn == (driver.first == BUILT_IN_DRIVER) &&
+                driver.second == state.actual &&
+                (state.source == null || state.source == sourceId(driver.first))
+            else -> false
+        }
+    }
+
+    fun isFailedDriver(driver: Pair<Uri, GpuDriverMetadata>): Boolean {
+        val state = active
+        return state.requested != null && state.result.loader != DriverTrial.REQUESTED &&
+            !state.builtIn && driver.second == state.requested &&
+            (state.source == null || state.source == sourceId(driver.first))
+    }
+
+    val isFallback: Boolean
+        get() = active.requested != null && active.result.loader != DriverTrial.REQUESTED
+
+    @Synchronized
     fun initializeDirectories() {
         // Ensure the file redirection directory exists.
         val fileRedirectionDir = File(fileRedirectionPath!!)
@@ -396,11 +423,9 @@ object GpuDriverHelper {
         // Ensure the driver installation directory exists.
         val driverInstallationDir = File(driverInstallationPath!!)
         if (!driverInstallationDir.exists()) {
+            val backup = File(driverInstallationDir.parentFile, "gpu_driver_previous")
+            if (backup.exists()) throw IOException("Driver recovery pending")
             driverInstallationDir.mkdirs()
-        }
-        // Ensure the driver storage directory exists
-        if (!driverStoragePath.exists()) {
-            throw IllegalStateException("Driver storage directory couldn't be created!")
         }
     }
 }

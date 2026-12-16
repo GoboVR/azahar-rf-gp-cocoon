@@ -2,6 +2,10 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#ifdef ANDROID
+#include "common/android_session.h"
+#include "common/scope_exit.h"
+#endif
 #include "common/gpu_fault.h"
 #include <algorithm>
 #include <cmath>
@@ -18,6 +22,7 @@
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/gpu.h"
+#include "video_core/heuristics/secondary_output_policy.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/post_processing.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
@@ -430,7 +435,14 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
     preset_runner = std::make_unique<ShaderPresetRunner>(instance, scheduler,
                                                          main_present_window.GetSurfaceFormat());
     LoadShaderPreset();
+    // A detached Android display may return after startup. The frame path
+    // creates its PresentWindow lazily once a live surface is visible again.
+#ifdef ANDROID
+    if (secondary_window && secondary_window->IsVisible() &&
+        secondary_window->GetWindowInfo().render_surface) {
+#else
     if (secondary_window) {
+#endif
         secondary_present_window_ptr = std::make_unique<PresentWindow>(
             *secondary_window, instance, scheduler, IsLowRefreshRate());
     }
@@ -616,13 +628,13 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
     }
 
     renderpass_cache.EndRendering();
-    scheduler.Record([this, layout, frame, present_set,
+    scheduler.Record([this, frame, present_set,
                       renderpass = clear ? frame->renderpass : frame->renderpass_uncleared,
                       parts = std::move(parts_to_clear),
                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
         if (!frame->framebuffer) {
-            // It was to get its image of the display here and there was none to be had
-            // (PresentWindow::GetRenderFrame): nothing is drawn, see drawn_frame
+            // Late binding can fail if the swapchain changed since GetRenderFrame.
+            NotifyScreenChanged();
             return;
         }
         draw_meter.Begin(cmdbuf);
@@ -696,8 +708,8 @@ float RendererVulkan::NativeScale(const Layout::FramebufferLayout& layout) const
     return std::min(scale, 1.f);
 }
 
-void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
-                                    bool flipped) {
+bool RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout) {
+    const bool secondary = &window != &main_present_window;
 #ifdef ANDROID
     // The screens are drawn as large as they are in the game's own pixels, and the display's
     // hardware enlarges the picture, as the console sends its pictures to its displays. Not where
@@ -709,7 +721,10 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
         !Settings::values.use_integer_scaling.GetValue() &&
         layout.render_3d_mode == Settings::StereoRenderOption::Off &&
         PipelineFor(layout.render_3d_mode) == 0 && !preset_runner->Active();
-    float native_scale = native ? NativeScale(layout) : 0.f;
+    const bool stable_output = VideoCore::SecondaryOutputPolicy::UseStableOutput(
+        secondary, layout.top_screen_enabled, layout.bottom_screen_enabled,
+        Settings::values.dynamic_resolution.GetValue());
+    float native_scale = native && !stable_output ? NativeScale(layout) : 0.f;
     if (native_scale > 0.f && !Settings::values.filter_mode.GetValue()) {
         // Without filtering the pixels are to stay sharp, and the display's hardware can only
         // filter: the screens are enlarged here, unfiltered, by the largest whole multiple that
@@ -720,55 +735,72 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
     }
     window.SetNativeScale(native_scale);
 #endif
-    if (!Settings::values.use_skip_duplicate_frames.GetValue() ||
-        Core::PerfStats::game_frames_updated) {
-        const bool direct = window.DrawsIntoSwapchain();
-        Frame* frame = window.GetRenderFrame();
+    const bool direct = window.DrawsIntoSwapchain();
+    Frame* frame = window.GetRenderFrame();
 
-        // Where the display's panel lies turned the frame is drawn the way it lies
-        if (direct) {
-            if (!frame) {
-                // There is nothing to show it on
-                return;
-            }
-            frame_rotation = frame->rotation;
-        } else {
-            frame_rotation = window.PreRotation();
-            const bool sideways = frame_rotation == 90 || frame_rotation == 270;
-            u32 frame_width = sideways ? layout.height : layout.width;
-            u32 frame_height = sideways ? layout.width : layout.height;
+    // Where the display's panel lies turned the frame is drawn the way it lies
+    if (!frame) {
 #ifdef ANDROID
-            if (window.IsOutputReduced()) {
-                frame_width = window.Extent().width;
-                frame_height = window.Extent().height;
-            }
+        // RemakeImages requests a redraw when the secondary swapchain is ready.
+        if (direct && secondary)
+            return false;
 #endif
-            if (frame_width != frame->width || frame_height != frame->height) {
-                window.WaitPresent();
-                scheduler.Finish();
-                window.RecreateFrame(frame, frame_width, frame_height);
-            }
+        NotifyScreenChanged();
+        return false;
+    }
+    if (direct) {
+        frame_rotation = frame->rotation;
+    } else {
+        frame_rotation = window.PreRotation();
+        const bool sideways = frame_rotation == 90 || frame_rotation == 270;
+        u32 frame_width = sideways ? layout.height : layout.width;
+        u32 frame_height = sideways ? layout.width : layout.height;
+#ifdef ANDROID
+        if (window.IsOutputReduced()) {
+            frame_width = window.Extent().width;
+            frame_height = window.Extent().height;
         }
-
-        clear_color.float32[0] = Settings::values.bg_red.GetValue();
-        clear_color.float32[1] = Settings::values.bg_green.GetValue();
-        clear_color.float32[2] = Settings::values.bg_blue.GetValue();
-        clear_color.float32[3] = 1.0f;
-
-        DrawScreens(frame, layout, flipped);
-        frame_rotation = 0;
-        if (direct) {
-            // (Of a frame that gets its image on the render thread they are not known yet)
-            scheduler.FlushLate(&frame->render_ready, &frame->image_acquired);
-        } else {
-            scheduler.Flush(frame->render_ready);
-        }
-        window.Present(frame, composing_vblank);
-        if ((secondaryWindowEnabled && isSecondaryWindow) || (!secondaryWindowEnabled)) {
-            Core::PerfStats::game_frames_updated = false;
-            screenRendered = true;
+#endif
+        if (frame_width != frame->width || frame_height != frame->height) {
+            window.WaitPresent();
+            scheduler.Finish();
+            window.RecreateFrame(frame, frame_width, frame_height);
         }
     }
+
+    clear_color.float32[0] = Settings::values.bg_red.GetValue();
+    clear_color.float32[1] = Settings::values.bg_green.GetValue();
+    clear_color.float32[2] = Settings::values.bg_blue.GetValue();
+    clear_color.float32[3] = 1.0f;
+
+    DrawScreens(frame, layout, secondary);
+    frame_rotation = 0;
+    if (direct) {
+        // (Of a frame that gets its image on the render thread they are not known yet)
+        scheduler.FlushLate(&frame->render_ready, &frame->image_acquired);
+    } else {
+        scheduler.Flush(frame->render_ready);
+    }
+    window.Present(frame, composing_vblank);
+    return true;
+}
+
+bool RendererVulkan::RenderSecondaryWindow() {
+    if (!secondary_present_window_ptr) {
+#ifdef ANDROID
+        if (!AndroidSession::BeginSecondaryCreation())
+            return false;
+        SCOPE_EXIT({ AndroidSession::EndSecondaryCreation(); });
+#endif
+        secondary_present_window_ptr = std::make_unique<PresentWindow>(
+            *secondary_window, instance, scheduler, IsLowRefreshRate());
+    }
+#ifdef ANDROID
+    // EndSecondaryCreation applies any display changes queued during Vulkan setup.
+    if (!secondary_window->IsVisible())
+        return false;
+#endif
+    return RenderToWindow(*secondary_present_window_ptr, secondary_window->GetFramebufferLayout());
 }
 
 void RendererVulkan::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer,
@@ -1702,7 +1734,7 @@ void RendererVulkan::DrawBottomScreen(const Layout::FramebufferLayout& layout,
 }
 
 void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& layout,
-                                 bool flipped) {
+                                 bool secondary) {
     drawn_frame = frame;
     if (settings.bg_color_update_requested.exchange(false)) {
         clear_color.float32[0] = Settings::values.bg_red.GetValue();
@@ -1768,7 +1800,7 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
     DrawCursor(layout);
 
     scheduler.Record(
-        [this, frame = drawn_frame, kind = isSecondaryWindow ? 1 : 0](vk::CommandBuffer cmdbuf) {
+        [this, frame = drawn_frame, kind = secondary ? 1 : 0](vk::CommandBuffer cmdbuf) {
             if (!frame->framebuffer) {
                 return;
             }
@@ -1975,7 +2007,8 @@ void RendererVulkan::ComposeFrame(u64 vblank) {
     EndGpuFrame();
 }
 
-void RendererVulkan::UpdateWideFactor(const Layout::FramebufferLayout& main_layout) {
+void RendererVulkan::UpdateWideFactor(const Layout::FramebufferLayout& main_layout,
+                                      bool secondary_visible) {
     f32 wide_factor = 1.f;
     // Where the top screen is shown: in the main window, or on the second display alone. (With
     // both showing it, each in another shape, the one picture there is is drawn for the main one.)
@@ -1983,7 +2016,7 @@ void RendererVulkan::UpdateWideFactor(const Layout::FramebufferLayout& main_layo
     if (Layout::IsTopScreenWide()) {
         if (main_layout.top_screen_enabled) {
             shown = &main_layout;
-        } else if (secondary_window && secondaryWindowEnabled &&
+        } else if (secondary_visible &&
                    secondary_window->GetFramebufferLayout().top_screen_enabled) {
             shown = &secondary_window->GetFramebufferLayout();
         }
@@ -2016,29 +2049,22 @@ void RendererVulkan::UpdateWideFactor(const Layout::FramebufferLayout& main_layo
 
 void RendererVulkan::Compose() {
     system.perf_stats->StartSwap();
-    screenRendered = false;
-#ifndef ANDROID
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
-        ASSERT(secondary_window);
-        secondaryWindowEnabled = true;
-    } else {
-        secondaryWindowEnabled = false;
-    }
-#endif
-
-#ifdef ANDROID
-    // The secondary window always exists on Android. Without a second screen it sits on a
-    // hidden display, where drawing and presenting every frame would be wasted work.
-    const bool use_secondary_window = secondary_window && secondary_window->IsVisible();
-    secondaryWindowEnabled = use_secondary_window;
-#endif
-
-    const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
-    UpdateWideFactor(layout);
+    const bool secondary_visible = IsSecondaryWindowVisible();
+    const auto& layout = render_window.GetFramebufferLayout();
+    UpdateWideFactor(layout, secondary_visible);
     // The image of the last VBlank again would be composed and queued a second time for
     // nothing, and in the queue it gets in the way of the images that differ: it delays the
     // next one or takes the place of the one before.
-    const bool present_image = ShouldPresentImage();
+    const bool redraw_main = main_present_window.TakeRedrawRequest();
+    const bool redraw_secondary = secondary_visible && secondary_present_window_ptr &&
+                                  secondary_present_window_ptr->TakeRedrawRequest();
+    if (redraw_main || redraw_secondary) {
+        NotifyScreenChanged();
+    }
+    const bool present_image =
+        ShouldPresentImage(Settings::values.use_skip_duplicate_frames.GetValue(),
+                           secondary_visible);
+    bool submitted = false;
     if (present_image) {
         PrepareRendertarget();
         RenderScreenshot();
@@ -2047,43 +2073,18 @@ void RendererVulkan::Compose() {
             renderpass_cache.EndRendering();
             scheduler.Flush();
         }
-        isSecondaryWindow = false;
-        RenderToWindow(main_present_window, layout, false);
+        submitted = RenderToWindow(main_present_window, layout);
+        if (secondary_visible && RenderSecondaryWindow())
+            submitted = true;
     }
-#ifndef ANDROID
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
-        ASSERT(secondary_window);
-        if (present_image) {
-            const auto& secondary_layout = secondary_window->GetFramebufferLayout();
-            if (!secondary_present_window_ptr) {
-                secondary_present_window_ptr = std::make_unique<PresentWindow>(
-                    *secondary_window, instance, scheduler, IsLowRefreshRate());
-            }
-            isSecondaryWindow = true;
-            RenderToWindow(*secondary_present_window_ptr, secondary_layout, false);
-        }
+    if (secondary_visible)
         secondary_window->PollEvents();
-    }
-#endif
 
-#ifdef ANDROID
-    if (use_secondary_window) {
-        if (present_image) {
-            const auto& secondary_layout = secondary_window->GetFramebufferLayout();
-            if (!secondary_present_window_ptr) {
-                secondary_present_window_ptr = std::make_unique<PresentWindow>(
-                    *secondary_window, instance, scheduler, IsLowRefreshRate());
-            }
-            isSecondaryWindow = true;
-            RenderToWindow(*secondary_present_window_ptr, secondary_layout, false);
-        }
-        secondary_window->PollEvents();
-    }
-#endif
     if (!present_image) {
-        // Nothing to show, but the GPU can start on what was drawn so far
+        // Nothing to show, but the GPU can start on what was drawn so far.
         scheduler.Flush();
-    } else if (!screenRendered) {
+    } else if (!submitted) {
+        // Either successful submission already flushed the frame.
         scheduler.Finish();
     }
 
@@ -2093,7 +2094,7 @@ void RendererVulkan::Compose() {
 
     system.perf_stats->EndSwap();
     rasterizer.TickFrame();
-    ReportGpuTime();
+    ReportGpuTime(secondary_visible);
 #ifdef GP_PERFLAB
     ReportPerfLab(instance);
 #endif
@@ -2130,7 +2131,7 @@ std::string GpuClockText() {
 
 } // Anonymous namespace
 
-void RendererVulkan::ReportGpuTime() {
+void RendererVulkan::ReportGpuTime(bool secondary_visible) {
     const auto add = [](GpuSpanMeter::Sum& to, const GpuSpanMeter::Sum& sum) {
         to.time += sum.time;
         to.spans += sum.spans;
@@ -2179,6 +2180,7 @@ void RendererVulkan::ReportGpuTime() {
     for (const GpuPassMeter::Sum& sum : renderpass_cache.TakePassTimes()) {
         // (Where depth is drawn first goes by these, see RasterizerVulkan::DepthFirst)
         rasterizer.NotePassTime(sum);
+#if defined(GP_PERFLAB) || defined(CITRA_ENABLE_TRACE_MARKERS)
         const auto same = std::ranges::find_if(reported_passes, [&](const auto& one) {
             return one.target.framebuffer == sum.target.framebuffer &&
                    one.target.loads == sum.target.loads && one.target.width == sum.target.width &&
@@ -2192,6 +2194,7 @@ void RendererVulkan::ReportGpuTime() {
         same->passes += sum.passes;
         same->draws += sum.draws;
         same->fragments += sum.fragments;
+#endif
     }
 
     static constexpr u32 REPORT_VBLANKS = 300;
@@ -2225,7 +2228,7 @@ void RendererVulkan::ReportGpuTime() {
         return text;
     };
     std::string second;
-    if (secondary_present_window_ptr && secondaryWindowEnabled) {
+    if (secondary_present_window_ptr && secondary_visible) {
         second = "; second window: " + window_text(*secondary_present_window_ptr,
                                                    reported_draws[1], reported_copies[1]);
     }
@@ -2696,6 +2699,7 @@ void RendererVulkan::NotifySurfaceChanged(bool is_second_window) {
     } else {
         main_present_window.NotifySurfaceChanged();
     }
+    NotifyScreenChanged();
 }
 
 } // namespace Vulkan

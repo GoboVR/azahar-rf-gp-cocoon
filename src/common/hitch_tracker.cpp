@@ -965,12 +965,12 @@ std::string Summarize(Clock::time_point now) {
                 sites[i] = static_cast<double>(
                     Detail::DrawSites()[i].exchange(0, std::memory_order_relaxed));
             }
-            const auto of = [&](DrawSite what) { return sites[static_cast<std::size_t>(what)]; };
-            const double draws = of(DrawSite::Draws);
-            const double others = draws - of(DrawSite::Same) - of(DrawSite::Fresh);
+            const auto site_count = [&](DrawSite what) { return sites[static_cast<std::size_t>(what)]; };
+            const double draws = site_count(DrawSite::Draws);
+            const double others = draws - site_count(DrawSite::Same) - site_count(DrawSite::Fresh);
             if (draws > 0) {
                 const auto share = [&](DrawSite what) {
-                    return others > 0 ? 100.0 * of(what) / others : 0.0;
+                    return others > 0 ? 100.0 * site_count(what) / others : 0.0;
                 };
                 fmt::format_to(
                     out,
@@ -978,8 +978,8 @@ std::string Summarize(Clock::time_point now) {
                     "last time at their place, {:.0f}% come from a new place; the others differ "
                     "in rasterizer {:.0f}%, texturing {:.0f}%, framebuffer {:.0f}%, lighting "
                     "{:.0f}%, geometry {:.0f}%, geometry shader {:.0f}%, vertex shader {:.0f}%",
-                    draws / counted_vblanks, 100.0 * of(DrawSite::Same) / draws,
-                    100.0 * of(DrawSite::Fresh) / draws, share(DrawSite::Rasterizer),
+                    draws / counted_vblanks, 100.0 * site_count(DrawSite::Same) / draws,
+                    100.0 * site_count(DrawSite::Fresh) / draws, share(DrawSite::Rasterizer),
                     share(DrawSite::Texturing), share(DrawSite::Framebuffer),
                     share(DrawSite::Lighting), share(DrawSite::Geometry),
                     share(DrawSite::GeometryShader), share(DrawSite::VertexShader));

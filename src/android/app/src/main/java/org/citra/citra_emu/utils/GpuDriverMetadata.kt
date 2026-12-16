@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.utils
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -50,7 +51,16 @@ class GpuDriverMetadata {
         }
 
         try {
-            val json = JSONObject(FileUtil.getStringFromInputStream(metadataStream, size))
+            // ZIP streams may not know the entry size until the final descriptor.
+            val bytes = ByteArrayOutputStream()
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = metadataStream.read(buffer)
+                if (count < 0) break
+                if (bytes.size() + count > MAX_META_SIZE_BYTES) return
+                bytes.write(buffer, 0, count)
+            }
+            val json = JSONObject(bytes.toString("UTF-8"))
             name = json.getString("name")
             description = json.getString("description")
             author = json.getString("author")

@@ -202,7 +202,11 @@ public:
 
         if (m.waited >= Thresholds::HELD_BACK && m.load >= Thresholds::BUSY_LOAD) {
             roomy_windows = calm_windows = 0;
-            if (m.behind && ++overloaded_windows >= Thresholds::OVERLOADED_WINDOWS &&
+            if (!m.behind) {
+                overloaded_windows = 0;
+                return out;
+            }
+            if (++overloaded_windows >= Thresholds::OVERLOADED_WINDOWS &&
                 reduction < most_reduction) {
                 reduction++;
                 out.reduction = reduction;

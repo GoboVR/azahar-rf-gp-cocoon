@@ -62,6 +62,11 @@ public:
     Vote OnFill(const FillFacts& facts) override;
     Vote OnTransfer(const TransferFacts& facts) override;
     void OnFrameEnd(const FrameFacts& facts) override;
+    void Reset() override {
+        const bool was_allowed = allowed;
+        *this = RepeatedRunRule{verify};
+        allowed = was_allowed;
+    }
 
 private:
     enum class Phase : u8 {

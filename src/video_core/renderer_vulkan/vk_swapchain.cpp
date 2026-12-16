@@ -2,6 +2,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#ifdef ANDROID
+#include "common/android_session.h"
+#endif
 #include "common/gpu_fault.h"
 #include <algorithm>
 #include <array>
@@ -26,6 +29,7 @@ namespace {
 /// The share of the display's lines and columns to be drawn
 u32 WantedOutputPercent() {
 #ifdef ANDROID
+    std::scoped_lock lock{AndroidSession::config_mutex};
     return Common::Diagnostics::ComparesHalfOutput()
                ? 50
                : Settings::values.output_resolution.GetValue();
@@ -64,8 +68,6 @@ void Swapchain::SetNativeScale(float scale) {
 Swapchain::Swapchain(const Instance& instance_, u32 width, u32 height, vk::SurfaceKHR surface_,
                      bool low_refresh_rate)
     : instance{instance_}, surface{surface_} {
-    FindPresentFormat();
-    SetPresentMode();
     Create(width, height, surface, low_refresh_rate);
 }
 
@@ -87,7 +89,23 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
     reuse_surface = false;
     // A recreated swapchain may have fewer images and semaphores.
     frame_index = image_index = 0;
+    refresh_period = {};
+    image_count = 0;
 
+    if (surface_format.format == vk::Format::eUndefined || verify_format) {
+        try {
+            FindPresentFormat();
+            verify_format = false;
+        } catch (const vk::SurfaceLostKHRError&) {
+            // Render passes already need a stable format before the next
+            // surface arrives. Verify that format on the replacement.
+            surface_format.format = vk::Format::eR8G8B8A8Unorm;
+            surface_format.colorSpace = vk::ColorSpaceKHR::eSrgbNonlinear;
+            verify_format = true;
+            needs_recreation = true;
+            return;
+        }
+    }
     SetPresentMode();
     if (needs_recreation) {
         return;
@@ -137,7 +155,6 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
         throw;
     }
 
-    refresh_period = {};
     if (instance.IsDisplayTimingSupported()) {
         vk::RefreshCycleDurationGOOGLE cycle{};
         if (instance.GetDevice().getRefreshCycleDurationGOOGLE(swapchain, &cycle) ==
@@ -152,7 +169,7 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
              image_count, GetPresentModeName(), refresh_period.count());
 }
 
-bool Swapchain::AcquireNextImage(const std::atomic_bool& closing) {
+bool Swapchain::AcquireNextImage(const std::function<bool()>& interrupted) {
     if (needs_recreation) {
         return false;
     }
@@ -162,7 +179,7 @@ bool Swapchain::AcquireNextImage(const std::atomic_bool& closing) {
     const vk::Device device = instance.GetDevice();
     vk::Result result;
     do {
-        if (closing) {
+        if (interrupted()) {
             return false;
         }
         GpuFault::Check();
@@ -288,6 +305,8 @@ void Swapchain::FindPresentFormat() {
     // Try to find a suitable format.
     for (const vk::SurfaceFormatKHR& sformat : formats) {
         vk::Format format = sformat.format;
+        if (verify_format && format != surface_format.format)
+            continue;
         if (format != vk::Format::eR8G8B8A8Unorm && format != vk::Format::eB8G8R8A8Unorm) {
             continue;
         }
@@ -311,6 +330,9 @@ void Swapchain::SetPresentMode() {
         return;
     }
 
+#ifdef ANDROID
+    std::scoped_lock lock{AndroidSession::config_mutex};
+#endif
     const bool use_vsync = Settings::values.use_vsync.GetValue();
     const auto find_mode = [&modes](vk::PresentModeKHR requested) {
         const auto it =

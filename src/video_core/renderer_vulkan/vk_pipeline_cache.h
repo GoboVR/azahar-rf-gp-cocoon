@@ -165,7 +165,12 @@ public:
     }
 
     void SetProgramID(u64 program_id) {
-        current_program_id = program_id;
+        driver_writer.WaitForRequests();
+        if (current_program_id != program_id) {
+            // SwitchCache drains the old title's workers and writer before switching.
+            first_unsaved_pipeline.store({});
+            current_program_id = program_id;
+        }
     }
 
     /// Stores the driver's pipeline cache some time after new pipelines came up, on a worker.
@@ -187,14 +192,13 @@ private:
 
     /// Stores the generated pipeline cache
     void SaveDriverPipelineDiskCache();
-
-    /// A pipeline that is not in the caches on disk yet was requested
-    void NoteNewPipeline();
+    void QueueDriverSave();
 
     /// Where pipelines go away (a save state is loaded, the game ends, another title's caches
     /// are taken): what the optimizer has not begun is taken off its list, and the pipeline it
     /// is at is waited for. Called after the pipeline workers are done, which add to that list.
     void EndOptimizerWork();
+    void DrainBeforeCacheChange();
 
     /// Loads the shader disk cache
     void LoadDiskCache(const std::atomic_bool& stop_loading = std::atomic_bool{false},
@@ -272,12 +276,13 @@ private:
     /// a change of driver no longer deletes the other driver's cache.
     std::string driver_identity;
     u64 driver_key{};
-    /// Pipelines requested since the driver's cache was last stored, and when the first came
-    u32 unsaved_pipelines{};
-    std::chrono::steady_clock::time_point first_unsaved_pipeline{};
+    /// First runtime build completed since the last snapshot request, zero if none.
+    PipelineCompletion first_unsaved_pipeline{};
     vk::UniquePipelineLayout pipeline_layout;
     std::size_t num_worker_threads;
     Common::ThreadWorker pipeline_workers;
+    std::atomic_bool writer_active{};
+    Common::ThreadWorker driver_writer{1, "Driver cache"};
     /// Build the pipelines that a draw waits for, so that those never queue behind the rest
     Common::ThreadWorker urgent_pipeline_workers;
     Common::ThreadWorker shader_workers;

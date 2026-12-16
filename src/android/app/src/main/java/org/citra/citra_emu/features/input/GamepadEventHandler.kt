@@ -206,7 +206,7 @@ class GamepadEventHandler(
             }
 
             Hotkey.QUICKLOAD.button -> {
-                Toast.makeText(context, NativeLibrary.quickLoadMessage(), Toast.LENGTH_SHORT).show()
+                NativeLibrary.requestQuickLoad()
             }
 
             Hotkey.COMBO_BUTTON.button -> {

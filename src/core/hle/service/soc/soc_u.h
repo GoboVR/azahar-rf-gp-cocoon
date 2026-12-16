@@ -5,6 +5,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <boost/serialization/set.hpp>
@@ -14,6 +17,10 @@
 
 namespace Core {
 class System;
+}
+
+namespace Kernel {
+class MappedBuffer;
 }
 
 namespace IPC {
@@ -30,12 +37,29 @@ struct SocketHolder {
     using SOCKET = int;
 #endif // _WIN32
 
-    SOCKET socket_fd;     ///< The socket descriptor
+    // Not serialized. Workers copy the holder, sharing only native lifetime
+    // and cancellation. Closing a guest handle must not recycle a descriptor
+    // while an outstanding poll still refers to it.
+    struct Activity {
+        ~Activity();
+        std::atomic_bool closed{};
+        std::atomic_bool read_shutdown{};
+        std::mutex mode_mutex;
+        bool native_blocking = true;
+        SOCKET retired = static_cast<SOCKET>(-1);
+    };
+    struct ConnectStatus {
+        std::mutex mutex;
+        int error{};
+    };
+
+    SOCKET socket_fd = static_cast<SOCKET>(-1);
     bool blocking = true; ///< Whether the socket is blocking or not.
     bool isGlobal = false;
-    bool shutdown_rd = false;
 
     u32 ownerProcess = 0;
+    std::shared_ptr<Activity> activity = std::make_shared<Activity>();
+    std::weak_ptr<ConnectStatus> connecting;
 
     /// Descriptor of a socket whose host socket was lost in a savestate load. Every host call on
     /// it fails, which the guest sees as an error on that socket.
@@ -107,10 +131,14 @@ private:
     // specified process ID.
     void CloseAndDeleteAllSockets(s32 process_id = -1);
 
-    s32 SendToImpl(SocketHolder& holder, u32 len, u32 flags, u32 addr_len,
-                   const std::vector<u8>& input_buff, const u8* dest_addr_buff);
+    void SendToImpl(Kernel::HLERequestContext& ctx, const SocketHolder& holder, u32 len,
+                    u32 flags, u32 addr_len, std::vector<u8> input, std::vector<u8> addresses,
+                    Kernel::MappedBuffer* mapped = nullptr, u32 count = 1);
 
-    static void RecvBusyWaitForEvent(SocketHolder& holder);
+    static bool WaitForRead(const SocketHolder& holder, const Kernel::HLERequestContext& ctx);
+    template <class Read>
+    static auto ReadSocket(const SocketHolder& holder, const Kernel::HLERequestContext& ctx,
+                           bool wait, int& error, Read read, bool per_call_nowait = false);
 
     // From
     // https://github.com/devkitPro/libctru/blob/1de86ea38aec419744149daf692556e187d4678a/libctru/include/3ds/services/soc.h#L15
@@ -140,6 +168,7 @@ private:
     void SendToSingle(Kernel::HLERequestContext& ctx);
     void RecvFromOther(Kernel::HLERequestContext& ctx);
     void RecvFrom(Kernel::HLERequestContext& ctx);
+    void RecvFromImpl(Kernel::HLERequestContext& ctx, bool mapped);
     void Poll(Kernel::HLERequestContext& ctx);
     void GetSockName(Kernel::HLERequestContext& ctx);
     void Shutdown(Kernel::HLERequestContext& ctx);

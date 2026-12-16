@@ -144,12 +144,12 @@ u64 StreamBuffer::UsableBytes() const noexcept {
                : stream_buffer_size;
 }
 
-// Called on the decoder at the next reservation, never from Invalidate itself.
+// Called between consumers or after a full flush, never from Invalidate itself.
 // The caller still reads its span immediately after invalidating the mapping.
 void StreamBuffer::ReleaseReadbacks() {
     auto* link = &prior_download;
     while (*link) {
-        if ((*link)->pending_downloads) {
+        if (!(*link)->pending_downloads.empty()) {
             link = &(*link)->prior_download;
         } else {
             auto completed = std::move(*link);
@@ -158,13 +158,51 @@ void StreamBuffer::ReleaseReadbacks() {
     }
 }
 
-void StreamBuffer::GrowTransfer(u32 required) {
+// Submission watches protect GPU writes. These sorted, atom-padded spans also
+// protect CPU consumers that may be several submissions behind the GPU.
+u64 StreamBuffer::DownloadOffset(u64 start, u64 bytes, u64 alignment) const {
+    u64 candidate = Common::AlignUp<u64>(start, alignment);
+    for (const auto& span : pending_downloads) {
+        if (candidate + bytes <= span.offset)
+            break;
+        const u64 end = u64{span.offset} + span.size;
+        if (end > candidate)
+            candidate = Common::AlignUp<u64>(end, alignment);
+    }
+    return candidate;
+}
+
+void StreamBuffer::ReleaseSpan(u32 at) noexcept {
+    const auto it = std::ranges::lower_bound(pending_downloads, at, {}, &DownloadSpan::offset);
+    if (it != pending_downloads.end() && it->offset == at)
+        pending_downloads.erase(it);
+}
+
+bool StreamBuffer::FitsDownload(u32 size) const {
+    const auto atom = is_coherent ? u64{1} : instance.NonCoherentAtomSize();
+    const auto alignment = std::max<u64>({16, atom, instance.StorageMinAlignment()});
+    const auto bytes = Common::AlignUp<u64>(size, atom);
+    return DownloadOffset(offset, bytes, alignment) + bytes <= stream_buffer_size;
+}
+
+// The GPU still owns its writes. Only drop the CPU reservation. The normal
+// submission watches continue to protect the allocation from premature reuse.
+void StreamBuffer::AbandonDownload(u32 at, const u8* address) noexcept {
+    if (at < stream_buffer_size && mapped + at == address) {
+        ReleaseSpan(at);
+    } else if (prior_download) {
+        prior_download->AbandonDownload(at, address);
+        ReleaseReadbacks();
+    }
+}
+
+void StreamBuffer::GrowTransfer(u32 required, bool rotate) {
     // Only transfer buffers are replaceable: vertex bindings and texel views cache handles.
     // Finish all users of the old handle first. Never release a late readback's CPU span.
     scheduler.Finish();
     GpuFault::Check();
-    const u64 target = std::min<u64>(std::numeric_limits<u32>::max(),
-                                     std::max<u64>(required, stream_buffer_size * 2));
+    const u64 target = rotate ? std::max<u64>(required, stream_buffer_size) :
+        std::min<u64>(std::numeric_limits<u32>::max(), std::max<u64>(required, stream_buffer_size * 2));
     auto replacement = std::make_unique<StreamBuffer>(instance, scheduler, usage, target, type,
                                                        required);
     LOG_INFO(Render_Vulkan, "[Compat1] {} transfer buffer grew from {} to {} bytes",
@@ -181,8 +219,8 @@ void StreamBuffer::GrowTransfer(u32 required) {
     std::swap(memory_size, replacement->memory_size);
     std::swap(stream_buffer_size, replacement->stream_buffer_size);
     std::swap(is_coherent, replacement->is_coherent);
-    if (type == BufferType::Download && pending_downloads) {
-        replacement->pending_downloads = std::exchange(pending_downloads, 0);
+    if (type == BufferType::Download && !pending_downloads.empty()) {
+        replacement->pending_downloads.swap(pending_downloads);
         replacement->prior_download = std::move(prior_download);
         prior_download = std::move(replacement);
     }
@@ -213,12 +251,34 @@ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
         GrowTransfer(static_cast<u32>(required));
         bytes = is_coherent ? size : required;
     }
+    // Depth/stencil downloads also bind the reserved range as a storage buffer.
+    if (type == BufferType::Download)
+        alignment = std::max<u64>(alignment, instance.StorageMinAlignment());
     if (!is_coherent && alignment) {
         alignment = std::lcm<u64>(alignment, instance.NonCoherentAtomSize());
     }
+    u64 aligned = alignment ? Common::AlignUp<u64>(offset, alignment) : offset;
+    u64 wrapped = 0;
+    if (type == BufferType::Download) {
+        aligned = DownloadOffset(offset, bytes, alignment);
+        if (aligned + bytes > stream_buffer_size) {
+            wrapped = DownloadOffset(0, bytes, alignment);
+            if (wrapped + bytes > stream_buffer_size) {
+                if (padded() > std::numeric_limits<u32>::max()) {
+                    GpuFault::Report(GpuFault::Reason::Capacity, "download", "Oversized reservation");
+                    throw GpuFault::Cancelled{};
+                }
+                GrowTransfer(static_cast<u32>(padded()), true);
+                return Map(size, alignment);
+            }
+            // Do not lose an unwaited tail when a gap forces an early second wrap.
+            WaitPendingOperations(stream_buffer_size);
+        }
+        if (pending_downloads.size() == pending_downloads.capacity())
+            pending_downloads.reserve(std::max<std::size_t>(32, pending_downloads.size() * 2));
+    }
     size = static_cast<u32>(bytes);
     mapped_size = size;
-    const u64 aligned = alignment ? Common::AlignUp<u64>(offset, alignment) : offset;
     offset = static_cast<u32>(std::min(aligned, stream_buffer_size));
 
     bool invalidate{false};
@@ -227,7 +287,7 @@ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
         invalidate = true;
         invalidation_mark = current_watch_cursor;
         current_watch_cursor = 0;
-        offset = 0;
+        offset = static_cast<u32>(wrapped);
 
         // Swap watches and reset waiting cursors.
         std::swap(previous_watches, current_watches);
@@ -277,7 +337,8 @@ void StreamBuffer::Commit(u32 size) {
     }
 
     if (type == BufferType::Download) {
-        ++pending_downloads;
+        const auto pos = std::ranges::lower_bound(pending_downloads, offset, {}, &DownloadSpan::offset);
+        pending_downloads.insert(pos, DownloadSpan{offset, size});
     }
     offset += size;
 
@@ -307,9 +368,7 @@ void StreamBuffer::Invalidate(u32 at, u32 size, const u8* address) {
         GpuFault::Report(GpuFault::Reason::Capacity, "readback", "Unknown mapping");
         throw GpuFault::Cancelled{};
     }
-    if (pending_downloads) {
-        --pending_downloads;
-    }
+    ReleaseSpan(at);
     if (is_coherent || type != BufferType::Download || size == 0) {
         return;
     }

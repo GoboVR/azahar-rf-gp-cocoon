@@ -9,4 +9,6 @@
     <string name="state_slot_unavailable">Slot %1$d · Unreadable (protected)</string>
     <string name="state_slot_changed">The slot changed, is unreadable, or belongs to an incompatible build. Nothing was overwritten. Reopen the menu or save to a different slot.</string>
     <string name="state_model_mismatch">This state uses a different 3DS model. Select the original Old 3DS or New 3DS setting and restart the game before loading.</string>
+    <string name="state_resume_first">Resume emulation before saving or loading.</string>
+    <string name="state_slot_incompatible">Slot %1$d · Incompatible version (protected)</string>
 </resources>

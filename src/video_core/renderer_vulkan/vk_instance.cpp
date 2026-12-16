@@ -9,6 +9,9 @@
 
 #include "common/assert.h"
 #include "common/gpu_fault.h"
+#ifdef ANDROID
+#include "common/gp_driver_status.h"
+#endif
 #include "common/diagnostics.h"
 #include "common/settings.h"
 #include "common/trace_markers.h"
@@ -649,15 +652,15 @@ bool Instance::CreateDevice() {
                 .sampleRateShading = features.sampleRateShading,
                 .logicOp = features.logicOp,
                 .samplerAnisotropy = features.samplerAnisotropy,
-                .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics,
-                .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
-                .shaderClipDistance = features.shaderClipDistance,
                 // ETC1 textures kept in their blocks (Instance::GetEtcBlockTraits)
                 .textureCompressionETC2 = features.textureCompressionETC2,
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                 // Measuring: how often the pixels of a render pass are shaded (GpuPassMeter)
                 .pipelineStatisticsQuery = features.pipelineStatisticsQuery,
 #endif
+                .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics,
+                .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
+                .shaderClipDistance = features.shaderClipDistance,
             },
         },
         vk::PhysicalDevicePortabilitySubsetFeaturesKHR{},
@@ -886,6 +889,10 @@ void Instance::CollectToolingInfo() {
 
     LOG_INFO(Render_Vulkan, "VK_DRIVER: {}", driver_name);
     LOG_INFO(Render_Vulkan, "VK_DEVICE: {}", model_name);
+#ifdef ANDROID
+    Common::GpuDriverStatus::Set(fmt::format("{}  ·  Vulkan {}\n{}  {}", model_name, api_version,
+                                             driver_name, driver_info));
+#endif
     LOG_INFO(Render_Vulkan, "VK_VERSION: {}", api_version);
     // What the driver says of its own build, which is what tells two logs apart that come from
     // the same device with different drivers

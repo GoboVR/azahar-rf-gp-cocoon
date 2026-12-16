@@ -63,6 +63,7 @@ struct GPU::Impl {
         /// The game was told at hand-over that this is done: what the decoder raises for it
         /// is not raised again
         bool early{};
+        bool blocked_late_reads{};
         std::vector<Service::GSP::InterruptId> early_ids;
         /// The delay each of them was told with
         std::vector<u64> early_delays;

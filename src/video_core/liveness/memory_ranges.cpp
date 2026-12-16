@@ -83,8 +83,7 @@ void MemoryRanges::Remove(const MemoryRange& range) {
         return;
     }
     CutOutRange(ranges, range, std::identity{});
-    if (!gaps.empty()) {
-        CutOutRange(gaps, range, &Gaps::range);
+    if (!gaps.empty() && CutOutRange(gaps, range, &Gaps::range)) {
         SortGaps();
     }
 }

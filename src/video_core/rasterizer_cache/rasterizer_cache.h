@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <type_traits>
 #include <boost/container/small_vector.hpp>
 #include <boost/range/iterator_range.hpp>
@@ -16,6 +17,7 @@
 #include "common/settings.h"
 #include "common/trace_markers.h"
 #include "core/memory.h"
+#include "core/memory/late_writes.h"
 #include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/frame_liveness.h"
 #include "video_core/frame_state_dump.h"
@@ -55,6 +57,10 @@ RasterizerCache<T>::RasterizerCache(Memory::MemorySystem& memory_,
       use_custom_textures{Settings::values.custom_textures.GetValue()} {
     using TextureConfig = Pica::TexturingRegs::TextureConfig;
     bottom_scale_factor = renderer.GetBottomResolutionScaleFactor();
+
+    for (auto& bucket : reuse_buckets) {
+        bucket.first = bucket.last = sentenced.end();
+    }
 
     // Create null handles for all cached resources
     void(slot_surfaces.insert(runtime, SurfaceParams{
@@ -161,7 +167,11 @@ void RasterizerCache<T>::TickFrame() {
         if (use_custom_textures) {
             custom_tex_manager.FindCustomTextures();
         }
-        UnregisterAll();
+        // Raw, unfiltered texture uploads have no dependency on the display
+        // scale. Render targets and mixed changes still require invalidation.
+        UnregisterAll(resolution_scale_changed && !sample_count_changed &&
+                      !use_custom_texture_changed && !use_custom_textures &&
+                      filter == Settings::TextureFilter::NoFilter);
     }
 }
 
@@ -204,11 +214,20 @@ typename RasterizerCache<T>::TargetUse& RasterizerCache<T>::NoteTargetUse() {
 
 template <class T>
 void RasterizerCache<T>::Sentence(SurfaceId surface_id) {
+    auto& bucket = ReuseBucket(slot_surfaces[surface_id].addr);
     sentenced.push_back(Sentenced{
         .surface_id = surface_id,
         .last_used_tick = runtime.GetResourceTick(),
         .frame = late_frame,
+        .previous = bucket.last,
+        .next = sentenced.end(),
     });
+    const auto it = std::prev(sentenced.end());
+    if (bucket.last == sentenced.end())
+        bucket.first = it;
+    else
+        bucket.last->next = it;
+    bucket.last = it;
 }
 
 template <class T>
@@ -237,7 +256,7 @@ void RasterizerCache<T>::RunGarbageCollector(bool at_once) {
             continue;
         }
         ready.push_back(surface_id);
-        it = sentenced.erase(it);
+        it = RemoveRetired(it);
     }
     if (ready.empty()) {
         return;
@@ -2076,6 +2095,12 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
         .texture_rect = surface.GetSubRect(load_info),
         .texture_level = surface.LevelOf(load_info.addr),
     };
+#ifdef __ANDROID__
+    if constexpr (requires { surface.NoteFontUpload(upload_data, true); }) {
+        surface.NoteFontUpload(upload_data, load_info.addr == surface.addr &&
+                                           load_info.end == surface.end);
+    }
+#endif
     surface.Upload(upload, staging);
 }
 
@@ -2215,7 +2240,8 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
 }
 
 template <class T>
-void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
+void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval,
+                                         std::vector<DownloadJob>* batch) {
     MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
     // GPU -> guest memory readback; typically forces the CPU to wait for the GPU.
     CITRA_TRACE_SCOPE("Surface::Download");
@@ -2248,8 +2274,13 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
                      surface.is_tiled, surface.stride, surface.levels, surface.width,
                      surface.height, surface.addr);
 
-    const auto staging = runtime.FindStaging(
-        flush_info.width * flush_info.height * surface.GetInternalBytesPerPixel(), false);
+    const u32 bytes = flush_info.width * flush_info.height * surface.GetInternalBytesPerPixel();
+    if constexpr (requires { runtime.CanAppendDownload(bytes); }) {
+        if (batch && !batch->empty() &&
+            (batch->size() >= 8 || !runtime.CanAppendDownload(bytes)))
+            CompleteDownloads(*batch);
+    }
+    const auto staging = runtime.FindStaging(bytes, false);
 
     const BufferTextureCopy download = {
         .buffer_offset = staging.offset,
@@ -2257,17 +2288,43 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
         .texture_rect = surface.GetSubRect(flush_info),
         .texture_level = surface.LevelOf(flush_start),
     };
+    const DownloadJob job{flush_info, staging, flush_start, flush_end,
+                          runtime.NeedsConversion(surface)};
+    if constexpr (requires { runtime.CompleteDownloads(); }) {
+        if (batch) {
+            batch->push_back(job);
+            surface.Download(download, staging, false);
+            return;
+        }
+    }
     surface.Download(download, staging);
     runtime.InvalidateStaging(staging);
+    DecodeDownload(job);
+}
 
-    MemoryRef dest_ptr = memory.GetPhysicalRef(flush_start);
-    if (!dest_ptr) [[unlikely]] {
-        return;
+template <class T>
+void RasterizerCache<T>::DecodeDownload(const DownloadJob& job) {
+    MemoryRef dest = memory.GetPhysicalRef(job.start);
+    if (dest) {
+        const auto bytes = dest.GetWriteBytes(job.end - job.start);
+        EncodeTexture(job.info, job.start, job.end, job.staging.mapped, bytes, job.convert);
     }
+}
 
-    const auto download_dest = dest_ptr.GetWriteBytes(flush_end - flush_start);
-    EncodeTexture(flush_info, flush_start, flush_end, staging.mapped, download_dest,
-                  runtime.NeedsConversion(surface));
+template <class T>
+void RasterizerCache<T>::CompleteDownloads(std::vector<DownloadJob>& jobs) {
+    if constexpr (requires { runtime.CompleteDownloads(); }) {
+        if (jobs.empty())
+            return;
+        runtime.CompleteDownloads();
+        for (auto& job : jobs) {
+            const auto staging = job.staging;
+            job.staging.size = 0; // Invalidate releases the reservation before calling the driver.
+            runtime.InvalidateStaging(staging);
+            DecodeDownload(job);
+        }
+        jobs.clear();
+    }
 }
 
 template <class T>
@@ -2545,10 +2602,16 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
 template <class T>
 void RasterizerCache<T>::ClearAll(bool flush) {
     const auto flush_interval = PageMap::interval_type::right_open(0x0, 0xFFFFFFFF);
+    // Late copies never removed dirty ownership. Return their CPU reservations
+    // before the full writeback, which still reads all dirty data from the GPU.
+    for (std::size_t i = 0; i < late_readback_policy.Count(); ++i)
+        CancelLateReadback(i);
     // Force flush all surfaces from the cache
     if (flush) {
         WriteBack(0x0, 0xFFFFFFFF);
     }
+    if constexpr (requires { runtime.ReleaseReadbacks(); })
+        runtime.ReleaseReadbacks();
     // Unregister every cached surface cleanly so Vulkan images/framebuffers are released
     // instead of leaking when the GPU/rasterizer is reused across save-state loads.
     for (auto& [page, surfaces] : page_table) {
@@ -2576,9 +2639,9 @@ void RasterizerCache<T>::ClearAll(bool flush) {
     cached_pages -= flush_interval;
     dirty_regions.clear();
     page_table.clear();
+    late_readback_policy.Reset();
+    late_readback_states = {};
     if (!flush) {
-        late_readback_policy.Reset();
-        late_readback_states = {};
         downscaled_target_policy.Reset();
         blur_target_policy.Reset();
         scale_policy.Reset();
@@ -2588,21 +2651,39 @@ void RasterizerCache<T>::ClearAll(bool flush) {
 }
 
 template <class T>
-void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size) {
+void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, bool game_read) {
     if (frame_liveness != nullptr) {
         frame_liveness->NoteGuestRead(addr, size);
     }
-    WriteBack(addr, size);
+    WriteBack(addr, size, {}, game_read);
 }
 
 template <class T>
-void RasterizerCache<T>::WriteBack(PAddr addr, u32 size, SurfaceId flush_surface_id) {
+void RasterizerCache<T>::WriteBack(PAddr addr, u32 size, SurfaceId flush_surface_id,
+                                  bool game_read) {
     if (size == 0) [[unlikely]] {
         return;
     }
 
     const SurfaceInterval flush_interval(addr, addr + size);
     SurfaceRegions flushed_intervals;
+    // Only full flushes can defer the CPU copy. Normal guest reads still
+    // observe each write immediately, and fills are ordering boundaries.
+    std::vector<DownloadJob> jobs;
+    std::vector<DownloadJob>* batch = nullptr;
+    if constexpr (requires { runtime.CompleteDownloads(); }) {
+        if (!addr && size == 0xFFFFFFFF && !flush_surface_id && !dirty_regions.empty()) {
+            jobs.reserve(8);
+            batch = &jobs;
+        }
+    }
+    SCOPE_EXIT({
+        if constexpr (requires { runtime.AbandonStaging(StagingData{}); }) {
+            for (const auto& job : jobs)
+                if (job.staging.size)
+                    runtime.AbandonStaging(job.staging);
+        }
+    });
 
     for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, flush_interval)) {
         if (flush_surface_id && surface_id != flush_surface_id) {
@@ -2612,20 +2693,33 @@ void RasterizerCache<T>::WriteBack(PAddr addr, u32 size, SurfaceId flush_surface
         // Small sizes imply that this most likely comes from the cpu, flush the entire region
         // the point is to avoid thousands of small writes every frame if the cpu decides to
         // access that region, anything higher than 8 you're guaranteed it comes from a service
-        const auto interval = size <= 8 ? region : region & flush_interval;
         Surface& surface = slot_surfaces[surface_id];
+        // A narrow DMA inside one fully dirty small target can use the same
+        // single download as a CPU read. Seed all guest bytes before promotion.
+        const bool small_target = game_read && size > 8 && size < surface.size &&
+                                  surface.type == SurfaceType::Color &&
+                                  LateReadbackPolicy::IsEligible(surface.width, surface.height,
+                                                                 surface.levels) &&
+                                  region == surface.GetInterval() &&
+                                  boost::icl::contains(region, flush_interval);
+        const auto interval = size <= 8 || small_target ? region : region & flush_interval;
         ASSERT_MSG(surface.IsRegionValid(interval), "Region owner has invalid regions");
 
         const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 0.f, 1.f},
                                "RasterizerCache::FlushRegion (from {:#x} to {:#x})",
                                interval.lower(), interval.upper()};
 
+        // A full page read can bypass the late-read exemption. Never allow a
+        // previous frame to overwrite this synchronous copy, even on the same surface.
+        if (active_late_reads)
+            CancelLateReadbacksOver(interval.lower(), interval.upper() - interval.lower());
         SCOPE_EXIT({ flushed_intervals += interval; });
         // The emulated memory is about to change under whoever reads it in place
         if (on_guest_write) {
             on_guest_write(interval.lower(), interval.upper() - interval.lower());
         }
         if (surface.type == SurfaceType::Fill) {
+            CompleteDownloads(jobs);
             DownloadFillSurface(surface, interval);
             continue;
         }
@@ -2638,10 +2732,15 @@ void RasterizerCache<T>::WriteBack(PAddr addr, u32 size, SurfaceId flush_surface
             if (boost::icl::is_empty(download_interval)) {
                 continue;
             }
-            DownloadSurface(surface, download_interval);
+            DownloadSurface(surface, download_interval, batch);
         }
     }
 
+    CompleteDownloads(jobs);
+    // Use the original dirty ownership to identify candidates, but only grant
+    // the next ticket once the guest has received this read's fresh data.
+    if (game_read)
+        NoteReadbackForGame(addr, size, flushed_intervals);
     // Reset dirty regions
     dirty_regions -= flushed_intervals;
 }
@@ -2653,7 +2752,8 @@ void RasterizerCache<T>::FlushAll() {
 }
 
 template <class T>
-void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region_owner_id) {
+void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region_owner_id,
+                                           const Common::Rectangle<u32>* draw) {
     if (size == 0) [[unlikely]] {
         return;
     }
@@ -2671,6 +2771,8 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
         } else {
             region_owner.MarkValid(invalid_interval);
         }
+        if (active_late_reads)
+            TrackLateGpuWrite(addr, size, region_owner_id, draw);
     }
 
     boost::container::small_vector<SurfaceId, 4> remove_surfaces;
@@ -2712,6 +2814,8 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
         dirty_regions.erase(invalid_interval);
         // The game wrote there: what a fill or a list left is no longer known to be there
         // (Pica::PicaCore::PriorRules)
+        if (active_late_reads)
+            CancelLateReadbacksOver(addr, size);
         memory.NoteCpuWritten(addr, size);
     }
 
@@ -2728,6 +2832,14 @@ void RasterizerCache<T>::InvalidateRows(PAddr addr, u32 row_size, u32 row_stride
     }
 
     const u32 size = (rows - 1) * row_stride + row_size;
+    for (u32 mask = active_late_reads; mask; mask &= mask - 1) {
+        const auto i = std::countr_zero(mask);
+        const auto& state = late_readback_states[i];
+        if (state.source != region_owner_id &&
+            LateReadbackPolicy::TouchesRows(state.layout.addr, state.layout.size, addr, row_size,
+                                           row_stride, rows))
+            CancelLateReadback(i);
+    }
     DropReadable(addr, size);
     memory.NoteGpuWritten(addr, size);
     Surface& region_owner = slot_surfaces[region_owner_id];
@@ -2959,7 +3071,8 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
         // match in flight as a fallback. A miss needs no Vulkan timeline refresh at all.
         auto it = sentenced.end();
         auto early = sentenced.end();
-        for (auto cur = sentenced.begin(); cur != sentenced.end(); ++cur) {
+        auto& bucket = ReuseBucket(params.addr);
+        for (auto cur = bucket.first; cur != sentenced.end(); cur = cur->next) {
             if (!matches(*cur)) {
                 continue;
             }
@@ -2996,7 +3109,7 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                          resource_free_tick);
             }
             const SurfaceId surface_id = it->surface_id;
-            sentenced.erase(it);
+            RemoveRetired(it);
             return surface_id;
         }
         if (params.type != SurfaceType::Texture) {
@@ -3043,6 +3156,12 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
         runtime.NoteSurfaceRemoved(surface);
     }
 
+    // Once uncovered the CPU can write without calling InvalidateRegion.
+    for (u32 mask = active_late_reads; mask; mask &= mask - 1) {
+        const auto i = std::countr_zero(mask);
+        if (late_readback_states[i].source == surface_id)
+            CancelLateReadback(i);
+    }
     surface.flags &= ~SurfaceFlagBits::Registered;
     UpdatePagesCachedCount(surface.addr, surface.size, -1);
     ForEachPage(surface.addr, surface.size, [this, surface_id](u64 page) {
@@ -3078,11 +3197,18 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
 }
 
 template <class T>
-void RasterizerCache<T>::UnregisterAll() {
+void RasterizerCache<T>::UnregisterAll(bool keep_native_textures) {
     FlushAll();
+    renderer.NotifyScreenChanged();
     for (auto& [page, surfaces] : page_table) {
-        while (!surfaces.empty()) {
-            UnregisterSurface(surfaces.back());
+        for (std::size_t i = surfaces.size(); i > 0; --i) {
+            const auto id = surfaces[i - 1];
+            const auto& surface = slot_surfaces[id];
+            if (keep_native_textures && surface.type == SurfaceType::Texture &&
+                surface.res_scale == Common::ResolutionScale{} && !surface.IsCustom() &&
+                !surface.half_scale_x && !surface.half_scale_y && surface.sample_count == 1)
+                continue;
+            UnregisterSurface(id);
         }
     }
     runtime.Finish();
@@ -3090,57 +3216,126 @@ void RasterizerCache<T>::UnregisterAll() {
 }
 
 template <class T>
-void RasterizerCache<T>::NoteReadbackForGame(PAddr addr, u32 size) {
+void RasterizerCache<T>::NoteReadbackForGame(PAddr addr, u32 size,
+                                              const SurfaceRegions& flushed) {
     if (size == 0 || dirty_regions.empty()) {
         return;
     }
     const SurfaceInterval interval(addr, addr + size);
-    for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, interval)) {
-        const Surface& surface = slot_surfaces[surface_id];
-        if (surface.type != SurfaceType::Color ||
-            !LateReadbackPolicy::IsEligible(surface.width, surface.height, surface.levels)) {
+    // A qualifying target must own every dirty fragment of this read.
+    const auto first = dirty_regions.lower_bound(interval);
+    if (first == dirty_regions.end() || first->first.lower() >= interval.upper())
+        return;
+    const auto surface_id = first->second;
+    const Surface& surface = slot_surfaces[surface_id];
+    if (surface.type != SurfaceType::Color ||
+        !LateReadbackPolicy::IsEligible(surface.width, surface.height, surface.levels) ||
+        !LateReadbackPolicy::CoversRead(surface.addr, surface.size, addr, size)) {
+        return;
+    }
+    // A whole-target exemption is safe only for an intact, unaliased image.
+    const auto whole = surface.GetInterval();
+    if (!surface.IsRegionValid(whole))
+        return;
+    for (const auto& [part, owner] : RangeFromInterval(dirty_regions, whole)) {
+        if (owner != surface_id || !boost::icl::contains(flushed, part))
+            return;
+    }
+    const auto decision = late_readback_policy.NoteRead(surface.addr, surface.size, late_frame);
+    if (!decision.promoted) {
+        return;
+    }
+    if (decision.newly_promoted) {
+        LOG_INFO(HW_GPU,
+                 "The game reads a {}x{} image back every frame (at {:08X}): it gets it a "
+                 "frame late from here on, without the wait for the GPU",
+                 surface.width, surface.height, surface.addr);
+    }
+    auto& state = late_readback_states[decision.slot];
+    if (state.ticket)
+        return;
+    state.ticket = memory.ExemptReads(surface.addr, surface.size);
+    state.source = surface_id;
+    state.layout = surface;
+    active_late_reads |= u32{1} << decision.slot;
+}
+
+template <class T>
+void RasterizerCache<T>::CancelLateReadback(std::size_t slot) {
+    auto& state = late_readback_states[slot];
+    if (!state.ticket)
+        return;
+    memory.RevokeLateWrite(state.layout.addr, state.layout.size, state.ticket);
+    if constexpr (requires { runtime.AbandonStaging(StagingData{}); }) {
+        if (state.staging.size)
+            runtime.AbandonStaging(state.staging);
+    }
+    state = {};
+    active_late_reads &= ~(u32{1} << slot);
+    late_readback_policy.Retire(slot);
+}
+
+template <class T>
+void RasterizerCache<T>::CancelLateReadbacksOver(PAddr addr, u32 size) {
+    for (u32 mask = active_late_reads; mask; mask &= mask - 1) {
+        const auto i = std::countr_zero(mask);
+        const auto& layout = late_readback_states[i].layout;
+        if (addr < layout.end && layout.addr < u64{addr} + size)
+            CancelLateReadback(i);
+    }
+}
+
+template <class T>
+void RasterizerCache<T>::TrackLateGpuWrite(PAddr addr, u32 size, SurfaceId owner,
+                                            const Common::Rectangle<u32>* draw) {
+    const Surface& next = slot_surfaces[owner];
+    for (u32 mask = active_late_reads; mask; mask &= mask - 1) {
+        const auto i = std::countr_zero(mask);
+        auto& state = late_readback_states[i];
+        if (state.source == owner || addr >= state.layout.end ||
+            u64{addr} + size <= state.layout.addr)
             continue;
-        }
-        const auto decision = late_readback_policy.NoteRead(surface.addr, surface.size, late_frame);
-        if (!decision.promoted) {
-            continue;
-        }
-        if (decision.newly_promoted) {
-            LOG_INFO(HW_GPU,
-                     "The game reads a {}x{} image back every frame (at {:08X}): it gets it a "
-                     "frame late from here on, without the wait for the GPU",
-                     surface.width, surface.height, surface.addr);
-        }
-        // This read still waits, and leaves memory as the surface is; the next ones do not
-        memory.ExemptReads(surface.addr, surface.size);
+
+        // Only a whole clear followed by a matching draw can keep the permit.
+        // Its state transition also rejects a second clear or a revoked delivery.
+        const auto& layout = state.layout;
+        const bool whole = addr == layout.addr && size == layout.size;
+        const bool clear = whole && next.type == SurfaceType::Fill;
+        const bool redraw = whole && draw && next.type == SurfaceType::Color && next == layout &&
+                            *draw == next.GetRect() && next.IsRegionValid(layout.GetInterval());
+        if ((clear || redraw) && memory.SuspendLateWrite(addr, size, state.ticket, clear))
+            state.source = owner;
+        else
+            CancelLateReadback(i);
     }
 }
 
 template <class T>
 void RasterizerCache<T>::ServeLateReadbacks() {
-    for (std::size_t i = 0; i < late_readback_policy.Count(); i++) {
-        const auto& policy_entry = late_readback_policy.EntryAt(i);
-        if (!policy_entry.late) {
-            continue;
-        }
+    for (u32 mask = active_late_reads; mask; mask &= mask - 1) {
+        const auto i = std::countr_zero(mask);
         LateReadbackState& state = late_readback_states[i];
-        if (state.pending && runtime.GetResourceFreeTick() >= state.pending_tick) {
-            runtime.InvalidateStaging(state.staging);
-            std::vector<u8> bytes(state.info.end - state.info.addr);
-            EncodeTexture(state.info, state.info.addr, state.info.end, state.staging.mapped, bytes,
-                          state.convert);
-            memory.PostLateWrite(state.info.addr, std::move(bytes));
-            state.pending = false;
-        }
-        if (state.pending) {
+        if (!state.ticket->Active()) {
+            CancelLateReadback(i);
             continue;
         }
-        // What the host GPU holds newer of it now, if anything
-        const SurfaceInterval whole(policy_entry.addr, policy_entry.addr + policy_entry.size);
+        if (state.staging.size) {
+            if (runtime.GetResourceFreeTick() < state.pending_tick)
+                continue;
+            std::vector<u8> bytes(state.info.end - state.info.addr);
+            const auto staging = state.staging;
+            state.staging.size = 0;
+            runtime.InvalidateStaging(staging);
+            EncodeTexture(state.info, state.info.addr, state.info.end, staging.mapped, bytes,
+                          state.convert);
+            memory.PostLateWrite(state.info.addr, std::move(bytes), state.ticket);
+        }
+        const auto whole = state.layout.GetInterval();
         for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, whole)) {
             Surface& surface = slot_surfaces[surface_id];
-            if (surface.addr != policy_entry.addr || surface.size != policy_entry.size ||
-                surface.type != SurfaceType::Color || !surface.IsRegionValid(whole)) {
+            if (surface_id != state.source || surface.addr != state.layout.addr ||
+                surface.size != state.layout.size || surface.type != SurfaceType::Color ||
+                !surface.IsRegionValid(whole)) {
                 continue;
             }
             const SurfaceParams info = surface.FromInterval(whole);
@@ -3150,14 +3345,13 @@ void RasterizerCache<T>::ServeLateReadbacks() {
                 .buffer_offset = staging.offset,
                 .buffer_size = staging.size,
                 .texture_rect = surface.GetSubRect(info),
-                .texture_level = surface.LevelOf(policy_entry.addr),
+                .texture_level = surface.LevelOf(state.layout.addr),
             };
             state.pending_tick = runtime.GetResourceTick();
             surface.Download(download, staging, false);
             state.staging = staging;
             state.info = info;
             state.convert = runtime.NeedsConversion(surface);
-            state.pending = true;
             // On its way to the GPU now, not with the next frame's work
             runtime.Finish();
             break;

@@ -512,11 +512,11 @@ object FileUtil {
 
     fun copyToExternalStorage(sourceFile: Uri, destinationDir: DocumentFile): DocumentFile? {
         val filename = getFilename(sourceFile)
-        val destinationFile = destinationDir.createFile("application/zip", filename)!!
+        val destinationFile = destinationDir.createFile("application/zip", filename) ?: return null
         destinationFile.outputStream().use { os ->
             sourceFile.inputStream().use { it.copyTo(os) }
         }
-        return destinationDir.findFile(filename)
+        return destinationFile
     }
 
     fun isRootTreeUri(uri: Uri): Boolean {
@@ -577,13 +577,16 @@ object FileUtil {
         }
 
     fun DocumentFile.inputStream(): InputStream =
-        CitraApplication.appContext.contentResolver.openInputStream(uri)!!
+        CitraApplication.appContext.contentResolver.openInputStream(uri)
+            ?: throw IOException("Document provider returned no stream")
 
     fun DocumentFile.outputStream(): OutputStream =
-        CitraApplication.appContext.contentResolver.openOutputStream(uri)!!
+        CitraApplication.appContext.contentResolver.openOutputStream(uri)
+            ?: throw IOException("Document provider returned no stream")
 
     fun Uri.inputStream(): InputStream =
-        CitraApplication.appContext.contentResolver.openInputStream(this)!!
+        CitraApplication.appContext.contentResolver.openInputStream(this)
+            ?: throw IOException("Document provider returned no stream")
 
     fun Uri.outputStream(): OutputStream =
         CitraApplication.appContext.contentResolver.openOutputStream(this)!!

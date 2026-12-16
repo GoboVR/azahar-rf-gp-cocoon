@@ -2,6 +2,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#ifdef ANDROID
+#include "common/android_session.h"
+#endif
 #include "common/gpu_fault.h"
 #include "common/checked.h"
 #include "common/hitch_tracker.h"
@@ -138,7 +141,10 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
         return;
     }
 
-    const u32 num_images = swapchain.GetImageCount();
+    // The synchronous path draws into independent offscreen frames. A lost
+    // surface can leave the first swapchain empty. Keep one frame so the copy
+    // path can wait for its replacement or cancel without a zero-count allocation.
+    const u32 num_images = std::max(1u, swapchain.GetImageCount());
     const vk::Device device = instance.GetDevice();
 
     const vk::CommandPoolCreateInfo pool_info = {
@@ -410,6 +416,15 @@ void PresentWindow::DestroyImageFrames() {
     acquire_semaphores.clear();
 }
 
+bool PresentWindow::Interrupted() const {
+#ifdef ANDROID
+    return closing || AndroidSession::PresentationInterrupted() ||
+           (!is_main_window && !emu_window.IsVisible());
+#else
+    return closing;
+#endif
+}
+
 Frame* PresentWindow::GetRenderFrame() {
     MICROPROFILE_SCOPE(Vulkan_WaitPresent);
     // Blocks when all presentation frames are queued or still being presented.
@@ -429,10 +444,10 @@ Frame* PresentWindow::GetRenderFrame() {
                 frame_cv.notify_all();
             }
             // (All of them under way: the render thread is that far behind. Waited for.)
-            if (!GpuFault::Wait(free_cv, lock, [this] { return !late_in_use[next_late_frame] || closing; })) {
+            if (!GpuFault::Wait(free_cv, lock, [this] { return !late_in_use[next_late_frame] || Interrupted(); })) {
                 throw GpuFault::Cancelled{};
             }
-            if (late_in_use[next_late_frame]) {
+            if (Interrupted() || late_in_use[next_late_frame]) {
                 // (The window is going away, and this place is still the render thread's: no
                 // frame is drawn any more)
                 return nullptr;
@@ -460,11 +475,11 @@ Frame* PresentWindow::GetRenderFrame() {
             waits_for_image = free_queue.empty();
             frame_cv.notify_all();
         }
-        if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty() || surface_lost; })) {
+        if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty() || surface_lost || Interrupted(); })) {
             throw GpuFault::Cancelled{};
         }
         waits_for_image = false;
-        if (free_queue.empty()) {
+        if (Interrupted() || surface_lost || free_queue.empty()) {
             return nullptr;
         }
         Frame* frame = free_queue.front();
@@ -475,10 +490,13 @@ Frame* PresentWindow::GetRenderFrame() {
 
     // Wait for free presentation frames
     std::unique_lock lock{free_mutex};
-    if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty(); })) {
+    if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty() || Interrupted(); })) {
         throw GpuFault::Cancelled{};
     }
 
+    if (Interrupted()) {
+        return nullptr;
+    }
     // Take the frame from the queue
     Frame* frame = free_queue.front();
     free_queue.pop();
@@ -488,6 +506,10 @@ Frame* PresentWindow::GetRenderFrame() {
     unsigned interruptions = 0;
     for (;;) {
         GpuFault::Check();
+        if (Interrupted()) {
+            free_queue.push(frame);
+            return nullptr;
+        }
         const auto result = device.waitForFences(1, &frame->present_done, false, 250000000);
         if (result == vk::Result::eSuccess) {
             break;
@@ -516,7 +538,7 @@ void PresentWindow::BindLate(Frame* frame) {
             late_waits = true;
             UpdateImageWait();
         }
-        if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty() || surface_lost || closing; })) {
+        if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty() || surface_lost || Interrupted(); })) {
             throw GpuFault::Cancelled{};
         }
         if (late_waits) {
@@ -526,7 +548,7 @@ void PresentWindow::BindLate(Frame* frame) {
         waits_for_image = false;
         late_unbound--;
         // (Images made anew since may be of another size than what is drawn for this one)
-        if (!free_queue.empty() && !surface_lost && !closing &&
+        if (!free_queue.empty() && !surface_lost && !Interrupted() &&
             frame->generation == image_generation) {
             image = free_queue.front();
             free_queue.pop();
@@ -569,7 +591,7 @@ void PresentWindow::UpdateImageWait() {
 
 void PresentWindow::UpdateDisplay() {
     pre_rotation.store(swapchain.GetPreRotation(), std::memory_order_relaxed);
-    if (!is_main_window) {
+    if (!is_main_window || swapchain.NeedsRecreation()) {
         return;
     }
     const bool timed = instance.IsDisplayTimingSupported();
@@ -644,6 +666,8 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
             late_in_use[static_cast<std::size_t>(frame - late_frames.data())] = false;
             free_cv.notify_all();
             if (!shown) {
+                if (!surface_lost)
+                    redraw_requested.store(true);
                 return;
             }
         }
@@ -782,7 +806,9 @@ void PresentWindow::DirectPresentThread(std::stop_token token) {
             images_held--;
         }
         frame_cv.notify_all();
-        if (IsOutdated()) {
+        if (swapchain.NeedsRecreation()) {
+            RemakeImages(true, token);
+        } else if (IsOutdated()) {
             RemakeImages(false, token);
         }
     }
@@ -888,6 +914,8 @@ bool PresentWindow::RemakeImages(bool new_surface, std::stop_token token) {
         std::scoped_lock lock{queue_mutex};
         surface_lost = false;
     }
+    // Queued frames belonged to the old images. The guest may now be static.
+    redraw_requested.store(true);
     return true;
 }
 
@@ -957,10 +985,12 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
             std::unique_lock lock{recreate_surface_mutex};
             if (!swapchain.CanReuseSurface() &&
                 !GpuFault::Wait(recreate_surface_cv, lock,
-                                [this] { return surface != next_surface || closing; })) {
+                                [this] {
+                                    return surface != next_surface || Interrupted();
+                                })) {
                 throw GpuFault::Cancelled{};
             }
-            if (closing) {
+            if (Interrupted()) {
                 return;
             }
             surface = next_surface;
@@ -996,7 +1026,23 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     if (is_main_window) {
         pacer.BeginImageWait(std::chrono::steady_clock::now());
     }
-    while (!swapchain.AcquireNextImage(closing)) {
+    while (!swapchain.AcquireNextImage([this] { return Interrupted(); })) {
+#ifdef ANDROID
+        if (Interrupted()) {
+            redraw_requested.store(true);
+            // No image was acquired. Consume render_ready and re-signal the
+            // frame fence so a reused renderer can draw again after a restore.
+            const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
+            const vk::SubmitInfo discard{
+                .waitSemaphoreCount = 1,
+                .pWaitSemaphores = &frame->render_ready,
+                .pWaitDstStageMask = &stage,
+            };
+            std::scoped_lock lock{scheduler.submit_mutex};
+            graphics_queue.submit(discard, frame->present_done);
+            return;
+        }
+#endif
         if (closing) {
             return;
         }
@@ -1137,6 +1183,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
             swapchain.Present(frame->present_id, frame->desired_time);
         } else {
             swapchain.Present(frame->present_id, frame->desired_time);
+        }
+        if (swapchain.NeedsRecreation()) {
+            redraw_requested.store(true);
         }
     }
 

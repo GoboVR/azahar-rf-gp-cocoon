@@ -101,11 +101,22 @@ class EmulationActivity : AppCompatActivity() {
     override fun onResumeFragments() {
         super.onResumeFragments()
         emulationViewModel.session?.let { NativeLibrary.deliverSessionEvents(it) }
+        deliverResumeLoad()
     }
 
-    private var isRotationBlocked: Boolean = true
-    private var isEmulationRunning: Boolean = false
-    private var isEmulationReady: Boolean = false
+    private fun deliverResumeLoad() {
+        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
+        val session = emulationViewModel.session ?: return
+        val slot = session.takeResumeLoad() ?: return
+        val generation = session.resumeGeneration.takeIf { it != 0L }
+            ?: NativeLibrary.getStateGeneration()
+        val target = processGame?.titleId ?: 0L
+        if (generation == 0L || (target != 0L && target != NativeLibrary.getRunningTitleId()) ||
+            !NativeLibrary.loadState(slot, generation)
+        ) {
+            Toast.makeText(this, R.string.state_busy, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private fun ensureUserDirectoryReady(): Boolean {
         if (DirectoryInitialization.areCitraDirectoriesReady()) return true
@@ -137,9 +148,7 @@ class EmulationActivity : AppCompatActivity() {
 
         screenAdjustmentUtil = ScreenAdjustmentUtil(this, windowManager)
 
-        // Block orientation until emulation is ready to prevent unneccesary
-        // surface recreation until the renderer is ready.
-        isRotationBlocked = true
+        // Keep the surface stable while the Activity creates its views.
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
 
         super.onCreate(savedInstanceState)
@@ -160,8 +169,7 @@ class EmulationActivity : AppCompatActivity() {
 
         binding = ActivityEmulationBinding.inflate(layoutInflater)
         gamepadEventHandler = GamepadEventHandler(screenAdjustmentUtil, this) {
-            val session = emulationViewModel.session
-            session != null && session.active && !session.ended &&
+            emulationViewModel.session?.canAcceptRequests == true &&
                 NativeLibrary.sEmulationActivity.get() === this && NativeLibrary.isRunning()
         }
         setContentView(binding.root)
@@ -188,7 +196,6 @@ class EmulationActivity : AppCompatActivity() {
 
         EmulationLifecycleUtil.addShutdownHook(onShutdown)
 
-        isEmulationRunning = true
         instance = this
 
         applyOrientationSettings() // Check for orientation settings at startup
@@ -200,14 +207,17 @@ class EmulationActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val launchUri = GameHelper.getLaunchUri(intent)
-        if (emulationViewModel.session?.ended == false &&
+        val session = emulationViewModel.session
+        if (session != null && !session.ended &&
             launchUri != null && launchUri != Uri.EMPTY &&
             launchUri == GameHelper.getLaunchUri(this.intent)
         ) {
             val requestedSlot = intent.getIntExtra("loadStateSlot", -1)
             if (requestedSlot >= 0) {
                 Log.info("[EmulationActivity] Loading save state slot $requestedSlot on running game")
-                if (!NativeLibrary.loadState(requestedSlot)) {
+                // singleTop delivers the intent while the fragment is paused.
+                val generation = NativeLibrary.getStateGeneration()
+                if (!session.queueResumeLoad(requestedSlot, generation)) {
                     Toast.makeText(this, R.string.state_busy, Toast.LENGTH_SHORT).show()
                 }
                 return
@@ -221,14 +231,13 @@ class EmulationActivity : AppCompatActivity() {
         setIntent(intent)
         NativeLibrary.playTimeManagerStop()
 
-        isEmulationReady = false
-        isRotationBlocked = true
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
         emulationViewModel.setEmulationStarted(false)
 
         processGame = GameHelper.getGameFromIntent(this, intent)
         val game = processGame
         loadGameSettings(game)
+        secondaryDisplayManager.updateDisplay()
 
         if (game != null && game.titleId != 0L) {
             NativeLibrary.playTimeManagerStart(game.titleId)
@@ -243,7 +252,6 @@ class EmulationActivity : AppCompatActivity() {
             intent.extras,
             NavOptions.Builder().setPopUpTo(R.id.emulationFragment, true).build()
         )
-        isEmulationRunning = true
         instance = this
     }
 
@@ -311,16 +319,8 @@ class EmulationActivity : AppCompatActivity() {
     // onWindowFocusChanged to prevent the unwanted status bar state.
     override fun onResume() {
         enableFullscreenImmersive()
-        if (isEmulationReady) {
-            // If emulation is ready then unblock rotation
-            isRotationBlocked = false
-            applyOrientationSettings()
-            emulationViewModel.setEmulationStarted(true)
-        } else {
-            if (!isRotationBlocked) {
-                applyOrientationSettings()
-            }
-        }
+        // The ViewModel survives rotation. A new process waits for its own launch callback.
+        if (emulationViewModel.emulationStarted.value) applyOrientationSettings()
         super.onResume()
         getSystemService(android.hardware.input.InputManager::class.java)
             ?.registerInputDeviceListener(padListener, null)
@@ -362,26 +362,11 @@ class EmulationActivity : AppCompatActivity() {
         NativeLibrary.reloadCameraDevices()
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putBoolean("isEmulationRunning", isEmulationRunning)
-        outState.putBoolean("isEmulationReady", isEmulationReady)
-        outState.putBoolean("isRotationBlocked", isRotationBlocked)
-    }
-
-    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
-        super.onRestoreInstanceState(savedInstanceState)
-        isEmulationRunning = savedInstanceState.getBoolean("isEmulationRunning", false)
-        isEmulationReady = savedInstanceState.getBoolean("isEmulationReady", false)
-        isRotationBlocked = savedInstanceState.getBoolean("isRotationBlocked", isRotationBlocked)
-    }
-
     override fun onDestroy() {
         if (::gamepadEventHandler.isInitialized) gamepadEventHandler.reset()
         EmulationLifecycleUtil.removeHook(onShutdown)
         val owner = NativeLibrary.sEmulationActivity.get() === this
         if (owner) NativeLibrary.playTimeManagerStop()
-        isEmulationRunning = false
         if (instance === this) instance = null
         secondaryDisplayManager.releasePresentation()
         secondaryDisplayManager.releaseVD()
@@ -435,11 +420,8 @@ class EmulationActivity : AppCompatActivity() {
 
     fun onEmulationStarted() {
         emulationViewModel.setEmulationStarted(true)
-        isEmulationReady = true
-        if (isRotationBlocked) {
-            isRotationBlocked = false
-            applyOrientationSettings()
-        }
+        deliverResumeLoad()
+        applyOrientationSettings()
         Toast.makeText(
             applicationContext,
             getString(R.string.emulation_menu_help),
@@ -485,8 +467,15 @@ class EmulationActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     @SuppressLint("GestureBackNavigation")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // TODO: Move this check into native code - prevents crash if input pressed before starting emulation
+        // Route Back to the loading screen without forwarding controller input
+        // to a core which is not ready yet.
         if (!NativeLibrary.isRunning()) {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    onBackPressedDispatcher.onBackPressed()
+                }
+                return true
+            }
             return false
         }
 
@@ -579,6 +568,6 @@ class EmulationActivity : AppCompatActivity() {
     companion object {
         private var instance: EmulationActivity? = null
         var processGame: Game? = null
-        fun isRunning(): Boolean = instance?.isEmulationRunning ?: false
+        fun isRunning(): Boolean = instance != null
     }
 }

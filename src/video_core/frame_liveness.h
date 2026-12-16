@@ -84,6 +84,9 @@ public:
     Vote OnFill(const FillFacts& facts) override;
     Vote OnTransfer(const TransferFacts& facts) override;
     void OnDone() override;
+    void Reset() override {
+        Forget();
+    }
     void OnFrameEnd(const FrameFacts& facts) override;
 
     /// Titles that are known not to cope with a missing right eye are left alone
@@ -198,7 +201,7 @@ private:
     void BeginStretch(u64 base);
     void GuestRead(const MemoryRange& range);
     void Mispredicted(const char* reader, const MemoryRange& range);
-    void LookAtLastFrames();
+    void LookAtLastFrames(u64 current_hash);
     const Step& StepAt(std::size_t index) const {
         return index < previous.size() ? previous[index] : current[index - previous.size()];
     }

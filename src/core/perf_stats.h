@@ -88,7 +88,7 @@ public:
     void EndSystemFrame();
     void EndGameFrame();
 
-    Results GetAndResetStats(std::chrono::microseconds current_system_time_us);
+    Results GetAndResetStats(std::chrono::microseconds current_system_time_us, bool restart = false);
 
     Results GetLastStats();
 
@@ -109,26 +109,16 @@ public:
      */
     double GetLastFrameTimeScale() const;
 
-    /**
-     * Has the same functionality as GetLastFrameTimeScale, but uses the mean frame time over the
-     * last 2 frames rather than only the frame time of the previous frame.
-     */
-    double GetStableFrameTimeScale() const;
-
     void AddArticBaseTraffic(u32 bytes) {
         artic_transmitted += bytes;
     }
 
     void ReportPerfArticEvent(PerfArticEventBits event, bool set) {
+        artic_events.Set(event, set);
         if (set) {
-            artic_events.Set(event, set);
-            prev_artic_event.Set(event, set);
-        } else {
-            artic_events.Set(event, set);
+            prev_artic_event.Set(event, true);
         }
     }
-    /// Boolean representing whether game_frames has been updated since last time it was presented
-    static bool game_frames_updated;
 
 private:
     mutable std::mutex object_mutex;
@@ -137,9 +127,8 @@ private:
     u64 title_id{0};
     /// Current index for writing to the perf_history array
     std::size_t current_index{0};
-    /// Stores an hour of historical frametime data useful for processing and tracking performance
-    /// regressions with code changes.
-    std::array<double, 216000> perf_history{};
+    /// Only [0, current_index) is read. Avoid clearing an hour of unused samples at startup.
+    std::array<double, 216000> perf_history;
 
     /// Point when the cumulative counters were reset
     Clock::time_point reset_point = Clock::now();
@@ -169,8 +158,6 @@ private:
     Clock::duration previous_frame_length = Clock::duration::zero();
     /// Duration of the last system frame, from BeginSystemFrame to EndSystemFrame
     Clock::duration last_system_frame_time = Clock::duration::zero();
-    /// Visible duration for the frame prior to previous_frame_length
-    Clock::duration previous_previous_frame_length = Clock::duration::zero();
 
     /// One system call in this many is timed and stands for the others, see
     /// BeginSVCProcessing
@@ -288,7 +275,6 @@ private:
     std::atomic<double> emulation_speed{1.0};
     Clock::time_point speed_stretch_start{};
     std::chrono::microseconds speed_stretch_emulated{0};
-    Clock::time_point speed_previous_frame{};
     std::array<double, 8> speed_frame_times{};
     std::size_t speed_frame_count = 0;
     std::array<double, 9> speed_stretches{};

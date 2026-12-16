@@ -33,6 +33,15 @@ public:
     ThreadCallback(std::shared_ptr<HLERequestContext> context_,
                    std::shared_ptr<HLERequestContext::WakeupCallback> callback_)
         : callback(std::move(callback_)), context(std::move(context_)) {}
+
+    ~ThreadCallback() override {
+        // Keep the request and client alive until the worker has stopped using them.
+        if (context && callback && !callback->SupportsSerialization()) {
+            context->cancelled = true;
+            callback.reset();
+        }
+    }
+
     void WakeUp(ThreadWakeupReason reason, std::shared_ptr<Thread> thread,
                 std::shared_ptr<WaitObject> object) {
         ASSERT(thread->status == ThreadStatus::WaitHleEvent);

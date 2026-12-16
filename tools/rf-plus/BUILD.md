@@ -106,10 +106,10 @@ git status --short
 
 ## GP 更新通道
 
-发布 GP 1.1.0 并启用可选崩溃反馈时，两个 Gradle 构建任务均需显式添加 `-PgpReportUrl=https://azahar-gp-console.pages.dev/v1/report`。缺省只提供本地摘要。自行分发的分支请改用自己的服务。部署与回归说明见[崩溃反馈](../gp-reports/README.md)。
+发布 GP 1.1.1 并启用可选崩溃反馈时，两个 Gradle 构建任务均需显式添加 `-PgpReportUrl=https://azahar-gp-console.pages.dev/v1/report`。缺省只提供本地摘要。自行分发的分支请改用自己的服务。部署与回归说明见[崩溃反馈](../gp-reports/README.md)。
 
 1.0.3 起，普通版和 Solo 都从 `BaruaBee/Azahar-RF-GP` 检查更新。上面的 RF 下载链接只供构建时提取依赖。正常构建得到普通版。Solo 使用相同的 Gradle 任务，增加 `-PgpStandalone=true`。分开保存两个任务的产物，Solo 用原有的独立密钥签名。检查两个包各自的包名、证书和递增的 versionCode。
 
-GitHub 标签格式为 `gp-v1.1.0`，两个附件分别命名为 `Azahar-RF-GP-1.1.0-arm64.apk` 和 `Azahar-RF-GP-1.1.0-Solo-arm64.apk`。发布测试版时请勾选 GitHub 的 Pre-release。使用三段数字，可追加一个小写字母，排序示例为 `1.0.2 < 1.0.2a < 1.0.3`。应用的 versionName 在 `-gp-` 之前的部分须与标签版本一致。同版本重传不会再次提示更新。
+GitHub 标签格式为 `gp-v1.1.1`，两个附件分别命名为 `Azahar-RF-GP-1.1.1-arm64.apk` 和 `Azahar-RF-GP-1.1.1-Solo-arm64.apk`。发布测试版时请勾选 GitHub 的 Pre-release。使用三段数字，可追加一个小写字母，排序示例为 `1.0.2 < 1.0.2a < 1.0.3`。应用的 versionName 在 `-gp-` 之前的部分须与标签版本一致。同版本重传不会再次提示更新。
 
 发布前核对两份 APK 的 SHA-256。更新器默认从 GitHub API 读取最近 30 条发布记录，限流或网络异常时尝试公开发布页，按通道和包型过滤，要求 GitHub 提供对应附件的 SHA-256。未找到对应包时不会切换到另一种包型。下载后还会检查文件大小、摘要、包名、版本名、证书及内部版本号，最后交给 Android 安装器确认。

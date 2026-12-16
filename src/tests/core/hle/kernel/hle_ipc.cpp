@@ -12,8 +12,70 @@
 #include "core/hle/kernel/hle_ipc.h"
 #include "core/hle/kernel/process.h"
 #include "core/hle/kernel/server_session.h"
+#include "core/hle/kernel/thread.h"
 
 namespace Kernel {
+
+TEST_CASE("Terminated IPC releases the save barrier after worker completion", "[kernel][savestate]") {
+    Core::Timing timing(1, 100);
+    timing.SetCurrentTimer(0);
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    KernelSystem kernel(memory, timing, [] {}, MemoryMode::NewProd, 1);
+    auto [server, client] = kernel.CreateSessionPair();
+    auto thread = std::make_shared<Thread>(kernel, 0);
+    thread->thread_id = 42;
+    thread->tls_address = Memory::TLS_AREA_VADDR;
+    auto context = std::make_shared<HLERequestContext>(kernel, std::move(server), thread);
+    Common::ThreadWorker worker(1, "IPC test");
+    bool replied = false;
+    const auto reply = [&](HLERequestContext&) { replied = true; };
+    SECTION("timer already queued") {
+        context->RunAsync([](auto&) { return 1000; }, reply, false);
+    }
+    SECTION("cross-thread wakeup arrives after Stop") {
+        context->RunOnThreadWorker(worker, [](auto&) { return 0; }, reply);
+        worker.WaitForRequests();
+    }
+    bool in_flight = false;
+    std::atomic_bool completed{};
+    SECTION("client terminated while the worker is still running") {
+        in_flight = true;
+        context->RunOnThreadWorker(worker, [&](auto& request) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!request.IsCancelled() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            completed = request.IsCancelled();
+            return 0;
+        }, reply);
+    }
+    REQUIRE(kernel.AreAsyncOperationsPending());
+    thread->Stop();
+    CHECK_FALSE(kernel.AreAsyncOperationsPending());
+    CHECK_FALSE(thread->wakeup_callback);
+    CHECK(context->IsCancelled());
+    CHECK(completed.load() == in_flight);
+    for (int i = 0; i < 3; ++i) {
+        auto timer = timing.GetTimer(0);
+        timer->AddTicks(timer->GetDowncount());
+        timer->Advance();
+        timer->SetNextSlice();
+    }
+    CHECK_FALSE(replied);
+    CHECK_FALSE(kernel.AreAsyncOperationsPending());
+}
+
+TEST_CASE("Restore starts a new performance interval", "[core][savestate]") {
+    using namespace std::chrono_literals;
+    auto stats = std::make_unique<Core::PerfStats>(0);
+    stats->GetAndResetStats(100s, true);
+    for (auto time : {40s, 120s}) {
+        stats->GetAndResetStats(time, true);
+        CHECK(stats->GetLastStats().emulation_speed == 0);
+        CHECK(stats->GetAndResetStats(time).emulation_speed == 0);
+    }
+}
 
 static std::shared_ptr<Object> MakeObject(Kernel::KernelSystem& kernel) {
     return kernel.CreateEvent(ResetType::OneShot);

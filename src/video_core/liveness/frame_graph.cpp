@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include "common/alignment.h"
 #include "video_core/liveness/frame_graph.h"
@@ -387,6 +388,8 @@ LivenessGraphSolver::SolveResult LivenessGraphSolver::Solve(
     std::span<const LivenessShownPlace> shown_places) {
     for (const KeptLook& kept : kept_looks) {
         if (!kept.valid || kept.after_hash != current_hash || kept.before_hash != previous_hash ||
+            !std::ranges::equal(kept.shown_ranges, shown_places, {}, std::identity{},
+                                &LivenessShownPlace::range) ||
             kept.before != previous || kept.after != current) {
             continue;
         }
@@ -403,7 +406,8 @@ LivenessGraphSolver::SolveResult LivenessGraphSolver::Solve(
 
     looks_made++;
     looks_in_a_row = std::min<u32>(looks_in_a_row + 1, 1u << 20);
-    const bool keep = previous.size() <= Thresholds::MOST_KEPT_STEPS &&
+    const bool keep = shown_places.size() <= Thresholds::MAX_SHOWN_PLACES &&
+                      previous.size() <= Thresholds::MOST_KEPT_STEPS &&
                       current.size() <= Thresholds::MOST_KEPT_STEPS &&
                       (looks_in_a_row <= Thresholds::KEEP_ALWAYS_UP_TO ||
                        looks_in_a_row % Thresholds::KEEP_STRIDE_AFTER == 0);
@@ -435,6 +439,10 @@ LivenessGraphSolver::SolveResult LivenessGraphSolver::Solve(
 
     if (keep) {
         KeptLook& kept = kept_looks[kept_next++ % Thresholds::KEPT_LOOKS];
+        kept.shown_ranges.clear();
+        for (const auto& place : shown_places) {
+            kept.shown_ranges.push_back(place.range);
+        }
         kept.before = previous;
         kept.after = current;
         kept.before_hash = previous_hash;

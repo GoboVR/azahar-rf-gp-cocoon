@@ -4,7 +4,22 @@
 
 package org.citra.citra_emu.features.settings.model
 
+import java.io.File
+import java.io.IOException
 import org.citra.citra_emu.features.settings.SettingKeys
+
+// ARM64 JIT code can fault under Houdini (MuMu). Check the active translator once,
+// not the advertised GPU or device model. Explicit global and game settings still win.
+private fun defaultCpuJit(): Boolean = try {
+    !File("/system/lib64/libhoudini.so").exists() ||
+        File("/proc/self/maps").useLines { lines ->
+            lines.none { it.endsWith("/libhoudini.so") }
+        }
+} catch (_: IOException) {
+    true
+} catch (_: SecurityException) {
+    true
+}
 
 enum class BooleanSetting(
     override val key: String,
@@ -117,7 +132,7 @@ enum class BooleanSetting(
         CitraSettings.SECTION_AUDIO,
         false
     ),
-    CPU_JIT(SettingKeys.use_cpu_jit(), CitraSettings.SECTION_CORE, true),
+    CPU_JIT(SettingKeys.use_cpu_jit(), CitraSettings.SECTION_CORE, defaultCpuJit()),
     USE_FASTINTERP(SettingKeys.use_fastinterp(), CitraSettings.SECTION_CORE, true),
     USE_NATIVE_EXECUTION(SettingKeys.use_native_execution(), CitraSettings.SECTION_CORE, false),
     HW_SHADER(SettingKeys.use_hw_shader(), CitraSettings.SECTION_RENDERER, true),

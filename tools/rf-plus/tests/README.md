@@ -24,6 +24,7 @@
 在下方 Stability2 测试基础上增加会话切换和故障留档回归。启动编号在切换游戏时分配，迟到的停止请求必须与当前编号匹配。显示表面就绪、着色器进度、错误弹窗和退出回调均按会话判断。读档进入恢复阶段后若有致命错误，即使同时退出也要保留记录。
 
 - 在仓库根目录运行 `python tools/rf-plus/tests/session_routing.py session_routing.cpp`，用 C++20 编译运行生成文件。该脚本提取当前 JNI 停止入口和核心循环判断，模拟旧页面迟到退出、正常取消及两种致命错误与停止重叠。
+- 运行 `python tools/rf-plus/tests/launch_surfaces.py launch_surfaces.cpp`，用 C++20 编译并运行生成文件。模拟初始化停顿 5.5 秒，验证回调合并、窗口引用保留、发布期间替换、副屏消失和缺失主屏时取消。此测试使用模拟窗口，不覆盖真实驱动和 Android 系统调度。
 - 用 C++20 运行 `LaunchControlTest.cpp`，覆盖 200 轮启动与取消竞争、200 轮迟到取消与替换启动竞争。
 - 用 Kotlin/JVM 编译 Android 工程的 `utils/EmulationSession.kt`、`utils/SessionExit.kt` 和本目录的 `EmulationSessionTest.kt`。检查新页面创建显示表面前后、屏幕旋转期间、退出结果投递后的回调归属。
 - 安卓真机仍需验证多次切换游戏、息屏恢复、错误弹窗期间切换、读档中退出及普通版和独立版各自的覆盖更新。
