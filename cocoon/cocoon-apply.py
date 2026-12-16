@@ -27,6 +27,10 @@ It makes these changes:
                         belong to the upstream repository. .github/workflows/cocoon-sync.yml stays.
   6. cocoon/upstream-version.txt   the version number that GP's build.gradle.kts carries, so the
                         release workflow knows which upstream version this tree is.
+  7. build.gradle.kts   -DENABLE_TESTS=OFF in the Android CMake arguments. The Android test
+                        executable links the core without the Android frontend, so symbols
+                        like AndroidSession and UiHd::DrawGlyphs are undefined there. The
+                        fork only needs the APK, not the tests.
 """
 
 from __future__ import annotations
@@ -136,6 +140,24 @@ def patch_gradle() -> None:
     (COCOON / "upstream-version.txt").write_text(upstream_version + "\n", encoding="utf-8")
 
 
+def patch_android_tests() -> None:
+    text = GRADLE.read_text(encoding="utf-8")
+    if '"-DENABLE_TESTS=OFF"' in text:
+        return
+    match = re.search(r'(\n([ \t]*)"-DENABLE_OPENGL=OFF",?[ \t]*\n)([ \t]*\))', text)
+    if not match:
+        fail("build.gradle.kts: the Android CMake arguments block (ENABLE_OPENGL=OFF) was not found")
+    indent = match.group(2)
+    block = (
+        f'\n{indent}"-DENABLE_OPENGL=OFF",\n'
+        f'{indent}// Cocoon: the Android test executable does not link the Android frontend code,\n'
+        f'{indent}// so the core symbols it needs are undefined. Build only the app.\n'
+        f'{indent}"-DENABLE_TESTS=OFF"\n'
+        f'{match.group(3)}'
+    )
+    write(GRADLE, text[:match.start()] + block + text[match.end():])
+
+
 def patch_repository(path: Path) -> None:
     if not path.exists():
         print(f"cocoon-apply: note: {path.relative_to(ROOT)} is gone upstream, skipping")
@@ -182,6 +204,7 @@ def report() -> None:
 
 def main() -> None:
     patch_gradle()
+    patch_android_tests()
     patch_repository(RELEASES)
     patch_repository(RELEASES_TEST)
     copy_overlay()
