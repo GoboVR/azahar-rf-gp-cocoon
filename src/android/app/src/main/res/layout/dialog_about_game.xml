@@ -145,6 +145,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/menu_button_open"
+                    android:contentDescription="@string/gp_game_folders"
                     style="@style/Widget.Material3.Button.IconButton.Filled.Tonal"
                     android:layout_width="48dp"
                     android:layout_height="wrap_content"
@@ -154,6 +155,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/menu_button_uninstall"
+                    android:contentDescription="@string/uninstall_cia"
                     style="@style/Widget.Material3.Button.IconButton.Filled.Tonal"
                     android:layout_width="48dp"
                     android:layout_height="wrap_content"

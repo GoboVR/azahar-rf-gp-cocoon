@@ -46,9 +46,11 @@ public:
         static constexpr Word COLUMNS = 32;
         /// Avoid hashing arbitrarily large standard fonts within one emulation slice.
         static constexpr Word STANDARD_BYTES = 8 * 1024 * 1024;
-        /// Four resident 4096-square R8 masks total at most 64 MiB before driver overhead.
-        static constexpr Word MAX_IMAGES = 4;
-        /// Let a stable four-page working set survive a fifth page drawn every frame.
+        /// Four dialogue sheets plus one separate Latin/kana sheet in mixed-script scenes.
+        static constexpr Word MAX_IMAGES = 5;
+        /// Keep the original four full-sized R8 masks budget (64 MiB at 4x scale).
+        static constexpr Word MAX_TEXELS = 4 * MAX_SIDE * MAX_SIDE;
+        /// Keep the current working set when another page is drawn every frame.
         static constexpr Word KEEP_FRAMES = 2;
         /// During discovery only, allow one decoder wait per eight busy VBlanks.
         static constexpr Word BUSY_INTERVAL = 8;
@@ -62,6 +64,10 @@ public:
         static constexpr double MIN_CORRELATION = 0.38;
         /// An absolute margin over mismatched glyphs rejects shared cell patterns.
         static constexpr double MIN_MARGIN = 0.10;
+        /// One native dialogue em for comparing differently sized proportional cells.
+        static constexpr Word PROBE_SIDE = 16;
+        /// Use the same native ink cutoff for fitting bearings and counting separated dots.
+        static constexpr Word INK_THRESHOLD = 48;
         /// Allow for one native texel of font bearing variation.
         static constexpr int SHIFT = 1;
         /// Stop repeatedly verifying unrelated, changing HUD masks after this many misses.
@@ -77,11 +83,21 @@ public:
         bool operator==(const Cell&) const = default;
     };
     struct Page {
+        // Exact dimensions for hashed sheets, minimum verified extent for packed pages.
         Word width{}, height{}, bits{};
         std::uint64_t hash{};
         std::vector<Cell> cells;
-        // Only uniform Han cells participate in packed-page verification.
+        // Fit punctuation and proportional glyphs to the original ink rectangle.
         std::vector<Cell> marks{};
+        // A packed sheet without enough Han must prove its own mapping, even
+        // when another sheet in the same table already matched.
+        std::vector<Cell> anchors{};
+        // Exact punctuation aliases have no unique code. Keep only their geometry.
+        std::vector<Cell> contours{};
+
+        std::span<const Cell> Samples() const {
+            return anchors.empty() ? std::span{cells} : std::span{anchors};
+        }
         bool operator==(const Page&) const = default;
     };
     struct Key {
@@ -89,13 +105,15 @@ public:
         Word width{}, height{}, bits{};
         bool operator==(const Key&) const = default;
 
+        Word Texels() const {
+            return width * height;
+        }
+
         bool Matches(const Page& page) const {
             if (page.hash)
                 return page.hash == hash && page.width == width && page.height == height &&
                        page.bits == bits;
-            return std::all_of(page.cells.begin(), page.cells.end(), [&](const auto& c) {
-                return c.x + c.w <= width && c.y + c.h <= height;
-            });
+            return width >= page.width && height >= page.height;
         }
     };
 
@@ -170,15 +188,34 @@ public:
         bool Resident(std::size_t slot) const {
             return slot < hits.size() && hits[slot].used != 0;
         }
-        bool CanAdmit() const {
-            for (std::size_t i = 0; i < hits.size(); ++i)
-                if (!hits[i].used || draw_frame - frames[i] >= T::KEEP_FRAMES)
-                    return true;
-            return false;
+        bool CanAdmit(Key key) const {
+            Word protected_texels = key.Texels();
+            std::size_t active{};
+            for (std::size_t i = 0; i < hits.size(); ++i) {
+                if (hits[i].used && draw_frame - frames[i] < T::KEEP_FRAMES) {
+                    ++active;
+                    protected_texels += hits[i].key.Texels();
+                }
+            }
+            return active < hits.size() && protected_texels <= T::MAX_TEXELS;
         }
+        // Poll checks CanAdmit again after verification. The LRU order also
+        // orders draw frames, so any extra victims are outside the active set.
         std::size_t Save(Key key) {
             const auto i = Remember(hits, key, 0);
             frames[i] = draw_frame;
+            Word total{};
+            for (const auto& hit : hits)
+                if (hit.used)
+                    total += hit.key.Texels();
+            while (total > T::MAX_TEXELS) {
+                auto* oldest = &hits[i];
+                for (auto& hit : hits)
+                    if (hit.used && hit.used < oldest->used)
+                        oldest = &hit;
+                total -= oldest->key.Texels();
+                *oldest = {};
+            }
             return i;
         }
         // Compare only candidates for each resident mask, once per changed scan.
@@ -376,6 +413,67 @@ public:
         return best;
     }
 
+    // A slanted exclamation spans much more than its stroke width. Compare
+    // the centers of the top of the stem and the dot, ignoring faint fringes.
+    static int ExclamationSlant(const Cell& ink, Bytes mask, Word stride) {
+        if ((ink.code != '!' && ink.code != 0xff01) || ink.h < T::MIN_CELL ||
+            ink.w * 3 <= ink.h || ink.w >= ink.h || ink.h > T::MAX_CELL || !stride ||
+            ink.x >= stride || ink.w > stride - ink.x || ink.y >= mask.size() / stride ||
+            ink.h > mask.size() / stride - ink.y)
+            return 0;
+        const auto center = [&](Word row) {
+            int sum{}, count{};
+            for (Word y = row; y < row + ink.h / 4; ++y) {
+                for (Word x = 0; x < ink.w; ++x) {
+                    const int a = mask[y * stride + ink.x + x];
+                    if (a >= T::INK_THRESHOLD) {
+                        sum += static_cast<int>(x) * a;
+                        count += a;
+                    }
+                }
+            }
+            return count ? (sum + count / 2) / count : -1;
+        };
+        const int top = center(ink.y), bottom = center(ink.y + ink.h - ink.h / 4);
+        if (top < 0 || bottom < 0 || 2 * std::abs(top - bottom) < static_cast<int>(ink.w))
+            return 0;
+        return top > bottom ? 1 : -1;
+    }
+
+    // Some localized fonts draw three dots in a two-dot leader cell. Preserve
+    // the source count within this punctuation family, never classify arbitrary ink.
+    static bool IsLeader(Word code) {
+        return code == 0x2025 || code == 0x2026 || code == 0x22ef;
+    }
+
+    static Word LeaderGlyph(const Cell& c, Bytes mask, Word stride) {
+        if (!IsLeader(c.code))
+            return c.code;
+        if (!stride || c.x >= stride || c.w > stride - c.x ||
+            c.y >= mask.size() / stride || c.h > mask.size() / stride - c.y)
+            return 0;
+        Word runs{};
+        bool inside{};
+        for (Word x = c.x; x < c.x + c.w; ++x) {
+            bool ink{};
+            for (Word y = c.y; y < c.y + c.h; ++y)
+                ink |= mask[y * stride + x] >= T::INK_THRESHOLD;
+            runs += ink && !inside;
+            inside = ink;
+        }
+        if (runs == 2)
+            return 0x2025;
+        if (runs == 3)
+            return c.code == 0x22ef ? c.code : 0x2026;
+        return 0;
+    }
+
+    // Tighten the 4x interpolated edge of a shared glyph. Retain a quarter of
+    // faint coverage so even a subpixel comma tail cannot be erased.
+    static constexpr std::uint8_t ContourAlpha(std::uint8_t alpha) {
+        return static_cast<std::uint8_t>(std::clamp(3 * alpha - 224, (alpha + 3) / 4, 255));
+    }
+
     static bool Matches(Word wins, double correct, double other) {
         return wins >= T::MIN_WINS && correct >= T::SAMPLES * T::MIN_CORRELATION &&
                correct - other >= T::SAMPLES * T::MIN_MARGIN;
@@ -404,8 +502,48 @@ private:
             u"︐︑︒︓︔︕︖︙︰︱︲︵︶︷︸︹︺︻︼︽︾︿﹀﹁﹂﹃﹄";
         return marks.find(static_cast<char16_t>(code)) != marks.npos;
     }
+public:
+    static bool Digit(Word c) {
+        return (c >= '0' && c <= '9') || (c >= 0xff10 && c <= 0xff19);
+    }
+    static bool LetterOrDigit(Word code) {
+        // Only fold for classification. Render the actual fullwidth code point.
+        const Word c = code >= 0xff01 && code <= 0xff5e ? code - 0xfee0 : code;
+        return Digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    }
+    static bool Kana(Word c) {
+        // Independent kana only. Combining dakuten and handakuten need their base.
+        return (c >= 0x3041 && c <= 0x3096) || (c >= 0x309d && c <= 0x309f) ||
+               (c >= 0x30a1 && c <= 0x30fa) || (c >= 0x30fc && c <= 0x30ff) ||
+               (c >= 0x31f0 && c <= 0x31ff) || (c >= 0xff66 && c <= 0xff9d);
+    }
+private:
+    static bool Fitted(Word code) {
+        return LetterOrDigit(code) || Kana(code) || code == 0x3005 || code == 0x3006 ||
+               code == 0x3007 || Punctuation(code);
+    }
     static bool SizeOK(Word w, Word h) {
         return w >= T::MIN_CELL && w <= T::MAX_CELL && h >= T::MIN_CELL && h <= T::MAX_CELL;
+    }
+
+    static bool SelectAnchors(Page& page) {
+        if (page.cells.size() >= T::SAMPLES)
+            return true;
+        if (page.marks.size() < T::SAMPLES)
+            return false;
+        // Prefer kana, whose silhouettes are more distinctive than narrow Latin glyphs.
+        // No punctuation, icons or combining signs may authenticate a packed page.
+        for (const auto& c : page.marks) {
+            if (Kana(c.code) && SizeOK(c.w, c.h))
+                page.anchors.push_back(c);
+        }
+        if (page.anchors.size() < T::SAMPLES) {
+            for (const auto& c : page.marks) {
+                if (LetterOrDigit(c.code) && c.h >= T::MIN_CELL)
+                    page.anchors.push_back(c);
+            }
+        }
+        return page.anchors.size() >= T::SAMPLES;
     }
 
     void AddPage(std::vector<Page>& output, Page&& page) {
@@ -434,7 +572,7 @@ private:
                 return;
             previous = code;
             if (!Han(code)) {
-                if (w <= T::MAX_CELL && h <= T::MAX_CELL && Punctuation(code)) {
+                if (w <= T::MAX_CELL && h <= T::MAX_CELL && Fitted(code)) {
                     if (page >= found.size())
                         found.resize(page + 1);
                     found[page].marks.push_back({code, x, y, w, h});
@@ -460,7 +598,7 @@ private:
             return (~Word{} << (y / 32)) & (~Word{} >> (31 - (y + h - 1) / 32));
         };
         for (std::size_t i = 0; i < found.size(); ++i) {
-            if (found[i].cells.size() < T::SAMPLES)
+            if (found[i].cells.size() < T::SAMPLES && found[i].marks.size() < T::SAMPLES)
                 continue;
             for (const auto& mark : found[i].marks) {
                 mark_rows[i] |= rows(mark.y, mark.h);
@@ -468,19 +606,29 @@ private:
         }
         // Han cells have fixed dimensions and validated row order. Check every
         // other record, including icons, against the rows it can intersect.
-        // Do not erase a cell until all marks sharing its area are protected.
+        // Keep testing shared rectangles against later records. A single icon,
+        // letter, space or partial overlap vetoes the entire group in any order.
+        constexpr Word shared = 0x10000; // Outside the validated packed code range.
+        const auto symbol = [](Word code) {
+            return code == '|' || code == 0xff5c || Punctuation(code);
+        };
         for (Word p = 0; p < length; p += T::RECORD) {
             const Word index = d[p + 4];
-            if (index >= found.size() || found[index].cells.size() < T::SAMPLES)
+            if (index >= found.size() || (found[index].cells.empty() && !mark_rows[index]))
                 continue;
             const Word x = Read16(d, p + 5) & 4095, y = Read16(d, p + 6) >> 4;
             const Word w = d[p + 9], h = d[p + 10], code = Read32(d, p);
             auto& page = found[index];
             if (mark_rows[index] & rows(y, h)) {
-                std::erase_if(page.marks, [&](const Cell& mark) {
-                    return mark.code != code && y < mark.y + mark.h && mark.y < y + h &&
-                           x < mark.x + mark.w && mark.x < x + w;
-                });
+                for (auto& mark : page.marks) {
+                    if (!mark.code || mark.code == code || y >= mark.y + mark.h ||
+                        mark.y >= y + h || x >= mark.x + mark.w || mark.x >= x + w)
+                        continue;
+                    const bool exact = x == mark.x && y == mark.y && w == mark.w && h == mark.h;
+                    mark.code = exact && (mark.code == shared || symbol(mark.code)) && symbol(code)
+                                    ? shared
+                                    : 0;
+                }
             }
             if (Han(code))
                 continue;
@@ -495,8 +643,26 @@ private:
         }
         for (auto& page : found) {
             std::erase_if(page.cells, [](const Cell& cell) { return cell.code == 0; });
-            if (page.cells.size() >= T::SAMPLES)
-                AddPage(output, std::move(page));
+            std::erase_if(page.marks, [&](const Cell& c) {
+                if (c.code != shared)
+                    return c.code == 0;
+                const Cell area{0, c.x, c.y, c.w, c.h};
+                if (std::find(page.contours.begin(), page.contours.end(), area) ==
+                    page.contours.end())
+                    page.contours.push_back(area);
+                return true;
+            });
+            if (!SelectAnchors(page))
+                continue;
+            // Check geometry once per table, not for every candidate texture.
+            const auto extend = [&](const Cell& c) {
+                page.width = std::max(page.width, c.x + c.w);
+                page.height = std::max(page.height, c.y + c.h);
+            };
+            std::for_each(page.cells.begin(), page.cells.end(), extend);
+            if (!page.anchors.empty())
+                std::for_each(page.marks.begin(), page.marks.end(), extend);
+            AddPage(output, std::move(page));
         }
     }
 
@@ -547,7 +713,7 @@ private:
                 if (index >= codes.size() || code < lo || code > hi)
                     return false;
                 // Shared glyphs (aliases or the missing-glyph cell) must remain original.
-                codes[index] = codes[index] || !(Han(code) || Punctuation(code)) ? 0xffff : code;
+                codes[index] = codes[index] || !(Han(code) || Fitted(code)) ? 0xffff : code;
             }
             end = p + len;
             next = Read32(d, p + 16);

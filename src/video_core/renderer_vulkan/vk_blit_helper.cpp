@@ -2,7 +2,6 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
-#include "common/gpu_fault.h"
 #include "common/hash.h"
 #include "common/settings.h"
 #include "common/vector_math.h"
@@ -27,9 +26,7 @@
 #include "video_core/host_shaders/texture_filtering/mmpx_frag.h"
 #include "video_core/host_shaders/texture_filtering/refine_frag.h"
 #include "video_core/host_shaders/texture_filtering/scale_force_frag.h"
-#include "video_core/host_shaders/texture_filtering/x_gradient_frag.h"
 #include "video_core/host_shaders/texture_filtering/xbrz_freescale_frag.h"
-#include "video_core/host_shaders/texture_filtering/y_gradient_frag.h"
 #include "vk_blit_helper.h"
 
 namespace Vulkan {
@@ -115,14 +112,6 @@ constexpr u64 STENCIL_BUFFER_SIZE = 32ull << 20;
 constexpr std::array<vk::DescriptorSetLayoutBinding, 1> SINGLE_TEXTURE_BINDINGS = {{
     {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment},
 }};
-
-constexpr std::array<vk::DescriptorSetLayoutBinding, 3> THREE_TEXTURES_BINDINGS = {{
-    {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment},
-    {1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment},
-    {2, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment},
-}};
-
-// Note: Removed FILTER_UTILITY_BINDINGS as texture filtering doesn't need shadow buffers
 
 // Push constant structure for texture filtering
 struct FilterPushConstants {
@@ -275,8 +264,6 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
       two_textures_provider{instance, scheduler.GetMasterSemaphore(), TWO_TEXTURES_BINDINGS, 16},
       single_texture_provider{instance, scheduler.GetMasterSemaphore(), SINGLE_TEXTURE_BINDINGS,
                               16},
-      three_textures_provider{instance, scheduler.GetMasterSemaphore(), THREE_TEXTURES_BINDINGS,
-                              16},
       compute_pipeline_layout{
           device.createPipelineLayout(PipelineLayoutCreateInfo(&compute_provider.Layout(), true))},
       relayout_pipeline_layout{device.createPipelineLayout(vk::PipelineLayoutCreateInfo{
@@ -291,8 +278,6 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
           device.createPipelineLayout(PipelineLayoutCreateInfo(&two_textures_provider.Layout()))},
       single_texture_pipeline_layout{device.createPipelineLayout(
           PipelineLayoutCreateInfo(&single_texture_provider.Layout(), false, true))},
-      three_textures_pipeline_layout{device.createPipelineLayout(
-          PipelineLayoutCreateInfo(&three_textures_provider.Layout(), false, true))},
       full_screen_vert{Compile(HostShaders::FULL_SCREEN_TRIANGLE_VERT,
                                vk::ShaderStageFlagBits::eVertex, device)},
       d24s8_to_rgba8_comp{Compile(HostShaders::VULKAN_D24S8_TO_RGBA8_COMP,
@@ -388,8 +373,6 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
                       "BlitHelper: two_textures_pipeline_layout");
         SetObjectName(device, single_texture_pipeline_layout,
                       "BlitHelper: single_texture_pipeline_layout");
-        SetObjectName(device, three_textures_pipeline_layout,
-                      "BlitHelper: three_textures_pipeline_layout");
         SetObjectName(device, full_screen_vert, "BlitHelper: full_screen_vert");
         SetObjectName(device, d24s8_to_rgba8_comp, "BlitHelper: d24s8_to_rgba8_comp");
         if (d24s8_to_rgba8_ms_comp) {
@@ -423,7 +406,6 @@ BlitHelper::~BlitHelper() {
     device.destroyPipelineLayout(compute_buffer_pipeline_layout);
     device.destroyPipelineLayout(two_textures_pipeline_layout);
     device.destroyPipelineLayout(single_texture_pipeline_layout);
-    device.destroyPipelineLayout(three_textures_pipeline_layout);
     device.destroyShaderModule(full_screen_vert);
     device.destroyShaderModule(d24s8_to_rgba8_comp);
     if (d24s8_to_rgba8_ms_comp) {
@@ -1150,12 +1132,8 @@ vk::Pipeline BlitHelper::MakeComputePipeline(vk::ShaderModule shader, vk::Pipeli
         .layout = layout,
     };
 
-    if (const auto result = device.createComputePipeline({}, compute_info);
-        result.result == vk::Result::eSuccess) {
-        return result.value;
-    } else {
-        GpuFault::FailDriver("Compute pipeline", static_cast<int>(result.result));
-    }
+    const auto [result, pipeline] = device.createComputePipeline({}, compute_info);
+    return RequirePipeline(result, pipeline, "Compute pipeline");
 }
 
 vk::Pipeline BlitHelper::MakeDepthStencilBlitPipeline(vk::ShaderModule fragment_shader) {
@@ -1178,13 +1156,8 @@ vk::Pipeline BlitHelper::MakeDepthStencilBlitPipeline(vk::ShaderModule fragment_
         .renderPass = renderpass,
     };
 
-    if (const auto result = device.createGraphicsPipeline({}, depth_stencil_info);
-        result.result == vk::Result::eSuccess) {
-        return result.value;
-    } else {
-        GpuFault::FailDriver("Depth stencil blit pipeline", static_cast<int>(result.result));
-    }
-    return VK_NULL_HANDLE;
+    const auto [result, pipeline] = device.createGraphicsPipeline({}, depth_stencil_info);
+    return RequirePipeline(result, pipeline, "Depth stencil blit pipeline");
 }
 
 bool BlitHelper::Filter(Surface& surface, const VideoCore::TextureBlit& blit) {
@@ -1221,8 +1194,8 @@ bool BlitHelper::Filter(Surface& surface, const VideoCore::TextureBlit& blit) {
 
 void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& blit) {
     auto pipeline =
-        MakeFilterPipeline(refine_frag, three_textures_pipeline_layout, surface.pixel_format);
-    FilterPassThreeTextures(surface, pipeline, three_textures_pipeline_layout, blit);
+        MakeFilterPipeline(refine_frag, single_texture_pipeline_layout, surface.pixel_format);
+    FilterPass(surface, pipeline, single_texture_pipeline_layout, blit);
 }
 
 void BlitHelper::FilterBicubic(Surface& surface, const VideoCore::TextureBlit& blit) {
@@ -1285,14 +1258,10 @@ vk::Pipeline BlitHelper::MakeFilterPipeline(vk::ShaderModule fragment_shader,
         .renderPass = renderpass,
     };
 
-    if (const auto result = device.createGraphicsPipeline({}, pipeline_info);
-        result.result == vk::Result::eSuccess) {
-        const vk::Pipeline pipeline = result.value;
-        filter_pipeline_cache.emplace(cache_key, pipeline);
-        return pipeline;
-    } else {
-        GpuFault::FailDriver("Filter pipeline", static_cast<int>(result.result));
-    }
+    const auto [result, pipeline] = device.createGraphicsPipeline({}, pipeline_info);
+    RequirePipeline(result, pipeline, "Filter pipeline");
+    filter_pipeline_cache.emplace(cache_key, pipeline);
+    return pipeline;
 }
 
 void BlitHelper::FilterPass(Surface& surface, vk::Pipeline pipeline, vk::PipelineLayout layout,
@@ -1316,23 +1285,30 @@ void BlitHelper::FilterPass(Surface& surface, vk::Pipeline pipeline, vk::Pipelin
     };
     renderpass_cache.BeginRendering(render_pass);
     const float src_scale = surface.GetResScale().Factor();
-    // Calculate normalized texture coordinates like OpenGL does
-    const auto src_extent = surface.RealExtent(false); // Get unscaled texture extent
-    const float tex_scale_x =
-        static_cast<float>(blit.src_rect.GetWidth()) / static_cast<float>(src_extent.width);
-    const float tex_scale_y =
-        static_cast<float>(blit.src_rect.GetHeight()) / static_cast<float>(src_extent.height);
-    const float tex_offset_x =
-        static_cast<float>(blit.src_rect.left) / static_cast<float>(src_extent.width);
-    const float tex_offset_y =
-        static_cast<float>(blit.src_rect.bottom) / static_cast<float>(src_extent.height);
-
-    scheduler.Record([pipeline, layout, texture_descriptor_set, blit, tex_scale_x, tex_scale_y,
-                      tex_offset_x, tex_offset_y, src_scale](vk::CommandBuffer cmdbuf) {
-        const FilterPushConstants push_constants{.tex_scale = {tex_scale_x, tex_scale_y},
-                                                 .tex_offset = {tex_offset_x, tex_offset_y},
-                                                 .res_scale = src_scale};
-
+    auto src = blit.src_rect;
+    auto dst = blit.dst_rect;
+    auto clip = dst;
+    if (surface.CompletingBaseUpload() &&
+        (src.GetWidth() != surface.width || src.GetHeight() != surface.height)) {
+        // The previous upload supplied all surrounding texels. Re-evaluate the
+        // kernel's three-texel rim too, without treating a dirty patch as a cell.
+        constexpr u32 radius = 3;
+        clip = surface.Scaling().Rect({src.left - std::min(src.left, radius),
+                                       std::min(src.top + radius, surface.height),
+                                       std::min(src.right + radius, surface.width),
+                                       src.bottom - std::min(src.bottom, radius)});
+        src = surface.GetRect();
+        dst = surface.GetScaledRect();
+    }
+    const auto src_extent = surface.RealExtent(false);
+    const float w = static_cast<float>(src_extent.width), h = static_cast<float>(src_extent.height);
+    const FilterPushConstants push_constants{
+        .tex_scale = {src.GetWidth() / w, src.GetHeight() / h},
+        .tex_offset = {src.left / w, src.bottom / h},
+        .res_scale = src_scale,
+    };
+    scheduler.Record([pipeline, layout, texture_descriptor_set, push_constants, dst, clip](
+                         vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
 
         // Bind single texture descriptor set
@@ -1345,110 +1321,17 @@ void BlitHelper::FilterPass(Surface& surface, vk::Pipeline pipeline, vk::Pipelin
 
         // Set up viewport and scissor for filtering (don't use BindBlitState as it overwrites
         // push constants)
-        const vk::Offset2D offset{
-            .x = std::min<s32>(blit.dst_rect.left, blit.dst_rect.right),
-            .y = std::min<s32>(blit.dst_rect.bottom, blit.dst_rect.top),
-        };
-        const vk::Extent2D extent{
-            .width = blit.dst_rect.GetWidth(),
-            .height = blit.dst_rect.GetHeight(),
-        };
         const vk::Viewport viewport{
-            .x = static_cast<float>(offset.x),
-            .y = static_cast<float>(offset.y),
-            .width = static_cast<float>(extent.width),
-            .height = static_cast<float>(extent.height),
+            .x = static_cast<float>(dst.left),
+            .y = static_cast<float>(dst.bottom),
+            .width = static_cast<float>(dst.GetWidth()),
+            .height = static_cast<float>(dst.GetHeight()),
             .minDepth = 0.0f,
             .maxDepth = 1.0f,
         };
         const vk::Rect2D scissor{
-            .offset = offset,
-            .extent = extent,
-        };
-        cmdbuf.setViewport(0, viewport);
-        cmdbuf.setScissor(0, scissor);
-        cmdbuf.draw(3, 1, 0, 0);
-    });
-    scheduler.MakeDirty(StateFlags::Pipeline);
-}
-
-void BlitHelper::FilterPassThreeTextures(Surface& surface, vk::Pipeline pipeline,
-                                         vk::PipelineLayout layout,
-                                         const VideoCore::TextureBlit& blit) {
-    const auto texture_descriptor_set = three_textures_provider.Commit();
-
-    update_queue.AddImageSampler(texture_descriptor_set, 0, 0,
-                                 surface.ImageView(ViewType::Sample, Type::Base), linear_sampler,
-                                 vk::ImageLayout::eGeneral);
-    update_queue.AddImageSampler(texture_descriptor_set, 1, 0,
-                                 surface.ImageView(ViewType::Sample, Type::Base), linear_sampler,
-                                 vk::ImageLayout::eGeneral);
-    update_queue.AddImageSampler(texture_descriptor_set, 2, 0,
-                                 surface.ImageView(ViewType::Sample, Type::Base), linear_sampler,
-                                 vk::ImageLayout::eGeneral);
-
-    const auto renderpass = renderpass_cache.GetRenderpass(surface.pixel_format,
-                                                           VideoCore::PixelFormat::Invalid, false);
-
-    const RenderPass render_pass = {
-        .framebuffer = surface.Framebuffer(),
-        .render_pass = renderpass,
-        .render_area =
-            {
-                .offset = {0, 0},
-                .extent = {surface.GetScaledWidth(), surface.GetScaledHeight()},
-            },
-    };
-    renderpass_cache.BeginRendering(render_pass);
-
-    const float src_scale = surface.GetResScale().Factor();
-    // Calculate normalized texture coordinates like OpenGL does
-    const auto src_extent = surface.RealExtent(false); // Get unscaled texture extent
-    const float tex_scale_x =
-        static_cast<float>(blit.src_rect.GetWidth()) / static_cast<float>(src_extent.width);
-    const float tex_scale_y =
-        static_cast<float>(blit.src_rect.GetHeight()) / static_cast<float>(src_extent.height);
-    const float tex_offset_x =
-        static_cast<float>(blit.src_rect.left) / static_cast<float>(src_extent.width);
-    const float tex_offset_y =
-        static_cast<float>(blit.src_rect.bottom) / static_cast<float>(src_extent.height);
-
-    scheduler.Record([pipeline, layout, texture_descriptor_set, blit, tex_scale_x, tex_scale_y,
-                      tex_offset_x, tex_offset_y, src_scale](vk::CommandBuffer cmdbuf) {
-        const FilterPushConstants push_constants{.tex_scale = {tex_scale_x, tex_scale_y},
-                                                 .tex_offset = {tex_offset_x, tex_offset_y},
-                                                 .res_scale = src_scale};
-
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
-
-        // Bind single texture descriptor set
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0,
-                                  texture_descriptor_set, {});
-
-        cmdbuf.pushConstants(layout, FILTER_PUSH_CONSTANT_RANGE.stageFlags,
-                             FILTER_PUSH_CONSTANT_RANGE.offset, FILTER_PUSH_CONSTANT_RANGE.size,
-                             &push_constants);
-
-        // Set up viewport and scissor using safe viewport like working filters
-        const vk::Offset2D offset{
-            .x = std::min<s32>(blit.dst_rect.left, blit.dst_rect.right),
-            .y = std::min<s32>(blit.dst_rect.bottom, blit.dst_rect.top),
-        };
-        const vk::Extent2D extent{
-            .width = blit.dst_rect.GetWidth(),
-            .height = blit.dst_rect.GetHeight(),
-        };
-        const vk::Viewport viewport{
-            .x = static_cast<float>(offset.x),
-            .y = static_cast<float>(offset.y),
-            .width = static_cast<float>(extent.width),
-            .height = static_cast<float>(extent.height),
-            .minDepth = 0.0f,
-            .maxDepth = 1.0f,
-        };
-        const vk::Rect2D scissor{
-            .offset = offset,
-            .extent = extent,
+            .offset = {static_cast<s32>(clip.left), static_cast<s32>(clip.bottom)},
+            .extent = {clip.GetWidth(), clip.GetHeight()},
         };
         cmdbuf.setViewport(0, viewport);
         cmdbuf.setScissor(0, scissor);

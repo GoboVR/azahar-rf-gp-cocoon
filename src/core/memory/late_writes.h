@@ -257,7 +257,8 @@ public:
     }
 
     template <typename GetPtrFn, typename RefreshFn, typename WrittenFn>
-    void Apply(GetPtrFn&& get_ptr, RefreshFn&& on_refresh, WrittenFn&& on_written) {
+    void Apply(std::mutex& ranges_mutex, GetPtrFn&& get_ptr, RefreshFn&& on_refresh,
+               WrittenFn&& on_written) {
         if (has_pending.load(std::memory_order_acquire)) {
             std::vector<Write> writes;
             {
@@ -293,9 +294,16 @@ public:
             }
         }
         // Keep the existing one-VBlank delivery grace before stopping future downloads.
+        bool prune = false;
         for (const Range& range : ranges) {
             if (vblank - range.last_vblank > Thresholds::RANGE_VBLANKS && range.ticket->Revoke())
                 on_refresh(range.addr, range.size);
+            prune = prune || range.ticket->Revoked();
+        }
+        // Decoder guard walks share this lock. Never call on_refresh while holding it.
+        if (prune) {
+            std::scoped_lock lock{ranges_mutex};
+            std::erase_if(ranges, [](const Range& r) { return r.ticket->Revoked(); });
         }
     }
 

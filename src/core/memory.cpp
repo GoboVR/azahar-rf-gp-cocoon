@@ -2221,6 +2221,7 @@ void MemorySystem::ApplyLateWrites() {
     const u64 vblank = impl->late_writes.AdvanceVBlank();
     impl->gpu_guard.OnVBlank(vblank);
     impl->late_writes.Apply(
+        impl->write_guard_mutex,
         [this](PAddr a) { return GetPhysicalPointer(a); },
         [this](PAddr a, u32 s) { impl->RefreshWriteGuardOver(a, s); },
         [&](PAddr a, u32 s) {

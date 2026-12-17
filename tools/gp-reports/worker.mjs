@@ -2,6 +2,22 @@
 const days = 30 * 86400
 const id = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const safe = /^[A-Za-z0-9 ._()+-]{1,96}$/
+const gpuStages = new Set([
+  'present_pipeline','optional_pipeline','cursor_pipeline','graphics_pipeline',
+  'compute_pipeline','depth_stencil_blit_pipeline','filter_pipeline','shader_module',
+  'present','acquire','direct_acquire','presentation_submit','presentation_image',
+  'presentation_fence','texture_image','buffer_allocation','command_buffer_allocation',
+  'descriptor_set_allocation','command_worker','game_launch_or_execution'
+])
+function validGpuFault(value, reason) {
+  if(typeof value !== 'string' || value.length > 64) return false
+  const match = /^([a-z_]+) (?:vk=(-?[1-9][0-9]{0,9})|null_handle|missing_shader)$/.exec(value)
+  if(!match || !gpuStages.has(match[1])) return false
+  if(!match[2]) return reason === 'driver'
+  const code = Number(match[2])
+  if(code < -2147483648 || code > 2147483647) return false
+  return reason === (code === -4 ? 'vk_lost' : code === -1 || code === -2 ? 'vk_capacity' : 'driver')
+}
 const rules = {
   id, build: /^[A-Za-z0-9._+-]{1,96}$/, variant: /^(main|solo)$/, game: /^[A-F0-9]{16}$/,
   reason: /^(vk_lost|vk_capacity|driver|vk_init|allocation|host|runtime|restore|core|java|native|anr|memory|unknown|stop)$/,
@@ -11,10 +27,58 @@ const rules = {
   Core_UseCpuJit: /^(true|false|0|1)$/, Renderer_UseShaderJit: /^(true|false|0|1)$/,
   events: /^[A-Za-z0-9_.]{1,32}\.(Error|Critical)\.\d{1,6}(,[A-Za-z0-9_.]{1,32}\.(Error|Critical)\.\d{1,6}){0,15}$/
 }
+const modules = new Set(`Log Common Common.Filesystem Common.Memory Core Core.ARM11 Core.Timing Core.Cheats Config Savestate
+Debug Debug.Emulated Debug.GPU Debug.Breakpoint Debug.GDBStub Kernel Kernel.SVC Applet Applet.SWKBD
+Service Service.SRV Service.FRD Service.FS Service.ERR Service.ACT Service.APT Service.BOSS Service.GSP
+Service.AC Service.AM Service.PTM Service.LDR Service.MIC Service.NDM Service.NFC Service.NIM Service.NS
+Service.NWM Service.CAM Service.CECD Service.CFG Service.CSND Service.DSP Service.DLP Service.HID
+Service.HTTP Service.SOC Service.IR Service.Y2R Service.PS Service.PLGLDR Service.NEWS
+HW HW.Memory HW.LCD HW.GPU HW.AES HW.RSA HW.ECC Frontend Render Render.Software Render.OpenGL
+Render.Vulkan Audio Audio.DSP Audio.Sink Input Network Movie Loader WebService RPC_Server`.split(/\s+/))
+const toggle = /^(true|false|0|1)$/
+const config = {
+  Core_UseFastInterp:toggle, Core_UseNativeExecution:toggle, Core_CPUClockPercentage:/^[1-9][0-9]{0,2}$/,
+  Renderer_GraphicsAPI:/^(Vulkan|OpenGL|Software)$/, Renderer_AsyncShaders:toggle,
+  Renderer_StandInShaders:/^[0-2]$/, Renderer_AsyncPresentation:toggle, Renderer_SpirvShaderGen:toggle,
+  Renderer_DisableSpirvOptimizer:toggle, Renderer_UseHwShader:toggle, Renderer_ShadersAccurateMul:toggle,
+  Renderer_BottomResolutionFactor:rules.Renderer_UseResolutionFactor, Renderer_SampleCount:/^(0|1|2|3|4|8|16)$/,
+  Renderer_FrameLimit:/^(1000|[0-9]{1,3}(?:\.[0-9]{1,3})?)$/, Renderer_VSyncNew:toggle,
+  Renderer_SkipDuplicateFrames:toggle, Renderer_UseLimitFramesAheadOfGPU:toggle,
+  Renderer_ScreenUpscaling:/^[0-4]$/, Renderer_ScreenSupersampling:toggle,
+  Renderer_TextureSampling:/^(GameControlled|NearestNeighbor|Linear|Smart|SharpBilinear)$/,
+  Renderer_TextureFilter:/^(None|Anime4K|Bicubic|ScaleForce|xBRZ|MMPX)$/,
+  Renderer_Simulate3DSGPUTimings:toggle, Mods_ExternalMods:toggle
+}
+const launchKeys = new Set(['core','cpu','services','servicesReady','renderer','application','ready'])
+const loadKeys = new Set(['shutdown','init','cores','services','memory','kernelGpu','post'])
+function fields(value,check) {
+  return value != null && Object.getPrototypeOf(value) === Object.prototype &&
+    Object.keys(value).length > 0 && Object.entries(value).every(([k,v])=>check(k,v))
+}
+function timelineItem(item) {
+  if(typeof item !== 'string' || item.length > 96) return false
+  const event = /^[0-9]{1,13}ms (.+)$/.exec(item)
+  if(!event) return false
+  const code = event[1]
+  const location = /^([A-Za-z0-9_.]{1,32})\.(Warning|Error|Critical)\.\d{1,6}(?:#(?:sd|save|fs|archive|online|memory|exception|gpu|pipeline|font|renderer|state))?(?: x[1-9]\d{0,5})?$/.exec(code)
+  if(location) return modules.has(location[1])
+  return /^(?:load\.(?:begin|verified|init|reuse|rebuild|rebind|end|ms=\d{1,7})|save\.(?:begin|end)|cache\.(?:load|store|miss)|hd\.(?:redraw|mode=[0-9])|decoder\.workMs=\d{1,5}\.\d{2} waitMs=\d{1,5}\.\d{2})$/.test(code)
+}
 export function valid(data) {
   return data && Object.getPrototypeOf(data) === Object.prototype &&
     ['id','build','variant','game','reason','androidApi','ramMiB','model'].every(k=>Object.hasOwn(data,k)) &&
     Object.entries(data).every(([key,value])=>{
+      if(key === 'guestFault') return data.reason === 'core' && typeof value === 'string' &&
+        /^(?:Read|Write)(?:8|16|32|64) @ 0x[A-F0-9]{8} PC 0x[A-F0-9]{8}$/.test(value)
+      if(key === 'gpuFault') return validGpuFault(value, data.reason)
+      if(key === 'config') return fields(value,(k,v)=>Object.hasOwn(config,k) &&
+        typeof v === 'string' && config[k].test(v))
+      if(key === 'launchMs' || key === 'lastLoadMs') {
+        const allowed = key === 'launchMs' ? launchKeys : loadKeys
+        return fields(value,(k,v)=>allowed.has(k) && Number.isInteger(v) && v>=0 && v<=9999999)
+      }
+      if(key === 'timeline') return Array.isArray(value) && value.length>0 && value.length<=128 &&
+        value.every(timelineItem)
       if (!Object.hasOwn(rules,key)) return false
       const test=rules[key]
       return typeof test==='number' ? Number.isSafeInteger(value) && value>=0 && value<=test :
@@ -29,7 +93,7 @@ function reply(status, body=null, headers={}) {
 async function input(request) {
   if(!/^application\/json(?:;|$)/i.test(request.headers.get('Content-Type')||'')) return null
   const n=Number(request.headers.get('Content-Length'))
-  if(!Number.isInteger(n)||n<1||n>4096||request.headers.has('Content-Encoding')) return null
+  if(!Number.isInteger(n)||n<1||n>16*1024||request.headers.has('Content-Encoding')) return null
   const bytes=await request.arrayBuffer()
   if(bytes.byteLength!==n) return null
   return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))

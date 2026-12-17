@@ -54,13 +54,12 @@ class GamesViewModel : ViewModel() {
                     return@forEach
                 }
 
-                val gameExists =
-                    DocumentFile.fromSingleUri(CitraApplication.appContext, Uri.parse(game.path))
-                        ?.exists()
-                if (gameExists == true) {
-                    deserializedGames.add(game)
-                } else if (game.isInstalled) {
-                    deserializedGames.add(game)
+                // Older lists may contain executable .app.gp-*.bak files.
+                if (game.isInstalled) {
+                    if (game.path.endsWith(".app", ignoreCase = true)) deserializedGames.add(game)
+                } else {
+                    val doc = DocumentFile.fromSingleUri(CitraApplication.appContext, Uri.parse(game.path))
+                    if (doc?.exists() == true) deserializedGames.add(game)
                 }
             }
             setGames(deserializedGames.toList())

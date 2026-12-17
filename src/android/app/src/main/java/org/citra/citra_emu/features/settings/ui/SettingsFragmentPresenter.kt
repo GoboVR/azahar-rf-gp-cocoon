@@ -121,6 +121,12 @@ class SettingsFragmentPresenter(
             CitraSettings.SECTION_CONTROLS -> addControlsSettings(sl)
 
             CitraSettings.SECTION_RENDERER -> addGraphicsSettings(sl)
+            GRAPHICS_DISPLAY -> addDisplaySettings(sl)
+            GRAPHICS_PERFORMANCE -> addGraphicsPerformance(sl)
+            GRAPHICS_COMPATIBILITY -> addGraphicsCompatibility(sl)
+            GRAPHICS_STEREO -> addStereoSettings(sl)
+            GRAPHICS_TEXTURES -> addTexturePackSettings(sl)
+            GRAPHICS_DEVELOPER -> addGraphicsDeveloperSettings(sl)
 
             CitraSettings.SECTION_LAYOUT -> addLayoutSettings(sl)
 
@@ -1005,7 +1011,7 @@ class SettingsFragmentPresenter(
                 presets,
                 offerDownload = usable && presets == null,
                 // (Where a preset is drawn, the shader set beside it is not)
-                currentShader = if (usable && preset.isNotEmpty()) "" else shader,
+                currentShader = if (usable && preset.isNotEmpty() || isNoShader(shader)) "" else shader,
                 currentPreset = preset,
                 startFolder = folder,
                 onPicked = { pickedShader, pickedPreset ->
@@ -1150,72 +1156,46 @@ class SettingsFragmentPresenter(
         )
     }
 
+    private fun graphicsSwitch(
+        setting: BooleanSetting,
+        @StringRes title: Int,
+        @StringRes description: Int
+    ) = SwitchSetting(editingSettings, setting, title, description, setting.key, setting.defaultValue)
+
+    private fun graphicsChoice(
+        setting: IntSetting,
+        @StringRes title: Int,
+        @StringRes description: Int,
+        choices: Int,
+        values: Int
+    ) = SingleChoiceSetting(
+        editingSettings, setting, title, description, choices, values, setting.key, setting.defaultValue
+    )
+
+    private fun graphicsSlider(
+        setting: IntSetting,
+        @StringRes title: Int,
+        @StringRes description: Int,
+        min: Int,
+        max: Int,
+        units: String = "%"
+    ) = SliderSetting(
+        editingSettings, setting, title, description, min, max, units, setting.key,
+        setting.defaultValue.toFloat()
+    )
+
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         setSectionTitle(R.string.preferences_graphics)
+        val filterOn = editingSettings.get(IntSetting.TEXTURE_FILTER) != 0
+        val nearest = editingSettings.get(IntSetting.TEXTURE_SAMPLING) == 1
+        val fontOn = editingSettings.get(IntSetting.UI_HD_LEVEL) in 1..3
+        val presetSupported = NativeLibrary.isShaderPresetSupported()
+        val presetSelected = presetSupported && editingSettings.get(StringSetting.SHADER_PRESET).isNotEmpty()
+        val postSelected = (presetSelected && !stereoscopyOn()) ||
+            !isNoShader(editingSettings.get(StringSetting.PP_SHADER_NAME))
+
         sl.apply {
-            add(HeaderSetting(R.string.renderer))
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.SPIRV_SHADER_GEN,
-                    R.string.spirv_shader_gen,
-                    R.string.spirv_shader_gen_description,
-                    BooleanSetting.SPIRV_SHADER_GEN.key,
-                    BooleanSetting.SPIRV_SHADER_GEN.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.DISABLE_SPIRV_OPTIMIZER,
-                    R.string.disable_spirv_optimizer,
-                    R.string.disable_spirv_optimizer_description,
-                    BooleanSetting.DISABLE_SPIRV_OPTIMIZER.key,
-                    BooleanSetting.DISABLE_SPIRV_OPTIMIZER.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.ASYNC_SHADERS,
-                    R.string.async_shaders,
-                    R.string.async_shaders_description,
-                    BooleanSetting.ASYNC_SHADERS.key,
-                    BooleanSetting.ASYNC_SHADERS.defaultValue
-                )
-            )
-            add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.STAND_IN_SHADERS,
-                    R.string.stand_in_shaders,
-                    R.string.stand_in_shaders_description,
-                    R.array.standInShadersNames,
-                    R.array.standInShadersValues,
-                    IntSetting.STAND_IN_SHADERS.key,
-                    IntSetting.STAND_IN_SHADERS.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.KEEP_TWIN_DRAWS,
-                    R.string.keep_twin_draws,
-                    R.string.keep_twin_draws_description,
-                    BooleanSetting.KEEP_TWIN_DRAWS.key,
-                    BooleanSetting.KEEP_TWIN_DRAWS.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.KEEP_ALL_DRAWS,
-                    R.string.keep_all_draws,
-                    R.string.keep_all_draws_description,
-                    BooleanSetting.KEEP_ALL_DRAWS.key,
-                    BooleanSetting.KEEP_ALL_DRAWS.defaultValue
-                )
-            )
+            add(HeaderSetting(R.string.gp_graphics_quality))
             add(
                 SingleChoiceSetting(
                     editingSettings,
@@ -1246,149 +1226,22 @@ class SettingsFragmentPresenter(
                     ownValues = BOTTOM_RESOLUTION_FACTORS
                 )
             )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.DYNAMIC_RESOLUTION,
-                    R.string.dynamic_resolution,
-                    R.string.dynamic_resolution_description,
-                    BooleanSetting.DYNAMIC_RESOLUTION.key,
-                    BooleanSetting.DYNAMIC_RESOLUTION.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.USE_INTEGER_SCALING,
-                    R.string.use_integer_scaling,
-                    R.string.use_integer_scaling_description,
-                    BooleanSetting.USE_INTEGER_SCALING.key,
-                    BooleanSetting.USE_INTEGER_SCALING.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.LINEAR_FILTERING,
-                    R.string.linear_filtering,
-                    R.string.linear_filtering_description,
-                    BooleanSetting.LINEAR_FILTERING.key,
-                    BooleanSetting.LINEAR_FILTERING.defaultValue
-                )
-            )
-            // The ".glsl" files in the "shaders" folder of the Azahar folder and, where the app
-            // was built with librashader, which runs them, RetroArch presets from libretro's
-            // pack the app downloads
-            add(
-                RunnableSetting(
-                    R.string.post_processing_shader,
-                    if (NativeLibrary.isShaderPresetSupported()) {
-                        R.string.post_processing_shader_description_presets
-                    } else {
-                        R.string.post_processing_shader_description
-                    },
-                    true,
-                    0,
-                    { openShaderBrowser() },
-                    { postProcessingShaderValue() }
-                )
-            )
-            add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.SCREEN_UPSCALING,
-                    R.string.screen_upscaling,
-                    R.string.screen_upscaling_description,
-                    R.array.screenUpscalingNames,
-                    R.array.screenUpscalingValues,
-                    IntSetting.SCREEN_UPSCALING.key,
-                    IntSetting.SCREEN_UPSCALING.defaultValue
-                )
-            )
-            add(
-                SliderSetting(
-                    editingSettings,
-                    IntSetting.SCREEN_UPSCALING_SHARPNESS,
-                    R.string.screen_upscaling_sharpness,
-                    R.string.screen_upscaling_sharpness_description,
-                    0,
-                    200,
-                    "%",
-                    IntSetting.SCREEN_UPSCALING_SHARPNESS.key,
-                    IntSetting.SCREEN_UPSCALING_SHARPNESS.defaultValue.toFloat()
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.SCREEN_UPSCALING_BOTTOM,
-                    R.string.screen_upscaling_bottom,
-                    R.string.screen_upscaling_bottom_description,
-                    BooleanSetting.SCREEN_UPSCALING_BOTTOM.key,
-                    BooleanSetting.SCREEN_UPSCALING_BOTTOM.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.SCREEN_SUPERSAMPLING,
-                    R.string.screen_supersampling,
-                    R.string.screen_supersampling_description,
-                    BooleanSetting.SCREEN_SUPERSAMPLING.key,
-                    BooleanSetting.SCREEN_SUPERSAMPLING.defaultValue
-                )
-            )
-            add(
-                SliderSetting(
-                    editingSettings,
-                    IntSetting.OUTPUT_RESOLUTION,
-                    R.string.output_resolution,
-                    R.string.output_resolution_description,
-                    30,
-                    100,
-                    "%",
-                    IntSetting.OUTPUT_RESOLUTION.key,
-                    IntSetting.OUTPUT_RESOLUTION.defaultValue.toFloat()
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.SHADERS_ACCURATE_MUL,
-                    R.string.shaders_accurate_mul,
-                    R.string.shaders_accurate_mul_description,
-                    BooleanSetting.SHADERS_ACCURATE_MUL.key,
-                    BooleanSetting.SHADERS_ACCURATE_MUL.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.DISK_SHADER_CACHE,
-                    R.string.use_disk_shader_cache,
-                    R.string.use_disk_shader_cache_description,
-                    BooleanSetting.DISK_SHADER_CACHE.key,
-                    BooleanSetting.DISK_SHADER_CACHE.defaultValue
-                )
-            )
-            add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.TEXTURE_FILTER,
-                    R.string.texture_filter_name,
-                    R.string.texture_filter_description,
-                    R.array.textureFilterNames,
-                    R.array.textureFilterValues,
-                    IntSetting.TEXTURE_FILTER.key,
-                    IntSetting.TEXTURE_FILTER.defaultValue
-                )
-            )
+            add(graphicsSwitch(
+                BooleanSetting.DYNAMIC_RESOLUTION, R.string.dynamic_resolution,
+                R.string.dynamic_resolution_description
+            ))
+
+            add(HeaderSetting(R.string.gp_graphics_enhancement))
             add(
                 SingleChoiceSetting(
                     editingSettings,
                     IntSetting.UI_HD_LEVEL,
                     R.string.gp_ui_hd,
-                    R.string.gp_ui_hd_description,
+                    if (fontOn && (filterOn || nearest)) {
+                        R.string.gp_font_sampling_conflict
+                    } else {
+                        R.string.gp_font_summary
+                    },
                     R.array.gp_ui_hd_modes,
                     R.array.gp_ui_hd_values,
                     IntSetting.UI_HD_LEVEL.key,
@@ -1396,215 +1249,210 @@ class SettingsFragmentPresenter(
                     getValue = { editingSettings.get(IntSetting.UI_HD_LEVEL).takeIf { it in 0..3 } ?: 0 }
                 )
             )
+            add(graphicsChoice(
+                IntSetting.TEXTURE_SAMPLING, R.string.texture_sampling_name,
+                if (editingSettings.get(BooleanSetting.HW_SHADER)) R.string.gp_sampling_summary
+                else R.string.gp_sampling_requires_hw,
+                R.array.textureSamplingNames, R.array.textureSamplingValues
+            ))
+            add(graphicsChoice(
+                IntSetting.TEXTURE_FILTER, R.string.texture_filter_name,
+                R.string.gp_filter_summary, R.array.textureFilterNames, R.array.textureFilterValues
+            ))
+
+            add(HeaderSetting(R.string.gp_graphics_output))
+            // Keep the saved upscaler editable even when a shader takes priority.
+            add(graphicsChoice(
+                IntSetting.SCREEN_UPSCALING, R.string.screen_upscaling,
+                if (postSelected) R.string.gp_upscaling_overridden else R.string.gp_upscaling_summary,
+                R.array.screenUpscalingNames, R.array.screenUpscalingValues
+            ))
+            if (!postSelected && editingSettings.get(IntSetting.SCREEN_UPSCALING) != 0) {
+                add(graphicsSlider(
+                    IntSetting.SCREEN_UPSCALING_SHARPNESS, R.string.screen_upscaling_sharpness,
+                    R.string.screen_upscaling_sharpness_description, 0, 200
+                ))
+                add(graphicsSwitch(
+                    BooleanSetting.SCREEN_UPSCALING_BOTTOM, R.string.screen_upscaling_bottom,
+                    R.string.screen_upscaling_bottom_description
+                ))
+            }
             add(
-                SliderSetting(
-                    editingSettings,
-                    IntSetting.DELAY_RENDER_THREAD_US,
-                    R.string.delay_render_thread,
-                    R.string.delay_render_thread_description,
+                RunnableSetting(
+                    R.string.post_processing_shader,
+                    when {
+                        !presetSupported -> R.string.post_processing_shader_description
+                        stereoscopyOn() -> R.string.gp_post_stereo
+                        else -> R.string.post_processing_shader_description_presets
+                    },
+                    true,
                     0,
-                    16000,
-                    " μs",
-                    IntSetting.DELAY_RENDER_THREAD_US.key,
-                    IntSetting.DELAY_RENDER_THREAD_US.defaultValue.toFloat()
-                )
-            )
-
-            add(HeaderSetting(R.string.stereoscopy))
-            add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.RENDER_3D_WHICH_DISPLAY,
-                    R.string.render_3d_which_display,
-                    R.string.render_3d_which_display_description,
-                    R.array.render3dWhichDisplay,
-                    R.array.render3dDisplayValues,
-                    IntSetting.RENDER_3D_WHICH_DISPLAY.key,
-                    IntSetting.RENDER_3D_WHICH_DISPLAY.defaultValue
-                )
-            )
-            add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.STEREOSCOPIC_3D_MODE,
-                    R.string.render3d,
-                    R.string.render3d_description,
-                    R.array.render3dModes,
-                    R.array.render3dValues,
-                    IntSetting.STEREOSCOPIC_3D_MODE.key,
-                    IntSetting.STEREOSCOPIC_3D_MODE.defaultValue,
-                    isEnabled =
-                        editingSettings.get(IntSetting.RENDER_3D_WHICH_DISPLAY) !=
-                            StereoWhichDisplay.NONE.int
-                )
-            )
-
-            add(
-                SliderSetting(
-                    editingSettings,
-                    IntSetting.STEREOSCOPIC_3D_DEPTH,
-                    R.string.factor3d,
-                    R.string.factor3d_description,
-                    0,
-                    255,
-                    "%",
-                    IntSetting.STEREOSCOPIC_3D_DEPTH.key,
-                    IntSetting.STEREOSCOPIC_3D_DEPTH.defaultValue.toFloat()
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.DISABLE_RIGHT_EYE_RENDER,
-                    R.string.disable_right_eye_render,
-                    R.string.disable_right_eye_render_description,
-                    BooleanSetting.DISABLE_RIGHT_EYE_RENDER.key,
-                    BooleanSetting.DISABLE_RIGHT_EYE_RENDER.defaultValue
-                )
-            )
-
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.SWAP_EYES_3D,
-                    R.string.swap_eyes_3d,
-                    R.string.swap_eyes_3d_description,
-                    BooleanSetting.SWAP_EYES_3D.key,
-                    BooleanSetting.SWAP_EYES_3D.defaultValue,
-                    isEnabled =
-                        editingSettings.get(IntSetting.RENDER_3D_WHICH_DISPLAY) !=
-                            StereoWhichDisplay.NONE.int
-                )
-            )
-
-            add(HeaderSetting(R.string.cardboard_vr))
-            add(
-                SliderSetting(
-                    editingSettings,
-                    IntSetting.CARDBOARD_SCREEN_SIZE,
-                    R.string.cardboard_screen_size,
-                    R.string.cardboard_screen_size_description,
-                    30,
-                    100,
-                    "%",
-                    IntSetting.CARDBOARD_SCREEN_SIZE.key,
-                    IntSetting.CARDBOARD_SCREEN_SIZE.defaultValue.toFloat(),
-                    isEnabled =
-                        editingSettings.get(IntSetting.STEREOSCOPIC_3D_MODE) ==
-                            StereoMode.CARDBOARD_VR.int
-                )
-            )
-            add(
-                SliderSetting(
-                    editingSettings,
-                    IntSetting.CARDBOARD_X_SHIFT,
-                    R.string.cardboard_x_shift,
-                    R.string.cardboard_x_shift_description,
-                    -100,
-                    100,
-                    "%",
-                    IntSetting.CARDBOARD_X_SHIFT.key,
-                    IntSetting.CARDBOARD_X_SHIFT.defaultValue.toFloat(),
-                    isEnabled =
-                        editingSettings.get(IntSetting.STEREOSCOPIC_3D_MODE) ==
-                            StereoMode.CARDBOARD_VR.int
-                )
-            )
-            add(
-                SliderSetting(
-                    editingSettings,
-                    IntSetting.CARDBOARD_Y_SHIFT,
-                    R.string.cardboard_y_shift,
-                    R.string.cardboard_y_shift_description,
-                    -100,
-                    100,
-                    "%",
-                    IntSetting.CARDBOARD_Y_SHIFT.key,
-                    IntSetting.CARDBOARD_Y_SHIFT.defaultValue.toFloat(),
-                    isEnabled =
-                        editingSettings.get(IntSetting.STEREOSCOPIC_3D_MODE) ==
-                            StereoMode.CARDBOARD_VR.int
-                )
-            )
-
-            add(HeaderSetting(R.string.utility))
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.DUMP_TEXTURES,
-                    R.string.dump_textures,
-                    R.string.dump_textures_description,
-                    BooleanSetting.DUMP_TEXTURES.key,
-                    BooleanSetting.DUMP_TEXTURES.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.CUSTOM_TEXTURES,
-                    R.string.custom_textures,
-                    R.string.custom_textures_description,
-                    BooleanSetting.CUSTOM_TEXTURES.key,
-                    BooleanSetting.CUSTOM_TEXTURES.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.ASYNC_CUSTOM_LOADING,
-                    R.string.async_custom_loading,
-                    R.string.async_custom_loading_description,
-                    BooleanSetting.ASYNC_CUSTOM_LOADING.key,
-                    BooleanSetting.ASYNC_CUSTOM_LOADING.defaultValue
+                    { openShaderBrowser() },
+                    { postProcessingShaderValue() }
                 )
             )
 
             add(HeaderSetting(R.string.advanced))
-            add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.TEXTURE_SAMPLING,
-                    R.string.texture_sampling_name,
-                    R.string.texture_sampling_description,
-                    R.array.textureSamplingNames,
-                    R.array.textureSamplingValues,
-                    IntSetting.TEXTURE_SAMPLING.key,
-                    IntSetting.TEXTURE_SAMPLING.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.USE_SKIP_DUPLICATE_FRAMES,
-                    R.string.use_skip_duplicate_frames,
-                    R.string.use_skip_duplicate_frames_description,
-                    BooleanSetting.USE_SKIP_DUPLICATE_FRAMES.key,
-                    BooleanSetting.USE_SKIP_DUPLICATE_FRAMES.defaultValue
-                )
-            )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.USE_LIMIT_FRAMES_AHEAD_OF_GPU,
-                    R.string.use_limit_frames_ahead_of_gpu,
-                    R.string.use_limit_frames_ahead_of_gpu_description,
-                    BooleanSetting.USE_LIMIT_FRAMES_AHEAD_OF_GPU.key,
-                    BooleanSetting.USE_LIMIT_FRAMES_AHEAD_OF_GPU.defaultValue
-                )
-            )
-
-            // Disabled until custom texture implementation gets rewrite, current one overloads RAM
-            // and crashes Citra.
-            // add(
-            //     SwitchSetting(
-            //         BooleanSetting.PRELOAD_TEXTURES,
-            //         R.string.preload_textures,
-            //         R.string.preload_textures_description,
-            //         BooleanSetting.PRELOAD_TEXTURES.key,
-            //         BooleanSetting.PRELOAD_TEXTURES.defaultValue
-            //     )
-            // )
+            add(SubmenuSetting(
+                R.string.gp_display_options, R.string.gp_display_options_summary,
+                R.drawable.ic_graphics, GRAPHICS_DISPLAY
+            ))
+            add(SubmenuSetting(
+                R.string.gp_performance, R.string.gp_performance_summary,
+                R.drawable.ic_system, GRAPHICS_PERFORMANCE
+            ))
+            add(SubmenuSetting(
+                R.string.gp_compatibility, R.string.gp_compatibility_summary,
+                R.drawable.ic_settings_outline, GRAPHICS_COMPATIBILITY
+            ))
+            add(SubmenuSetting(
+                R.string.gp_stereo, R.string.gp_stereo_summary,
+                R.drawable.ic_graphics, GRAPHICS_STEREO
+            ))
+            add(SubmenuSetting(
+                R.string.gp_texture_packs, R.string.gp_texture_packs_summary,
+                R.drawable.ic_folder, GRAPHICS_TEXTURES
+            ))
+            add(SubmenuSetting(
+                R.string.gp_graphics_developer, R.string.gp_graphics_developer_summary,
+                R.drawable.ic_code, GRAPHICS_DEVELOPER
+            ))
         }
+    }
+
+    private fun addDisplaySettings(sl: ArrayList<SettingsItem>) {
+        setSectionTitle(R.string.gp_display_options)
+        sl.add(graphicsSlider(
+            IntSetting.OUTPUT_RESOLUTION, R.string.output_resolution,
+            R.string.output_resolution_description, 30, 100
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.LINEAR_FILTERING, R.string.linear_filtering, R.string.linear_filtering_description
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.SCREEN_SUPERSAMPLING, R.string.screen_supersampling,
+            R.string.screen_supersampling_description
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.USE_INTEGER_SCALING, R.string.use_integer_scaling,
+            R.string.use_integer_scaling_description
+        ))
+    }
+
+    private fun addGraphicsPerformance(sl: ArrayList<SettingsItem>) {
+        setSectionTitle(R.string.gp_performance)
+        sl.add(graphicsSwitch(
+            BooleanSetting.ASYNC_SHADERS, R.string.async_shaders, R.string.async_shaders_description
+        ))
+        if (editingSettings.get(BooleanSetting.ASYNC_SHADERS)) {
+            sl.add(graphicsChoice(
+                IntSetting.STAND_IN_SHADERS, R.string.stand_in_shaders,
+                R.string.stand_in_shaders_description, R.array.standInShadersNames,
+                R.array.standInShadersValues
+            ))
+        }
+        sl.add(graphicsSwitch(
+            BooleanSetting.DISK_SHADER_CACHE, R.string.use_disk_shader_cache,
+            R.string.use_disk_shader_cache_description
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.USE_SKIP_DUPLICATE_FRAMES, R.string.use_skip_duplicate_frames,
+            R.string.use_skip_duplicate_frames_description
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.USE_LIMIT_FRAMES_AHEAD_OF_GPU, R.string.use_limit_frames_ahead_of_gpu,
+            R.string.use_limit_frames_ahead_of_gpu_description
+        ))
+    }
+
+    private fun addGraphicsCompatibility(sl: ArrayList<SettingsItem>) {
+        setSectionTitle(R.string.gp_compatibility)
+        sl.add(graphicsSwitch(
+            BooleanSetting.KEEP_TWIN_DRAWS, R.string.keep_twin_draws,
+            if (editingSettings.get(BooleanSetting.KEEP_ALL_DRAWS)) {
+                R.string.gp_twin_draws_included
+            } else {
+                R.string.keep_twin_draws_description
+            }
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.KEEP_ALL_DRAWS, R.string.keep_all_draws, R.string.keep_all_draws_description
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.SHADERS_ACCURATE_MUL, R.string.shaders_accurate_mul,
+            R.string.shaders_accurate_mul_description
+        ))
+        // Some games benefit from this even with stereoscopic display switched off.
+        sl.add(graphicsSwitch(
+            BooleanSetting.DISABLE_RIGHT_EYE_RENDER, R.string.disable_right_eye_render,
+            R.string.disable_right_eye_render_description
+        ))
+        sl.add(graphicsSlider(
+            IntSetting.DELAY_RENDER_THREAD_US, R.string.delay_render_thread,
+            R.string.delay_render_thread_description, 0, 16000, " μs"
+        ))
+    }
+
+    private fun addStereoSettings(sl: ArrayList<SettingsItem>) {
+        setSectionTitle(R.string.gp_stereo)
+        sl.add(graphicsChoice(
+            IntSetting.RENDER_3D_WHICH_DISPLAY, R.string.render_3d_which_display,
+            R.string.render_3d_which_display_description, R.array.render3dWhichDisplay,
+            R.array.render3dDisplayValues
+        ))
+        if (editingSettings.get(IntSetting.RENDER_3D_WHICH_DISPLAY) == StereoWhichDisplay.NONE.int) return
+        sl.add(graphicsChoice(
+            IntSetting.STEREOSCOPIC_3D_MODE, R.string.render3d, R.string.render3d_description,
+            R.array.render3dModes, R.array.render3dValues
+        ))
+        if (!stereoscopyOn()) return
+        sl.add(graphicsSlider(
+            IntSetting.STEREOSCOPIC_3D_DEPTH, R.string.factor3d, R.string.factor3d_description, 0, 255
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.SWAP_EYES_3D, R.string.swap_eyes_3d, R.string.swap_eyes_3d_description
+        ))
+        if (editingSettings.get(IntSetting.STEREOSCOPIC_3D_MODE) != StereoMode.CARDBOARD_VR.int) return
+        sl.add(HeaderSetting(R.string.cardboard_vr))
+        sl.add(graphicsSlider(
+            IntSetting.CARDBOARD_SCREEN_SIZE, R.string.cardboard_screen_size,
+            R.string.cardboard_screen_size_description, 30, 100
+        ))
+        sl.add(graphicsSlider(
+            IntSetting.CARDBOARD_X_SHIFT, R.string.cardboard_x_shift,
+            R.string.cardboard_x_shift_description, -100, 100
+        ))
+        sl.add(graphicsSlider(
+            IntSetting.CARDBOARD_Y_SHIFT, R.string.cardboard_y_shift,
+            R.string.cardboard_y_shift_description, -100, 100
+        ))
+    }
+
+    private fun addTexturePackSettings(sl: ArrayList<SettingsItem>) {
+        setSectionTitle(R.string.gp_texture_packs)
+        sl.add(graphicsSwitch(
+            BooleanSetting.CUSTOM_TEXTURES, R.string.custom_textures, R.string.custom_textures_description
+        ))
+        if (editingSettings.get(BooleanSetting.CUSTOM_TEXTURES)) {
+            sl.add(graphicsSwitch(
+                BooleanSetting.ASYNC_CUSTOM_LOADING, R.string.async_custom_loading,
+                R.string.async_custom_loading_description
+            ))
+        }
+        sl.add(graphicsSwitch(
+            BooleanSetting.DUMP_TEXTURES, R.string.dump_textures, R.string.dump_textures_description
+        ))
+    }
+
+    private fun addGraphicsDeveloperSettings(sl: ArrayList<SettingsItem>) {
+        setSectionTitle(R.string.gp_graphics_developer)
+        sl.add(graphicsSwitch(
+            BooleanSetting.SPIRV_SHADER_GEN, R.string.spirv_shader_gen, R.string.spirv_shader_gen_description
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.DISABLE_SPIRV_OPTIMIZER, R.string.disable_spirv_optimizer,
+            R.string.disable_spirv_optimizer_description
+        ))
     }
 
     private fun addLayoutSettings(sl: ArrayList<SettingsItem>) {
@@ -2519,6 +2367,14 @@ class SettingsFragmentPresenter(
     }
 
     companion object {
+        // Navigation only. All keys still belong to their original settings sections.
+        private const val GRAPHICS_DISPLAY = "gp.graphics.display"
+        private const val GRAPHICS_PERFORMANCE = "gp.graphics.performance"
+        private const val GRAPHICS_COMPATIBILITY = "gp.graphics.compatibility"
+        private const val GRAPHICS_STEREO = "gp.graphics.stereo"
+        private const val GRAPHICS_TEXTURES = "gp.graphics.textures"
+        private const val GRAPHICS_DEVELOPER = "gp.graphics.developer"
+
         // In quarters, as IntSetting.RESOLUTION_FACTOR: by the screen, and from the console's
         // own resolution up to 18 times that
         private val RESOLUTION_FACTORS = intArrayOf(0) + (4..72).toList()

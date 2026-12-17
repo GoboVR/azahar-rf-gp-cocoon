@@ -9,7 +9,7 @@
     <string name="gp_feedback_preview">Review report</string>
     <string name="gp_feedback_empty">No diagnostic report available.</string>
     <string name="gp_feedback_local">This build supports manual sharing only. No reporting service is configured.</string>
-    <string name="gp_feedback_notice">Only Send once sends the summary below to the GP developer via Cloudflare (%1$s) to investigate compatibility. Data may be processed abroad and is kept for about 30 days. Cloudflare processes your IP but the report excludes it. No raw logs, games or saves are sent. Cancelling does not affect play.</string>
+    <string name="gp_feedback_notice">Only Send once sends the summary below to the GP developer via Cloudflare (%1$s) to investigate compatibility. Data may be processed abroad and is kept for about 30 days. Cloudflare processes your IP but the report excludes it. The preview can include launch settings, event timing and repeats, save or load phases, GPU waits, graphics errors, and simulated 3DS access and instruction addresses. No memory contents or raw logs. Games and saves are excluded. Cancelling does not affect play.</string>
     <string name="gp_feedback_export">Share summary</string>
     <string name="gp_feedback_send">Send once</string>
     <string name="gp_feedback_busy">Sending report…</string>

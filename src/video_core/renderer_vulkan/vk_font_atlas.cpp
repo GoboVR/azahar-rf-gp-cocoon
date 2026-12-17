@@ -42,50 +42,11 @@ u32 TileOffset(u32 i, u32 w, u32 h) {
 // JNI returns no buffer if the rasterizer is unavailable. Propagate that through the
 // worker future so Poll defers the entire job, even when another candidate matched.
 // Missing individual glyphs have zero-filled tiles in a valid buffer.
-std::vector<u8> DrawTiles(const std::u16string& text, u32 width, u32 height) {
-    auto tiles = UiHd::DrawGlyphs(text, width, height);
+std::vector<u8> DrawTiles(const std::u16string& text, u32 width, u32 height, bool fitted = false) {
+    auto tiles = UiHd::DrawGlyphs(text, width, height, fitted);
     if (tiles.empty())
         throw std::runtime_error("HD glyph rasterizer unavailable");
     return tiles;
-}
-
-// Compare the expected codepoints against unrelated cells on the very same sheet.
-// Never pick a codepoint by nearest visual match.
-bool Verify(const Policy::Page& page, Bytes mask, u32 width) {
-    const auto& cells = page.cells;
-    const auto cell = [&](u32 i) -> const auto& {
-        return cells[i * (cells.size() - 1) / (T::SAMPLES - 1)];
-    };
-    std::u16string text;
-    text.reserve(T::SAMPLES);
-    for (u32 i = 0; i < T::SAMPLES; ++i)
-        text.push_back(static_cast<char16_t>(cell(i).code));
-    const u32 w = cell(0).w, h = cell(0).h;
-    const auto preview = DrawTiles(text, w * T::SCALE, h * T::SCALE);
-    std::vector<u8> tile(w * h);
-    double correct{}, other{};
-    u32 wins{};
-    for (u32 i = 0; i < T::SAMPLES; ++i) {
-        const u32 start = TileOffset(i, w * T::SCALE, h * T::SCALE);
-        for (u32 y = 0; y < h; ++y) {
-            for (u32 x = 0; x < w; ++x) {
-                u32 sum{};
-                for (u32 dy = 0; dy < T::SCALE; ++dy)
-                    for (u32 dx = 0; dx < T::SCALE; ++dx)
-                        sum += preview[start + (y * T::SCALE + dy) * Columns * w * T::SCALE +
-                                       x * T::SCALE + dx];
-                tile[y * w + x] = sum / (T::SCALE * T::SCALE);
-            }
-        }
-        const double a = Policy::Similarity(mask, width, cell(i), tile);
-        const double b = Policy::Similarity(mask, width, cell((i + 1) % T::SAMPLES), tile);
-        correct += a;
-        other += b;
-        wins += a > b;
-    }
-    LOG_DEBUG(Render_Vulkan, "[UIHD] table U+{:04X} wins={} similarity={:.3f} control={:.3f}",
-              cell(0).code, wins, correct / T::SAMPLES, other / T::SAMPLES);
-    return Policy::Matches(wins, correct, other);
 }
 
 // Android centres each reference glyph. Fit just its ink back into the game's
@@ -111,6 +72,85 @@ Ink Measure(const u8* src, u32 pitch, u32 width, u32 height, u8 threshold) {
     return {left, top, right - left, bottom - top};
 }
 
+// For proportional fonts compare ink on a common grid. A wrong glyph must
+// compete on exactly the same grid, not lose just because its advance differs.
+using Probe = std::array<u8, T::PROBE_SIDE * T::PROBE_SIDE>;
+
+Probe Normalize(const u8* src, u32 pitch, u32 w, u32 h) {
+    const auto ink = Measure(src, pitch, w, h, T::INK_THRESHOLD);
+    Probe out{};
+    if (!ink.w)
+        return out;
+    for (u32 y = 0; y < T::PROBE_SIDE; ++y) {
+        const u32 v = ink.y + (2 * y + 1) * ink.h / (2 * T::PROBE_SIDE);
+        for (u32 x = 0; x < T::PROBE_SIDE; ++x) {
+            const u32 u = ink.x + (2 * x + 1) * ink.w / (2 * T::PROBE_SIDE);
+            out[y * T::PROBE_SIDE + x] = src[v * pitch + u];
+        }
+    }
+    return out;
+}
+
+// Compare the expected codepoints against unrelated cells on the very same sheet.
+// Never pick a codepoint by nearest visual match.
+bool Verify(const Policy::Page& page, Bytes mask, u32 width) {
+    const auto cells = page.Samples();
+    if (cells.size() < T::SAMPLES)
+        return false;
+    const auto cell = [&](u32 i) -> const auto& {
+        return cells[i * (cells.size() - 1) / (T::SAMPLES - 1)];
+    };
+    std::u16string text;
+    text.reserve(T::SAMPLES);
+    for (u32 i = 0; i < T::SAMPLES; ++i)
+        text.push_back(static_cast<char16_t>(cell(i).code));
+    const bool proportional = !page.anchors.empty() &&
+        (cell(0).w < T::MIN_CELL || std::any_of(cells.begin(), cells.end(), [&](const auto& c) {
+            return c.w != cell(0).w || c.h != cell(0).h;
+        }));
+    const u32 w = proportional ? T::PROBE_SIDE : cell(0).w;
+    const u32 h = proportional ? T::PROBE_SIDE : cell(0).h;
+    std::vector<Probe> probes;
+    if (proportional) {
+        probes.reserve(T::SAMPLES);
+        for (u32 i = 0; i < T::SAMPLES; ++i) {
+            const auto& c = cell(i);
+            probes.push_back(Normalize(mask.data() + c.y * width + c.x, width, c.w, c.h));
+        }
+    }
+    const auto preview = DrawTiles(text, w * T::SCALE, h * T::SCALE);
+    std::vector<u8> tile(w * h);
+    double correct{}, other{};
+    u32 wins{};
+    for (u32 i = 0; i < T::SAMPLES; ++i) {
+        const u32 start = TileOffset(i, w * T::SCALE, h * T::SCALE);
+        for (u32 y = 0; y < h; ++y) {
+            for (u32 x = 0; x < w; ++x) {
+                u32 sum{};
+                for (u32 dy = 0; dy < T::SCALE; ++dy)
+                    for (u32 dx = 0; dx < T::SCALE; ++dx)
+                        sum += preview[start + (y * T::SCALE + dy) * Columns * w * T::SCALE +
+                                       x * T::SCALE + dx];
+                tile[y * w + x] = sum / (T::SCALE * T::SCALE);
+            }
+        }
+        const auto normalized = proportional ? Normalize(tile.data(), w, w, h) : Probe{};
+        const auto score = [&](u32 index) {
+            if (proportional)
+                return Policy::Similarity(probes[index], w, {0, 0, 0, w, h}, normalized);
+            return Policy::Similarity(mask, width, cell(index), tile);
+        };
+        const double a = score(i);
+        const double b = score((i + 1) % T::SAMPLES);
+        correct += a;
+        other += b;
+        wins += a > b;
+    }
+    LOG_DEBUG(Render_Vulkan, "[UIHD] table U+{:04X} wins={} similarity={:.3f} control={:.3f}",
+              cell(0).code, wins, correct / T::SAMPLES, other / T::SAMPLES);
+    return Policy::Matches(wins, correct, other);
+}
+
 // The source can be a narrow ASCII mark or a full CJK cell. Rasterize them in
 // one square-tile batch, then area-sample to avoid dropping fine dots and lines.
 constexpr u32 MarkSide = 24 * T::SCALE;
@@ -119,16 +159,18 @@ bool StampMark(const Policy::Cell& c, Bytes mask, u32 width, u32 height, const u
                std::span<u8> result) {
     if (c.x + c.w > width || c.y + c.h > height)
         return false;
-    const auto original = Measure(mask.data() + c.y * width + c.x, width, c.w, c.h, 48);
+    const auto original = Measure(mask.data() + c.y * width + c.x, width, c.w, c.h, T::INK_THRESHOLD);
     if (!original.w)
         return false;
     const u32 stride = MarkSide * Columns;
     const auto ink = Measure(tile, stride, MarkSide, MarkSide, 8);
     if (!ink.w)
         return false;
+    const int slant = Policy::ExclamationSlant(
+        {c.code, c.x + original.x, c.y + original.y, original.w, original.h}, mask, width);
     // Don't stretch a horizontal ellipsis into a vertical one (or vice versa).
     const auto a = original.w * ink.h, b = original.h * ink.w;
-    if (std::max(a, b) > 3 * std::min(a, b))
+    if (!slant && std::max(a, b) > 3 * std::min(a, b))
         return false;
 
     const u32 pitch = width * T::SCALE;
@@ -139,10 +181,14 @@ bool StampMark(const Policy::Cell& c, Bytes mask, u32 width, u32 height, const u
     for (u32 y = 0; y < c.h * T::SCALE; ++y)
         std::fill_n(row(y), c.w * T::SCALE, 0);
     tile += ink.y * stride + ink.x;
-    const u32 w = original.w * T::SCALE, h = original.h * T::SCALE;
+    const u32 box = original.w * T::SCALE, h = original.h * T::SCALE;
+    // Fit the upright glyph at its own aspect ratio. Use the remaining width
+    // for the original lean, keeping both the dot and stem inside the ink box.
+    const u32 w = slant ? std::clamp((ink.w * h + ink.h / 2) / ink.h, T::SCALE, box) : box;
     const u32 area = ink.w * ink.h;
     for (u32 y = 0; y < h; ++y) {
-        auto* dest = row(original.y * T::SCALE + y) + original.x * T::SCALE;
+        const u32 offset = slant ? (box - w) * (slant > 0 ? h - 1 - y : y) : 0;
+        auto* dest = row(original.y * T::SCALE + y) + original.x * T::SCALE + (slant ? offset / (h - 1) : 0);
         const u32 y0 = y * ink.h, y1 = y0 + ink.h;
         for (u32 x = 0; x < w; ++x) {
             const u32 x0 = x * ink.w, x1 = x0 + ink.w;
@@ -155,6 +201,12 @@ bool StampMark(const Policy::Cell& c, Bytes mask, u32 width, u32 height, const u
                 }
             }
             dest[x] = static_cast<u8>((sum + area / 2) / area);
+        }
+        // Fractional row shifts avoid a staircase along the diagonal stem.
+        if (const u32 frac = slant ? offset % (h - 1) : 0) {
+            for (u32 x = w; x > 0; --x)
+                dest[x] = (dest[x] * (h - 1 - frac) + dest[x - 1] * frac) / (h - 1);
+            dest[0] = dest[0] * (h - 1 - frac) / (h - 1);
         }
     }
     return true;
@@ -180,22 +232,38 @@ bool HasInk(const u8* src, u32 pitch, u32 width, u32 height) {
 u32 RedrawMarks(const Policy::Page& page, Bytes mask, u32 width, u32 height,
                 std::span<u8> result) {
     constexpr auto batch = T::BATCH_BYTES / (MarkSide * MarkSide * Columns) * Columns;
-    u32 drawn{};
+    u32 drawn{}, kana{}, digits{}, latin{};
     for (std::size_t start = 0; start < page.marks.size(); start += batch) {
         const auto part = std::span{page.marks}.subspan(
             start, std::min<std::size_t>(batch, page.marks.size() - start));
-        const auto tiles = DrawCells(part, MarkSide, MarkSide);
+        std::u16string text;
+        text.reserve(part.size());
+        for (const auto& c : part)
+            text.push_back(static_cast<char16_t>(Policy::LeaderGlyph(c, mask, width)));
+        // Keep the original reference font for Verify(), including Latin-only sheets.
+        const auto tiles = DrawTiles(text, MarkSide, MarkSide, true);
         for (u32 i = 0; i < part.size(); ++i) {
+            if (!text[i])
+                continue;
             const u8* tile = tiles.data() + TileOffset(i, MarkSide, MarkSide);
-            drawn += StampMark(part[i], mask, width, height, tile, result);
+            const auto& c = part[i];
+            if (StampMark(c, mask, width, height, tile, result)) {
+                ++drawn;
+                kana += Policy::Kana(c.code);
+                digits += Policy::Digit(c.code);
+                latin += Policy::LetterOrDigit(c.code) && !Policy::Digit(c.code);
+            }
         }
     }
+    if (drawn)
+        LOG_INFO(Render_Vulkan, "[UIHD] Fitted {} kana, {} Latin, {} digits, {} other marks",
+                 kana, latin, digits, drawn - kana - latin - digits);
     return drawn;
 }
 
 std::vector<u8> Redraw(const Policy::Page& page, Bytes mask, u32 width, u32 height) {
     const auto& cells = page.cells;
-    // A hash-verified standard sheet can contain punctuation alone.
+    // An independently verified sheet need not contain any Han.
     if (cells.empty() && page.marks.empty())
         return {};
     // Start with the game mask so missing and ambiguous glyphs are untouched.
@@ -242,11 +310,30 @@ std::vector<u8> Redraw(const Policy::Page& page, Bytes mask, u32 width, u32 heig
         }
         start += part.size();
     }
+    // This pass touches only the prefiltered source mask, never draws a
+    // guessed codepoint, and runs once per generated atlas on the worker.
+    u32 refined{};
+    for (const auto& c : page.contours) {
+        if (c.x + c.w > width || c.y + c.h > height)
+            continue;
+        const auto* src = mask.data() + c.y * width + c.x;
+        // Preserve translucent decorations and empty fallback cells verbatim.
+        if (!Measure(src, width, c.w, c.h, 192).w)
+            continue;
+        for (u32 y = 0; y < c.h * T::SCALE; ++y) {
+            auto* dst = result.data() + ((height - c.y) * T::SCALE - 1 - y) * pitch +
+                        c.x * T::SCALE;
+            std::transform(dst, dst + c.w * T::SCALE, dst, Policy::ContourAlpha);
+        }
+        ++refined;
+    }
+    if (refined)
+        LOG_INFO(Render_Vulkan, "[UIHD] Refined {} shared punctuation cells", refined);
     const u32 marks = RedrawMarks(page, mask, width, height, result);
     if (!drawn && !marks)
         return {};
     LOG_INFO(Render_Vulkan,
-             "[UIHD] Redrew {} of {} Han glyphs, {} of {} marks, {}x{} {}x {}", drawn,
+             "[UIHD] Redrew {} of {} Han glyphs, {} of {} fitted glyphs, {}x{} {}x {}", drawn,
              cells.size(), marks, page.marks.size(), width, height, T::SCALE,
              page.hash ? "BCFNT" : "packed");
     return result;
@@ -296,9 +383,9 @@ Surface* FontAtlasCache::Lookup(Surface& source, Memory::MemorySystem& memory, u
         policy.Ready(frame, true);
         return images[*slot].get();
     }
-    // A fifth page in a busy working set can request a slow refresh. Recheck
+    // A new page in a busy working set can request a slow refresh. Recheck
     // admission on the next draw without caching a temporary lack of space.
-    const bool can_start = !slot && !pending.valid() && policy.CanAttempt(frame) && cache.CanAdmit();
+    const bool can_start = !slot && !pending.valid() && policy.CanAttempt(frame) && cache.CanAdmit(key);
     if (!policy.Ready(frame, false, !can_start)) {
         // An empty completed scan is a negative match for this revision too.
         if (!slot && policy.Finished())
@@ -383,7 +470,7 @@ void FontAtlasCache::Poll(TextureRuntime& runtime, u64 frame) {
         cache.Reject(result.key, result.revision);
         return;
     }
-    if (!cache.CanAdmit())
+    if (!cache.CanAdmit(result.key))
         return;
     const auto device = runtime.GetInstance().GetPhysicalDevice();
     const auto features = device.getFormatProperties(vk::Format::eR8Unorm).optimalTilingFeatures;

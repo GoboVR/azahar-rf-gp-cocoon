@@ -9,7 +9,7 @@
     <string name="gp_feedback_preview">查看报告</string>
     <string name="gp_feedback_empty">暂无可用的诊断报告。</string>
     <string name="gp_feedback_local">当前构建仅支持手动分享下方摘要，未连接反馈服务。</string>
-    <string name="gp_feedback_notice">只有点击“发送一次”才会将下方摘要通过 Cloudflare（%1$s）发给 GP 开发者，用于排查兼容性问题。数据可能在境外处理，保留约 30 天。Cloudflare 处理连接 IP，报告不保存 IP。不会上传原始日志、游戏或存档。取消不影响游玩。</string>
+    <string name="gp_feedback_notice">只有点击“发送一次”才会将下方摘要通过 Cloudflare（%1$s）发给 GP 开发者，用于排查兼容性问题。数据可能在境外处理，保留约 30 天。Cloudflare 处理连接 IP，报告不保存 IP。摘要可能包含启动配置、事件时间与次数、即时存读档阶段、GPU 等待、图形错误及模拟 3DS 的访问和指令地址。不含内存内容或原始日志。不上传游戏或存档。取消不影响游玩。</string>
     <string name="gp_feedback_export">分享摘要</string>
     <string name="gp_feedback_send">发送一次</string>
     <string name="gp_feedback_busy">正在发送报告…</string>

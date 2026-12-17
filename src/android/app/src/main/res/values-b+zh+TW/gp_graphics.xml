@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gp_graphics_quality">基礎畫質</string>
+    <string name="gp_graphics_enhancement">畫質增強</string>
+    <string name="gp_graphics_output">畫面輸出</string>
+    <string name="gp_display_options">更多顯示設定</string>
+    <string name="gp_display_options_summary">輸出解析度、畫面平滑、超取樣和整數縮放</string>
+    <string name="gp_performance">效能最佳化</string>
+    <string name="gp_performance_summary">著色器編譯、磁碟快取和畫格佇列</string>
+    <string name="gp_compatibility">相容性修正</string>
+    <string name="gp_compatibility_summary">畫面閃爍、殘影或模型消失時再調整</string>
+    <string name="gp_stereo">立體顯示與 VR</string>
+    <string name="gp_stereo_summary">選擇顯示器、調整景深和 Cardboard 畫面</string>
+    <string name="gp_texture_packs">自訂紋理</string>
+    <string name="gp_texture_packs_summary">載入紋理包或匯出遊戲原始紋理</string>
+    <string name="gp_graphics_developer">圖形開發人員選項</string>
+    <string name="gp_graphics_developer_summary">SPIR-V 產生與最佳化，通常無需調整</string>
+    <string name="gp_font_summary">Vulkan 下 1.5 倍起增強文字。智慧重繪需 2 倍以上，支援的遊戲仍在增加。重新啟動遊戲後生效。</string>
+    <string name="gp_font_sampling_conflict">目前的紋理設定會限制字型增強。請關閉紋理放大濾鏡，並將取樣改為「由遊戲控制」。變更字型模式後需重新啟動遊戲。</string>
+    <string name="gp_sampling_summary">決定貼圖邊緣是否平滑。Vulkan 下遇到接縫黑線可試智慧取樣，想讓 2D 圖像更清晰可試銳利線性。</string>
+    <string name="gp_filter_summary">放大遊戲貼圖，會增加顯示記憶體用量。使用 HD 字型時建議關閉。</string>
+    <string name="gp_upscaling_summary">Vulkan 下，遊戲畫面需要放大到螢幕尺寸時才生效。</string>
+    <string name="gp_upscaling_overridden">後處理濾鏡優先生效。關閉濾鏡後將恢復這裡的設定。</string>
+    <string name="gp_post_stereo">關閉立體顯示後才能使用 RetroArch 預設。</string>
+    <string name="gp_twin_draws_included">「關閉繪製略過最佳化」已包含此效果。取消該選項後才會單獨使用這裡的設定。重新啟動遊戲後生效。</string>
+    <string name="gp_shader_parent">‹ 回到上一層</string>
+    <string name="gp_sampling_game_default">由遊戲控制（預設）</string>
+    <string name="gp_sampling_requires_hw">智慧取樣和銳利線性需要 Vulkan 和硬體著色器。目前已關閉硬體著色器，這兩種模式將使用遊戲原有取樣。</string>
+</resources>

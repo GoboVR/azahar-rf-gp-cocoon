@@ -3,7 +3,19 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 //? #version 330
+#ifdef VULKAN
+precision highp float;
+#else
 precision mediump float;
+#endif
+
+#ifdef VULKAN
+// The full-screen triangle covers only the uploaded source rectangle.
+layout(push_constant) uniform FilterRect {
+    vec2 src_span;
+    vec2 src_origin;
+};
+#endif
 
 layout(location = 0) in vec2 tex_coord;
 layout(location = 0) out vec4 frag_color;
@@ -39,6 +51,11 @@ vec4 textureBicubic(sampler2D tex_sampler, vec2 texCoords) {
     vec4 offset = c + vec4(xcubic.yw, ycubic.yw) / s;
 
     offset *= invTexSize.xxyy;
+#ifdef VULKAN
+    vec2 lo = src_origin + 0.5 * invTexSize;
+    vec2 hi = max(lo, src_origin + src_span - 0.5 * invTexSize);
+    offset = clamp(offset, lo.xxyy, hi.xxyy);
+#endif
 
     vec4 sample0 = texture(tex_sampler, offset.xz);
     vec4 sample1 = texture(tex_sampler, offset.yz);

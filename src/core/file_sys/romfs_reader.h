@@ -80,9 +80,6 @@ private:
         return Common::AlignDown<std::size_t>(offset, cache_line_size);
     }
 
-    std::vector<std::pair<std::size_t, std::size_t>> BreakupRead(std::size_t offset,
-                                                                 std::size_t length);
-
     template <class Archive>
     void serialize(Archive& ar, const unsigned int version) {
         ar& boost::serialization::base_object<RomFSReader>(*this);

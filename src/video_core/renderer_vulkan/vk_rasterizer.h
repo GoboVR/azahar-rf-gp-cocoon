@@ -90,6 +90,7 @@ public:
     std::pair<PAddr, PAddr> MemoryWithPartsLeftBehind() const override {
         return runtime.PartsLeftBehind();
     }
+    bool UsesAnisotropyForLinear(u32 unit) const override;
     bool HoldsNewer(PAddr addr, u32 size) const override {
         return res_cache.HoldsNewer(addr, size);
     }
@@ -396,6 +397,7 @@ private:
         bool color_unused{};
         u32 rows_from_top{};
         u32 own_pixel{};
+        u8 ui_hd{};
         u64 flat_tables{};
     };
     StandInDraw stand_in_draw{};
@@ -451,13 +453,12 @@ private:
     double stand_in_cpu_drawing_ms{};
     /// The shading of the draw last taken ends here
     void EndStandInCpuShading();
-    /// The triangles being gathered are of such a draw: they are drawn with the draw's own
-    /// pipeline or the stand-in's if one is there at once, and left out if not, never waited
-    /// for
+    /// Budgeted CPU batches use only ready pipelines. Mandatory draws keep
+    /// their separate fallback to the game's pipeline.
     bool stand_in_cpu_draw{};
 
     /// The pipeline of the draw being put together with the stand-in in the place of its
-    /// fragment shader, if the stand-in knows the draw and that pipeline is there at once;
+    /// fragment shader, if known and ready;
     /// `info` and `bindings` are then what the draw is recorded with. The stand-in stays
     /// the fragment shader chosen; the caller puts back `own` when the draw is recorded.
     GraphicsPipeline* FindStandIn(PipelineInfo& info, PipelineCache::Bindings& bindings,
@@ -469,12 +470,11 @@ private:
     /// shaded on the CPU instead (stand_in_cpu_draw is then set, and the caller has the draw
     /// shaded here): its triangles are drawn by its own fragment shader with the pass-through
     /// vertex shader, or by the stand-in where that is in use. Without the stand-in only if the
-    /// first of those pipelines is there now (OwnPipelineForCpuVertices).
+    /// first of those pipelines is there now.
     bool StandInOnCpu(u32 vertices);
-    /// Whether the pipeline of the draw being put together with the pass-through vertex shader
-    /// in the place of its own, what its triangles are drawn with when they are shaded on the
-    /// CPU, is there now. If not, its build is begun.
-    bool OwnPipelineForCpuVertices();
+    /// Start the pass-through pipeline before CPU shading. Only a known stand-in
+    /// may still be pending when the CPU batch is accepted.
+    bool PrepareCpuPipeline();
     /// How coarsely the draw being put together is shaded if the stand-in draws it: by the
     /// scale and the samples of its target (StandInShaderId)
     u32 StandInRateOfDraw() const;

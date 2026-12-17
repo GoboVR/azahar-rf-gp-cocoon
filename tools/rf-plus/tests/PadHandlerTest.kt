@@ -39,6 +39,93 @@ fun main() {
     }
     for (enhanced in listOf(false, true)) {
         scenario(enhanced) {
+            settings.setGlobal(Binding.HOTKEY_QUICKLOAD, Input(shortcut = listOf(96, 97)))
+            settings.setOverride(Binding.HOTKEY_QUICKSAVE, Input(key = 96))
+            handleKeyPress(KeyEvent(96))
+            handleKeyPress(KeyEvent(97))
+            handleKeyRelease(KeyEvent(97))
+            handleKeyRelease(KeyEvent(96))
+            expect(700, -700)
+            settings.setOverride(Binding.HOTKEY_QUICKSAVE, null)
+        }
+        scenario(enhanced) {
+            val device = android.view.Device(motionRanges = listOf(android.view.Range(0), android.view.Range(1)))
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input(shortcut = listOf(-1, -3)))
+            handleMotionEvent(MotionEvent(1, 0f, device = device, y = 1f))
+            handleMotionEvent(MotionEvent(1, 1f, device = device, y = 0f))
+            expect()
+            handleMotionEvent(MotionEvent(1, 1f, device = device, y = 1f))
+            expect(9900)
+        }
+        scenario(enhanced) {
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input(shortcut = listOf(-31)))
+            handleMotionEvent(MotionEvent(1, 1f))
+            expect(9900)
+            reset()
+            handleMotionEvent(MotionEvent(1, 1f))
+            expect()
+            handleMotionEvent(MotionEvent(1, 0f))
+            handleMotionEvent(MotionEvent(1, 1f))
+            expect(9900)
+        }
+        scenario(enhanced) {
+            settings.setGlobal(Binding.HOTKEY_ENABLE, Input(key = 103))
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input(shortcut = listOf(96)))
+            handleKeyPress(KeyEvent(96))
+            handleKeyPress(KeyEvent(96, repeatCount = 1))
+            handleKeyPress(KeyEvent(96))
+            handleKeyRelease(KeyEvent(96))
+            expect(9900)
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input())
+            handleKeyPress(KeyEvent(96))
+            handleKeyRelease(KeyEvent(96))
+            expect(700, -700)
+        }
+        scenario(enhanced) {
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input(shortcut = listOf(102, 96)))
+            settings.setGlobal(Binding.HOTKEY_QUICKLOAD, Input(shortcut = listOf(102, 97)))
+            handleKeyPress(KeyEvent(102, 1))
+            handleKeyPress(KeyEvent(96, 2))
+            handleKeyRelease(KeyEvent(96, 2))
+            expect(700, -700)
+            handleKeyPress(KeyEvent(96, 1))
+            handleKeyRelease(KeyEvent(96, 1))
+            handleKeyPress(KeyEvent(97, 1))
+            handleKeyRelease(KeyEvent(97, 1))
+            handleKeyRelease(KeyEvent(102, 1))
+            expect(9900, 9901)
+            handleKeyPress(KeyEvent(97))
+            handleKeyPress(KeyEvent(102))
+            expect(9901)
+            onDeviceRemoved(1)
+            handleKeyPress(KeyEvent(97))
+            reset()
+            handleKeyPress(KeyEvent(102))
+            expect()
+        }
+        scenario(enhanced) {
+            settings.setGlobal(Binding.HOTKEY_QUICKLOAD, Input(shortcut = listOf(102, -31)))
+            handleKeyPress(KeyEvent(102))
+            for (value in listOf(0.8f, 0.45f, 0.9f, 0f)) handleMotionEvent(MotionEvent(1, value))
+            expect(9901)
+            handleKeyRelease(KeyEvent(102))
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input(shortcut = listOf(104)))
+            handleKeyPress(KeyEvent(104))
+            handleKeyRelease(KeyEvent(104))
+            expect(9900)
+        }
+        scenario(enhanced) {
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input(shortcut = listOf(102, 97, 98)))
+            handleKeyPress(KeyEvent(102))
+            handleKeyPress(KeyEvent(97))
+            reset()
+            handleKeyPress(KeyEvent(98))
+            expect()
+            handleKeyPress(KeyEvent(97))
+            handleKeyPress(KeyEvent(102))
+            expect(9900)
+        }
+        scenario(enhanced) {
             settings.setGlobal(Binding.HOTKEY_ENABLE, Input(key = 102))
             settings.setGlobal(Binding.HOTKEY_QUICKSAVE, axis)
             handleMotionEvent(MotionEvent(1, 1f))

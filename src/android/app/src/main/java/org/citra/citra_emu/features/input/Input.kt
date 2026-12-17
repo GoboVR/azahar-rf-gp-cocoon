@@ -12,8 +12,16 @@ data class Input(
     val axis: Int? = null,
     // +1 or -1
     val direction: Int? = null,
-    val threshold: Float? = null
+    val threshold: Float? = null,
+    val shortcut: List<Int> = emptyList()
 ) {
     val empty: Boolean
-        get() = key == null && axis == null
+        get() = key == null && axis == null && shortcut.isEmpty()
+
+    internal fun physicalKeys(): List<Int> = when {
+        shortcut.isNotEmpty() -> shortcut
+        key != null -> listOf(PadRules.canonical(key))
+        axis != null && direction != null -> listOf(PadRules.canonical(PadRules.axis(axis, direction)))
+        else -> emptyList()
+    }
 }

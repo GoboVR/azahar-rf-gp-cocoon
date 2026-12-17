@@ -12,6 +12,21 @@
 namespace Vulkan {
 
 struct ResourcePoolPolicy {
+    // A culled triangle list generates u16 indices even for a non-indexed source.
+    static constexpr u64 DrawBytes(u64 vertices, u32 count, bool indexed, u64 cull_mask,
+                                   u64 fixed_bytes, u64 atom) {
+        const u64 indices = indexed || cull_mask ? u64{count} * sizeof(u16) : 0;
+        // Vertex start alignment and padding for up to three noncoherent commits.
+        return vertices + indices + fixed_bytes + 3 * atom + 16;
+    }
+
+    enum class DrawFit { Fits, Wrap, TooLarge };
+    static constexpr DrawFit FitDraw(u64 capacity, u64 offset, u64 needed) {
+        return needed > capacity          ? DrawFit::TooLarge
+             : offset > capacity - needed ? DrawFit::Wrap
+                                          : DrawFit::Fits;
+    }
+
     // The caller holds the pool and supplies the completion value after a refresh.
     template <typename Refresh>
     static std::optional<std::size_t> FindFree(std::span<const u64> ticks, std::size_t hint,

@@ -251,6 +251,7 @@ void RendererBase::EndGpuFrame() {
 }
 
 void RendererBase::EndFrameParts(bool emulation, bool gpu) {
+    std::chrono::microseconds time{};
     if (emulation) {
         // One "EmuFrame" async slice per emulated VBlank period, excluding GPU throttling and
         // frame limiting below.
@@ -261,7 +262,8 @@ void RendererBase::EndFrameParts(bool emulation, bool gpu) {
 
         current_frame++;
 
-        system.perf_stats->EndSystemFrame();
+        time = system.CoreTiming().GetGlobalTimeUs();
+        system.perf_stats->EndSystemFrame(time);
 
         render_window.PollEvents();
     }
@@ -292,8 +294,6 @@ void RendererBase::EndFrameParts(bool emulation, bool gpu) {
         {
             CITRA_TRACE_SCOPE("FrameLimiter");
             CITRA_HITCH_SCOPE_ABSORB(Limiter);
-            const auto time = system.CoreTiming().GetGlobalTimeUs();
-            system.PublishFrameTime(time);
             system.frame_limiter.DoFrameLimiting(time);
         }
         system.CoreTiming().GovernProcessorClock(

@@ -33,6 +33,7 @@ code = r"""
 #include <thread>
 #include <vector>
 using u8 = uint8_t;
+using u16 = uint16_t;
 using u32 = uint32_t;
 using u64 = uint64_t;
 using namespace std::chrono_literals;
@@ -46,6 +47,8 @@ template<class T> constexpr T AlignUp(T n,T a){return (n+a-1)/a*a;}
 """
 code += (src / "common/gpu_fault.h").read_text(encoding="utf8").replace(
     "#pragma once", "").replace('#include "common/logging/log.h"', "")
+code += (vk / "vk_resource_pool_policy.h").read_text(encoding="utf8").replace(
+    "#pragma once", "").replace('#include "common/common_types.h"', "")
 code += part("vk_scheduler.h", "    class Command {", "\nprivate:\n    void WorkerThread")
 code += part("vk_scheduler.cpp", "void Scheduler::CommandChunk::ExecuteAll",
              "Scheduler::Scheduler(").replace("Scheduler::CommandChunk", "CommandChunk")
@@ -62,7 +65,8 @@ struct StreamBuffer {
     u32 offset=0,mapped_size=0;
     u32 invalidation_mark=0,current_watch_cursor=3,previous_watches=0,current_watches=0;
     u32 wait_cursor=0,wait_bound=0;
-    u8 mapped[128]{};
+    u8 mapped[8192]{};
+    bool BeginDraw(u64);
     std::unique_ptr<StreamBuffer> prior_download;
 """
 code += part("vk_stream_buffer.h", "    struct DownloadSpan {", "    bool is_coherent")
@@ -78,7 +82,8 @@ code += r"""
 """
 code += part("vk_stream_buffer.cpp", "void StreamBuffer::ReleaseReadbacks()",
              "void StreamBuffer::GrowTransfer(")
-code += part("vk_stream_buffer.cpp", "std::tuple<u8*, u32, bool> StreamBuffer::Map",
+code += 'using Vulkan::ResourcePoolPolicy;\n'
+code += part("vk_stream_buffer.cpp", "bool StreamBuffer::BeginDraw(",
              "    const vk::MappedMemoryRange range") + "}\n"
 code += r"""
 bool check_stage(int handle, bool optimize, bool& done) {
@@ -117,11 +122,106 @@ code += r"""
 #define VK_NULL_HANDLE nullptr
 namespace vk {
 enum class Result {eSuccess, eSuboptimalKHR, eErrorSurfaceLostKHR, eErrorOutOfDateKHR,
-                   eTimeout, eNotReady, eErrorDeviceLost=-4};
+                   eTimeout, eNotReady, eErrorPipelineCompileRequiredEXT,
+                   eErrorOutOfHostMemory=-1, eErrorOutOfDeviceMemory=-2, eErrorDeviceLost=-4};
+using Pipeline = int;
+using PipelineCache = int;
+enum PipelineCreateFlagBits { eFailOnPipelineCompileRequiredEXT = 1 };
+struct GraphicsPipelineCreateInfo { unsigned flags{}; };
+struct UniquePipeline {
+    Pipeline handle{};
+    Pipeline get() const { return handle; }
+    explicit operator bool() const { return handle != 0; }
+};
 struct Device {
     Result value{};
+    Pipeline handle{};
+    Result createGraphicsPipelines(int, int, const GraphicsPipelineCreateInfo*, void*, Pipeline* p) const {
+        *p = handle;
+        return value;
+    }
+    struct Built { Result result; UniquePipeline value; };
+    Built createGraphicsPipelineUnique(PipelineCache, const GraphicsPipelineCreateInfo&) const {
+        return {value, {handle}};
+    }
     Result acquireNextImageKHR(int, u64, int, void*, u32*) const {return value;}
 };
+}
+"""
+code += part("vk_shader_util.cpp", "vk::Pipeline RequirePipeline(", "vk::ShaderModule CompileRequiredSPV(")
+code += part("renderer_vulkan.cpp", "static vk::Pipeline CreateDisplayPipeline(",
+             "vk::Pipeline RendererVulkan::BuildPresentPipeline(")
+code += part("vk_graphics_pipeline.cpp", "static vk::UniquePipeline CreateGraphicsPipeline(",
+             "bool GraphicsPipeline::Build(")
+code += r"""
+struct RendererVulkan {
+    int present_shaders[1]{};
+    vk::Pipeline present_pipelines[1]{}, opaque_present_pipelines[1]{};
+    int first{}, second{}, attempts{};
+    struct Stub {
+        int released{};
+        Stub& GetDevice() { return *this; }
+        void destroyPipeline(int p) { assert(p == 7); ++released; }
+    } instance;
+    vk::Pipeline BuildPresentPipeline(u32, bool blends) {
+        ++attempts;
+        return blends ? first : second;
+    }
+    bool BuildPresentPair(u32);
+};
+"""
+code += part("renderer_vulkan.cpp", "bool RendererVulkan::BuildPresentPair(",
+             "void RendererVulkan::BuildPipelines(")
+code += r"""
+void pipeline_test() {
+    RendererVulkan renderer;
+    assert(!renderer.BuildPresentPair(0) && renderer.attempts == 0);
+    renderer.present_shaders[0] = 1;
+    assert(!renderer.BuildPresentPair(0) && renderer.attempts == 1);
+    renderer.first = 7;
+    assert(!renderer.BuildPresentPair(0) && renderer.instance.released == 1);
+    assert(!renderer.present_pipelines[0] && !renderer.opaque_present_pipelines[0]);
+    renderer.second = 8;
+    assert(renderer.BuildPresentPair(0));
+    assert(renderer.present_pipelines[0] == 7 && renderer.opaque_present_pipelines[0] == 8);
+    using GpuFault::reason, GpuFault::Guard, GpuFault::Reason;
+    using enum vk::Result;
+    for (auto [result, expected] : {
+             std::pair{eErrorDeviceLost, Reason::Device},
+             std::pair{eErrorOutOfDeviceMemory, Reason::Capacity},
+             std::pair{eErrorOutOfHostMemory, Reason::Capacity},
+             std::pair{eErrorSurfaceLostKHR, Reason::Driver},
+             std::pair{eSuccess, Reason::Driver}}) { // success with a null handle
+        vk::Device broken{result};
+        if (expected == Reason::Driver) {
+            assert(!CreateDisplayPipeline(broken, {}, nullptr));
+            assert(!GpuFault::Failed());
+        } else {
+            Guard("optional", [&] { CreateDisplayPipeline(broken, {}, nullptr); assert(false); });
+            assert(reason == expected);
+            reason = Reason::None;
+        }
+        for (auto stage : {"present pipeline", "cursor pipeline"}) {
+            Guard("startup", [&] { CreateDisplayPipeline(broken, {}, stage); assert(false); });
+            GpuFault::Report(Reason::Runtime, "cleanup", "secondary failure");
+            assert(reason == expected);
+            reason = Reason::None;
+        }
+    }
+    const vk::Device miss{eErrorPipelineCompileRequiredEXT};
+    assert(!CreateGraphicsPipeline(miss, {}, {vk::eFailOnPipelineCompileRequiredEXT}));
+    assert(!GpuFault::Failed());
+    for (auto broken : {miss, vk::Device{eSuccess, 0}}) {
+        Guard("build", [&] { CreateGraphicsPipeline(broken, {}, {}); assert(false); });
+        assert(reason == Reason::Driver);
+        reason = Reason::None;
+    }
+    const vk::Device good{eSuccess, 7};
+    assert(CreateGraphicsPipeline(good, {}, {}).get() == 7);
+    assert(CreateDisplayPipeline(good, {}, "present pipeline") == 7);
+    assert(CreateDisplayPipeline(good, {}, nullptr) == 7);
+    assert(!GpuFault::Failed());
+    std::cout<<"Pipeline errors, null handles, optional shaders, cache miss and retry OK\n";
 }
 struct Swapchain {
     struct Stub {vk::Device device; vk::Device GetDevice(){return device;}} instance;
@@ -182,6 +282,7 @@ code += r"""
     }
 };
 int main(){
+    pipeline_test();
     using GpuFault::Guard, GpuFault::Reason, GpuFault::reason;
     Guard("no device",[]{pick_device(0,{});});
     assert(reason == Reason::Initialization);
@@ -271,6 +372,30 @@ int main(){
     assert(chunk.Record(again));chunk.ExecuteAll({});
     assert(*held==2 && held.use_count()==1 && chunk.Empty());
     std::cout<<"Interrupted command, pending capture cleanup and reuse OK\n";
+    for(bool coherent : {true, false}) {
+        StreamBuffer ring;
+        ring.is_coherent=coherent;
+        ring.stream_buffer_size=8192;
+        ring.offset=1024;
+        assert(!ring.BeginDraw(8193) && ring.offset==1024);
+        assert(ring.BeginDraw(ResourcePoolPolicy::DrawBytes(6000,768,true,0,256,64)));
+        assert(ring.bound==8192);
+        auto [vertices,start,wrapped]=ring.Map(6000,16);
+        assert(start==0 && wrapped);
+        std::fill_n(vertices,6000,0x5a);
+        ring.Commit(6000);
+        ring.offset+=6000; // Commit extraction ends just before the driver call.
+        auto [fixed,at,again]=ring.Map(256,0);
+        assert(!again && at==6000);
+        std::fill_n(fixed,16,0x30);
+        ring.Commit(16);
+        ring.offset+=16;
+        auto [indices,end,lap]=ring.Map(1536,2);
+        assert(!lap && end==6016);
+        std::fill_n(indices,1536,0x40);
+        assert(std::all_of(vertices,vertices+6000,[](u8 b){return b==0x5a;}));
+    }
+    std::cout<<"Vertex, fixed and index reservations stay on one lap OK\n";
     StreamBuffer b;
     b.Map(64,1);b.Commit(64);
     Guard("map",[&]{b.Map(65,1);assert(false);});

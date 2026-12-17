@@ -312,8 +312,8 @@ std::size_t DspInterface::PopResampled(s16* buffer, std::size_t num_frames, doub
     }
 
     const std::size_t wanted = static_cast<std::size_t>(resample_position + ratio * num_frames);
-    resample_input.resize(wanted * 2);
-    const std::size_t available = fifo.Pop(resample_input.data(), wanted);
+    fifo_input.resize(wanted * 2);
+    const std::size_t available = fifo.Pop(fifo_input.data(), wanted);
     std::size_t next_input = 0;
 
     const auto advance = [&]() -> bool {
@@ -322,8 +322,8 @@ std::size_t DspInterface::PopResampled(s16* buffer, std::size_t num_frames, doub
                 return false;
             }
             std::copy(resample_window.begin() + 1, resample_window.end(), resample_window.begin());
-            resample_window[3] = {resample_input[2 * next_input],
-                                  resample_input[2 * next_input + 1]};
+            resample_window[3] = {fifo_input[2 * next_input],
+                                  fifo_input[2 * next_input + 1]};
             next_input++;
             resample_position -= 1.0;
         }
@@ -375,9 +375,9 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
     double rate = 1.0;
     std::size_t margin = 0;
     if (performing_time_stretching) {
-        const std::vector<s16> in{fifo.Pop()};
-        const std::size_t num_in{in.size() / 2};
-        frames_written = time_stretcher.Process(in.data(), num_in, buffer, num_frames);
+        fifo_input.resize(fifo.Capacity() * 2);
+        const auto num_in = fifo.Pop(fifo_input.data(), fifo.Capacity());
+        frames_written = time_stretcher.Process(fifo_input.data(), num_in, buffer, num_frames);
     } else {
         if (flushing_time_stretcher) {
             time_stretcher.Flush();

@@ -3,13 +3,29 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 //? #version 430 core
+#ifdef VULKAN
+precision highp float;
+#else
 precision mediump float;
+#endif
+
+#ifdef VULKAN
+// The full-screen triangle covers only the uploaded source rectangle.
+layout(push_constant) uniform FilterRect {
+    vec2 src_span;
+    vec2 src_origin;
+};
+#endif
 
 layout(location = 0) in vec2 tex_coord;
 layout(location = 0) out vec4 frag_color;
 layout(binding = 0) uniform sampler2D tex;
 
+#ifdef VULKAN
+#define src(x, y) textureLod(tex, clamp(coord + vec2(x, y) / source_size, lo, hi), 0.0)
+#else
 #define src(x, y) texture(tex, coord + vec2(x, y) * 1.0 / source_size)
+#endif
 
 float luma(vec4 col){
     return dot(col.rgb, vec3(0.2126, 0.7152, 0.0722)) * (1.0 - col.a);
@@ -52,6 +68,10 @@ void main()
     vec2 source_size = vec2(textureSize(tex, 0));
     vec2 pos = fract(tex_coord * source_size) - vec2(0.5, 0.5);
     vec2 coord = tex_coord - pos / source_size;
+#ifdef VULKAN
+    vec2 lo = src_origin + 0.5 / source_size;
+    vec2 hi = max(lo, src_origin + src_span - 0.5 / source_size);
+#endif
 
     vec4 E = src(0.0,0.0);
 

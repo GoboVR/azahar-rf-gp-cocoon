@@ -210,8 +210,16 @@ struct TextureConfig {
         /// from the framebuffer for those units and samples no texture.
         BitField<24, 3, u32> own_pixel;
         /// Off (0), legacy (1), Beta 5 (2), HDUI 3 (3..5), contour (6), glyph (7).
-        BitField<27, 3, u32> ui_hd;
+        /// Sprite modes share this key because they never run alongside HD fonts.
+        BitField<27, 4, u32> ui_hd;
     };
+    static constexpr u8 BoundedSprite = 8;
+    static constexpr u8 SharpSprite = 9;
+    static constexpr u8 FilteredSprite = 10;
+
+    bool IsBoundedSprite() const {
+        return ui_hd.Value() >= BoundedSprite && ui_hd.Value() <= FilteredSprite;
+    }
     void SetUiHd(u8 mode) {
         ui_hd.Assign(mode);
     }
@@ -254,7 +262,7 @@ struct TextureConfig {
     void ApplyProfile(const Profile& profile);
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 1;
+        constexpr u64 STRUCT_VERSION = 2;
 
         using T = TextureConfig;
         return Common::HashCombine(

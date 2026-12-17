@@ -1,6 +1,7 @@
 // Licensed under GPLv3 or any later version. See LICENSE.txt.
 package org.citra.citra_emu.features.settings.ui
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -33,7 +34,7 @@ internal class PadEditor(
     private fun message(id: Int) = Toast.makeText(context, id, Toast.LENGTH_LONG).show()
 
     private val export = host.registerForActivityResult(
-        ActivityResultContracts.CreateDocument("text/plain")
+        ActivityResultContracts.CreateDocument("text/plain").locatedIn("pad")
     ) { uri ->
         if (uri == null) return@registerForActivityResult
         val resolver = context.contentResolver
@@ -50,7 +51,7 @@ internal class PadEditor(
         }
     }
 
-    private val import = host.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    private val import = host.registerForActivityResult(ActivityResultContracts.OpenDocument().locatedIn("pad")) { uri ->
         if (uri == null) return@registerForActivityResult
         val resolver = context.contentResolver
         host.viewLifecycleOwner.lifecycleScope.launch {

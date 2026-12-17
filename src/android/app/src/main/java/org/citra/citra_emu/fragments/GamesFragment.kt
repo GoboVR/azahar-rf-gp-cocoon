@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.fragments
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.annotation.SuppressLint
 import android.net.Uri
 import android.os.Bundle
@@ -117,7 +118,7 @@ class GamesFragment : Fragment() {
     }
 
     private val onCompressDecompressLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/octet-stream")
+        ActivityResultContracts.CreateDocument("application/octet-stream").locatedIn("export")
     ) { uri: Uri? ->
         doCompression(this, gamesViewModel, pendingCompressInvocation, uri, shouldCompress)
         pendingCompressInvocation = null

@@ -2,8 +2,8 @@
 
 ## GP 1.1.0 Beta 14 崩溃反馈回归
 
-- 使用 JDK 17、Gradle 自带的 Kotlin 编译器和 kotlinx-serialization-json、core 依赖，将 CrashArchive.kt、CrashReport.kt、CrashArchiveTest.kt 和 CrashReportTest.kt 一起编译。分别运行 org.citra.citra_emu.utils.CrashArchiveTestKt 与 org.citra.citra_emu.utils.CrashReportTestKt。
-- 检查同游戏二次启动早退、旧版归档、可定位文件及顺序流的长日志、16 种以上错误、严重错误优先级、系统升级后的重试、损坏回执和归档轮换。测试不上传日志。
+- 使用 JDK 17、Gradle 自带的 Kotlin 编译器和 kotlinx-serialization-json、core 依赖，将 CrashArchive.kt、CrashContext.kt、CrashReport.kt、CrashArchiveTest.kt 和 CrashReportTest.kt 一起编译。分别运行 org.citra.citra_emu.utils.CrashArchiveTestKt 与 org.citra.citra_emu.utils.CrashReportTestKt。
+- 检查同游戏二次启动早退、旧版归档、可定位文件及顺序流的长日志、16 种以上错误、严重错误优先级、系统升级后的重试、损坏回执和归档轮换。补充检查 16 KiB 上限、长日志的启动信息、默认诊断详情、128 条时间线及去重、未知字段拒绝与旧摘要原样重试。测试不上传日志。
 - 进入 tools/gp-reports 后运行 node test.mjs，验证相同时间戳下的分页、按编号查询、版本分组、清理和限额。模拟测试使用本机内存数据库。
 - 设备检查使用独立测试目录。异常退出后核对摘要和构建号，取消后重新启动，确认不重复弹窗。线上验证使用虚构记录，验证完成后按同一编号删除并复查。
 
@@ -33,7 +33,7 @@
 
 - 先运行下文 Compat1 和 SaveFix1.2 的主机测试。Compat1 现在还会提取 Vulkan 设备索引验证及构造失败清理路径，检查设备列表为空、索引失效、设备创建失败、分配器回收和系统错误分类。
 - 用 C++20 编译运行同目录的 `LaunchControlTest.cpp`，使用线程库。测试覆盖启动前取消、等待时取消、通知丢失、替换启动、200 次停止与启动并发及表面恢复。
-- 用 Kotlin/JVM 将 Android 工程的 `utils/CrashArchive.kt`、`utils/SessionExit.kt` 和本目录的 `SessionExitTest.kt` 一起编译运行。另运行原有 CrashArchiveTest。正常退出和常规加载错误不生成中断记录，致命读档失败归档后只关闭界面，避免重复弹窗。
+- 用 Kotlin/JVM 将 Android 工程的 `utils/CrashArchive.kt`、`utils/CrashContext.kt`（含上文 JSON 依赖）、`utils/SessionExit.kt` 和本目录的 `SessionExitTest.kt` 一起编译运行。另运行原有 CrashArchiveTest。正常退出和常规加载错误不生成中断记录，致命读档失败归档后只关闭界面，避免重复弹窗。
 - 真机重点检查启动时立即退出、锁屏后恢复、横竖屏切换、切换游戏后打开菜单、即时读档和再次启动。只用备份副本测试旧档。出现问题时从「主页 → 选项 → 分享日志文件」导出本次记录，分享前先检查隐私信息。主机测试无法替代真实驱动和系统内存压力测试。
 
 ## Installer 2.3 · GP 1.0.2 Android ARM64
@@ -96,7 +96,7 @@
 
 发布前增加了交换链获取图像的返回值测试，覆盖成功、次优图像、显示过期、表面丢失、设备丢失与窗口关闭。内存测试增加了非一致性内存对齐和普通映射对照。
 
-使用 Python 3 运行本目录的 `compat1.py compat.cpp`，按文件开头的命令编译运行 C++20 测试。用 Kotlin/JVM 同时编译 `CrashArchiveTest.kt` 与 Android 源码下的 `utils/CrashArchive.kt`，运行 `org.citra.citra_emu.utils.CrashArchiveTestKt`。在相同环境重跑 `perf3.py` 和 `savefix1.py`。输出见 `compat1-results.txt`。
+使用 Python 3 运行本目录的 `compat1.py compat.cpp`，按文件开头的命令编译运行 C++20 测试。用 Kotlin/JVM 同时编译 `CrashArchiveTest.kt` 与 Android 源码下的 `utils/CrashArchive.kt`、`utils/CrashContext.kt`（含上文 JSON 依赖），运行 `org.citra.citra_emu.utils.CrashArchiveTestKt`。在相同环境重跑 `perf3.py` 和 `savefix1.py`。输出见 `compat1-results.txt`。
 
 C++ 用例提取实际代码段，使用模拟队列、缓冲区和绘制目标。日志测试使用本机临时文件。尚未用真实游戏、安卓存储提供方或 GPU 驱动注入故障。分批和 CPU 回退可能造成短时卡顿。正常场景帧率和峰值内存仍需实机对照。驱动内部崩溃、永久阻塞或系统杀进程仍可能中断应用。
 

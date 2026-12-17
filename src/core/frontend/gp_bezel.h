@@ -7,6 +7,11 @@
 #include <mutex>
 
 namespace Frontend::Bezel {
+#ifdef ANDROID
+// Source extent followed by top, bottom and optional hybrid rectangles.
+using Windows = std::array<std::int32_t, 14>;
+void Publish(bool secondary, const Windows& windows);
+#endif
 // Image size followed by two rectangles (x,y,w,h). No settings are mutated.
 using Geometry = std::array<std::int32_t, 10>;
 inline std::mutex mutex;

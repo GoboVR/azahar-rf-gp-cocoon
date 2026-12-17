@@ -113,41 +113,6 @@ class ScreenAdjustmentUtil(private val context: Context, private val windowManag
         )
     }
 
-    /**
-     * Shows the next frames so, without storing it: that is for [saveScreenUpscaling].
-     */
-    fun changeScreenUpscaling(
-        upscaling: Int,
-        sharpness: Int,
-        bottomScreen: Boolean,
-        outputResolution: Int,
-        supersampling: Boolean
-    ) {
-        val settings = CitraSettings.activeSettings
-        settings.setByCurrentState(IntSetting.SCREEN_UPSCALING, upscaling)
-        settings.setByCurrentState(IntSetting.SCREEN_UPSCALING_SHARPNESS, sharpness)
-        settings.setByCurrentState(BooleanSetting.SCREEN_UPSCALING_BOTTOM, bottomScreen)
-        settings.setByCurrentState(IntSetting.OUTPUT_RESOLUTION, outputResolution)
-        settings.setByCurrentState(BooleanSetting.SCREEN_SUPERSAMPLING, supersampling)
-        // (Only these, as reloading all settings interrupts the sound)
-        NativeLibrary.setScreenUpscaling(
-            upscaling,
-            sharpness,
-            bottomScreen,
-            outputResolution,
-            supersampling
-        )
-    }
-
-    fun saveScreenUpscaling() {
-        val settings = CitraSettings.activeSettings
-        SettingsFile.saveSetting(IntSetting.SCREEN_UPSCALING, settings)
-        SettingsFile.saveSetting(IntSetting.SCREEN_UPSCALING_SHARPNESS, settings)
-        SettingsFile.saveSetting(BooleanSetting.SCREEN_UPSCALING_BOTTOM, settings)
-        SettingsFile.saveSetting(IntSetting.OUTPUT_RESOLUTION, settings)
-        SettingsFile.saveSetting(BooleanSetting.SCREEN_SUPERSAMPLING, settings)
-    }
-
     fun toggleScreenUpright() {
         val uprightBoolean = CitraSettings.activeSettings.get(BooleanSetting.UPRIGHT_SCREEN)
         CitraSettings.activeSettings.setByCurrentState(

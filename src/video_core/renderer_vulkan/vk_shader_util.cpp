@@ -261,6 +261,17 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     return {};
 }
 
+vk::Pipeline RequirePipeline(vk::Result result, vk::Pipeline pipeline, const char* stage) {
+    if (result != vk::Result::eSuccess) [[unlikely]] {
+        GpuFault::FailDriver(stage, static_cast<int>(result));
+    }
+    if (!pipeline) [[unlikely]] {
+        GpuFault::Report(GpuFault::Reason::Driver, stage, "Driver returned a null pipeline");
+        throw GpuFault::Cancelled{};
+    }
+    return pipeline;
+}
+
 vk::ShaderModule CompileRequiredSPV(std::span<const u32> code, vk::Device device) {
     if (auto module = CompileSPV(code, device)) {
         return module;

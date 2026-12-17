@@ -3,7 +3,11 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 //? #version 430 core
+#ifdef VULKAN
+precision highp float;
+#else
 precision mediump float;
+#endif
 
 layout(location = 0) in vec2 tex_coord;
 layout(location = 0) out vec4 frag_color;
@@ -12,6 +16,8 @@ layout(binding = 0) uniform sampler2D tex;
 
 #ifdef VULKAN
 layout(push_constant) uniform PushConstants {
+    vec2 src_span;
+    vec2 src_origin;
     layout(offset = 16) float scale;
 };
 #else
@@ -52,12 +58,20 @@ float GetLeftRatio(vec2 center, vec2 origin, vec2 direction) {
     return smoothstep(-sqrt(2.0) / 2.0, sqrt(2.0) / 2.0, v);
 }
 
+#ifdef VULKAN
+#define P(x, y) textureLod(tex, clamp(coord + vec2(x, y) / source_size, lo, hi), 0.0)
+#else
 #define P(x, y) textureOffset(tex, coord, ivec2(x, y))
+#endif
 
 void main() {
     vec2 source_size = vec2(textureSize(tex, 0));
     vec2 pos = fract(tex_coord * source_size) - vec2(0.5, 0.5);
     vec2 coord = tex_coord - pos / source_size;
+#ifdef VULKAN
+    vec2 lo = src_origin + 0.5 / source_size;
+    vec2 hi = max(lo, src_origin + src_span - 0.5 / source_size);
+#endif
 
     //---------------------------------------
     // Input Pixel Mapping:  -|x|x|x|-

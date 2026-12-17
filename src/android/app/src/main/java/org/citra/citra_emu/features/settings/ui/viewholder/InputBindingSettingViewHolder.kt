@@ -18,7 +18,11 @@ class InputBindingSettingViewHolder(val binding: ListItemSettingBinding, adapter
     override fun bind(item: SettingsItem) {
         setting = item as InputBindingSetting
         binding.textSettingName.setText(item.nameId)
-        val uiString = setting.value
+        val uiString = setting.value.ifEmpty {
+            if (setting.inputSetting.isQuickState) {
+                binding.root.context.getString(org.citra.citra_emu.R.string.gp_quick_empty)
+            } else ""
+        }
         if (uiString.isNotEmpty()) {
             binding.textSettingDescription.visibility = View.GONE
             binding.textSettingValue.visibility = View.VISIBLE

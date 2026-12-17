@@ -28,6 +28,9 @@ import org.citra.citra_emu.features.settings.ui.SettingsActivityView
 import org.citra.citra_emu.utils.DirectoryInitialization
 import org.citra.citra_emu.utils.DirectoryInitialization.userDirectory
 import org.citra.citra_emu.utils.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import org.ini4j.Wini
 
 /**
@@ -78,8 +81,6 @@ object SettingsFile {
                     val pair = parseLineToKeyValuePair(line) ?: continue
                     val (key, rawValue) = pair
                     val descriptor = findSettingByKey(key) ?: continue
-                    // ignore empty strings, do not load them at all
-                    if (rawValue.isEmpty()) continue
                     loadSettingInto(settings, descriptor, rawValue, isCustomGame)
                 }
             }
@@ -130,8 +131,8 @@ object SettingsFile {
         rawValue: String,
         isCustomGame: Boolean
     ) {
-        // empty strings should be left null regardless of setting interpretation
-        if (rawValue.isEmpty()) return
+        // Native config distinguishes a missing preset (inherit) from an empty one (off).
+        if (rawValue.isEmpty() && !(isCustomGame && setting == StringSetting.SHADER_PRESET)) return
         val value = setting.valueFromString(rawValue) ?: return
         if (isCustomGame) {
             settings.setOverride(setting, value)
@@ -148,6 +149,7 @@ object SettingsFile {
      * @param settings The Settings instance we are saving
      * @param view     The current view.
      */
+    @Synchronized
     fun saveGlobalFile(settings: CitraSettings, view: SettingsActivityView? = null) {
         val ini = getSettingsFile(FILE_NAME_CONFIG)
         try {
@@ -199,6 +201,7 @@ object SettingsFile {
      * Save the per-game overrides to a per-game config file
      */
 
+    @Synchronized
     fun saveCustomFile(settings: CitraSettings, view: SettingsActivityView? = null) {
         if (!settings.isPerApp()) {
             return
@@ -238,34 +241,43 @@ object SettingsFile {
     }
 
     fun <T> saveSetting(setting: AbstractSetting<T>, settings: CitraSettings) {
-        if (settings.hasOverride(setting)) {
-            // Currently a per-game setting, keep it that way
-            val ini = getOrCreatePerAppSettingsFile(settings.gameId!!)
-            writeSingleSettingToFile(ini, setting, settings.get(setting))
-        } else {
-            // Currently global, save to global file
-            val ini = getSettingsFile(FILE_NAME_CONFIG)
-            writeSingleSettingToFile(ini, setting, settings.getGlobalOrNull(setting))
-        }
+        val gameId = if (settings.hasOverride(setting)) settings.gameId else null
+        val value = if (gameId == null) settings.getGlobalOrNull(setting) else settings.get(setting)
+        writeChanges(gameId, mapOf(setting to value))
     }
 
-    private fun <T> writeSingleSettingToFile(
-        ini: DocumentFile,
-        setting: AbstractSetting<T>,
-        value: T?
-    ) {
-        try {
-            val context = CitraApplication.appContext
-            val inputStream = context.contentResolver.openInputStream(ini.uri)
-            val writer = if (inputStream != null) Wini(inputStream) else Wini()
-            inputStream?.close()
-            writeSettingToWini(writer, setting, value as Any?)
-            val outputStream = context.contentResolver.openOutputStream(ini.uri, "wt")
-            writer.store(outputStream)
-            outputStream!!.flush()
-            outputStream.close()
+    // Publish only values whose file was saved. A retry then targets just the failed file.
+    suspend fun saveChanges(settings: CitraSettings, changes: Map<AbstractSetting<*>, Any>): Boolean {
+        val files = changes.keys.groupBy { if (settings.hasOverride(it)) settings.gameId else null }
+        val saved = withContext(Dispatchers.IO + NonCancellable) {
+            files.filter { (gameId, keys) ->
+                writeChanges(gameId, keys.associateWith { changes.getValue(it) })
+            }
+        }
+        for ((gameId, keys) in saved) {
+            for (key in keys) {
+                @Suppress("UNCHECKED_CAST")
+                val setting = key as AbstractSetting<Any>
+                if (gameId == null) settings.setGlobal(setting, changes.getValue(key))
+                else if (settings.gameId == gameId) settings.setOverride(setting, changes.getValue(key))
+            }
+        }
+        return saved.size == files.size
+    }
+
+    @Synchronized
+    private fun writeChanges(gameId: String?, changes: Map<AbstractSetting<*>, Any?>): Boolean {
+        return try {
+            val ini = if (gameId == null) getSettingsFile(FILE_NAME_CONFIG)
+                else getOrCreatePerAppSettingsFile(gameId)
+            val resolver = CitraApplication.appContext.contentResolver
+            val writer = checkNotNull(resolver.openInputStream(ini.uri)).use { Wini(it) }
+            for ((setting, value) in changes) writeSettingToWini(writer, setting, value)
+            checkNotNull(resolver.openOutputStream(ini.uri, "wt")).use { writer.store(it) }
+            true
         } catch (e: Exception) {
-            Log.error("[SettingsFile] Error saving setting ${setting.key}: ${e.message}")
+            Log.error("[SettingsFile] Error saving settings: ${e.message}")
+            false
         }
     }
 
@@ -284,7 +296,6 @@ object SettingsFile {
         if (splitLine.size != 2) return null
         val key = splitLine[0].trim()
         val value = splitLine[1].trim()
-        if (findSettingByKey(key) !is InputMappingSetting && value.isEmpty()) return null
         return Pair(key, value)
     }
 
@@ -342,7 +353,7 @@ object SettingsFile {
             var cleared = 0
             if (settings.getGlobalOrNull(setting) == true) {
                 settings.clearGlobal(setting)
-                writeSingleSettingToFile(getSettingsFile(FILE_NAME_CONFIG), setting, null)
+                writeChanges(null, mapOf(setting to null))
                 cleared++
             }
             settings.clearOverride(setting)
@@ -371,6 +382,7 @@ object SettingsFile {
      * Takes a setting out of a game's own settings file, and the file away with it if that was
      * all it held. Returns whether the file had the setting with a value.
      */
+    @Synchronized
     private fun removeSettingFromFile(ini: DocumentFile, setting: AbstractSetting<*>): Boolean {
         val context: Context = CitraApplication.appContext
         val inputStream = context.contentResolver.openInputStream(ini.uri) ?: return false

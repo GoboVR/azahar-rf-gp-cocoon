@@ -744,6 +744,11 @@ public:
         return ImageView(ViewType::Storage);
     }
 
+    // The base view can supply a clean atlas only until the next GPU write or invalidation.
+    bool HasCompleteBase() const {
+        return complete_base_tick != 0 && complete_base_tick == ModificationTick();
+    }
+
     /// Uploads pixel data in staging to a rectangle region of the surface texture
     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
 
@@ -752,6 +757,10 @@ public:
     u64 font_source_hash{};
     u64 font_source_tick{};
 #endif
+
+    bool CompletingBaseUpload() const {
+        return complete_base_tick == ModificationTick() + 1;
+    }
 
     /// Uploads the custom material to the surface allocation.
     void UploadCustom(const VideoCore::Material* material, u32 level);
@@ -775,6 +784,8 @@ public:
     vk::PipelineStageFlags PipelineStageFlags() const noexcept;
 
 private:
+    u64 complete_base_tick{};
+
     /// Makes sure there is a second image, like the one the surface is in. Returns whether it
     /// was made just now and has no layout yet: a new one is written once in full and is in
     /// the general layout, unless new images are left unwritten (see InitImages).
@@ -976,8 +987,14 @@ public:
         return sampler.get();
     }
 
+    // A negative radius means the footprint cannot safely be bounded to a box.
+    int FetchRadius() const noexcept {
+        return fetch_radius;
+    }
+
 private:
     vk::UniqueSampler sampler;
+    int fetch_radius{};
 };
 
 class DebugScope {

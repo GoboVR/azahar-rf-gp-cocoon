@@ -29,6 +29,9 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device);
 // cached module can be discarded and rebuilt from its source configuration.
 vk::ShaderModule CompileRequiredSPV(std::span<const u32> code, vk::Device device);
 
+/// Never publish a missing pipeline. Cache probes must handle a miss before calling this.
+vk::Pipeline RequirePipeline(vk::Result result, vk::Pipeline pipeline, const char* stage);
+
 vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
                          std::string_view premable = "");
 

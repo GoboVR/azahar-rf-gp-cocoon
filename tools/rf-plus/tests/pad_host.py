@@ -16,7 +16,7 @@ def main(gradle):
     model = [MODEL / (k + '.kt') for k in ('AbstractSetting', 'CitraSettings', 'StringSetting',
              'BooleanSetting', 'InputMappingSetting', 'IntListSetting')]
     files = [FEATURE / 'input' / (k + '.kt') for k in ('Input', 'InputMappingManager', 'Hotkey',
-             'PadRules', 'PadProfile', 'GamepadEventHandler', 'StickDpadSwap')] + model
+             'PadRules', 'PadProfile', 'QuickStateKeys', 'GamepadEventHandler', 'StickDpadSwap')] + model
     keys = sorted(set(re.findall(r'SettingKeys\.(\w+)\(\)', '\n'.join(
         f.read_text(encoding='utf-8') for f in model))))
     native = (APP / 'NativeLibrary.kt').read_text(encoding='utf-8')
@@ -48,16 +48,16 @@ class Range(val axis:Int)
 class Device(val descriptor:String="pad", val motionRanges:List<Range> = listOf(Range(15)))
 class KeyEvent(val keyCode:Int, val deviceId:Int=1, val repeatCount:Int=0,
                val scanCode:Int=0, val device:Device?=Device())
-class MotionEvent(val deviceId:Int, val x:Float, val actionMasked:Int=2, val device:Device?=Device()) {
+class MotionEvent(val deviceId:Int, val x:Float, val actionMasked:Int=2, val device:Device?=Device(), val y:Float=x) {
     companion object { const val ACTION_CANCEL=3 }
-    fun getAxisValue(a:Int) = x
+    fun getAxisValue(a:Int) = if (a==1) y else x
 }''',
             'Toast': '''package android.widget
 object Toast { val LENGTH_SHORT=1; fun makeText(c:Any,t:Any,i:Int)=Toast; fun show(){} }''',
             'Screen': package + '.display\nclass ScreenAdjustmentUtil { fun swapScreen(){}; fun cycleLayouts(){} }',
             'R': package + '''
 object R { object string {
-    val saving=1; val state_busy=2; val left_stick_dpad_swapped_toast=3; val left_stick_dpad_normal_toast=4
+    val gp_quick_disabled=5; val saving=1; val state_busy=2; val left_stick_dpad_swapped_toast=3; val left_stick_dpad_normal_toast=4
 } }''',
             'Save': package + '.features.settings.utils\nobject SettingsFile { fun saveSetting(a:Any,b:Any){} }',
             'Helpers': package + '''.utils
@@ -80,7 +80,7 @@ fun onGamePadMoveEvent(d:String,j:Int,x:Float,y:Float):Boolean {
 }
 const val QUICKSAVE_SLOT=0
 fun saveState(s:Int,t:Long):Boolean { events.add(9900+s); return true }
-fun requestQuickLoad(){}
+fun requestQuickLoad(){ events.add(9901) }
 }'''
         helper = (FEATURE / 'input/GamepadHelper.kt').read_text(encoding='utf-8')
         components = helper[helper.index('    data class JoystickComponent'):helper.index('    val buttonKeys =')]

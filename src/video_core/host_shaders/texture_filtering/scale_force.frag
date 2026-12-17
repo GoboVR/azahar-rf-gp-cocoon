@@ -24,7 +24,19 @@
 
 //? #version 320 es
 
+#ifdef VULKAN
+precision highp float;
+#else
 precision mediump float;
+#endif
+
+#ifdef VULKAN
+// The full-screen triangle covers only the uploaded source rectangle.
+layout(push_constant) uniform FilterRect {
+    vec2 src_span;
+    vec2 src_origin;
+};
+#endif
 
 layout(location = 0) in vec2 tex_coord;
 layout(location = 0) out vec4 frag_color;
@@ -48,7 +60,8 @@ vec4 cubic(float v) {
 vec4 textureBicubic(vec2 tex_coords) {
     tex_coords = tex_coords * tex_size - 0.5;
 
-    vec2 fxy = modf(tex_coords, tex_coords);
+    vec2 fxy = fract(tex_coords);
+    tex_coords = floor(tex_coords);
 
     vec4 xcubic = cubic(fxy.x);
     vec4 ycubic = cubic(fxy.y);
@@ -59,6 +72,11 @@ vec4 textureBicubic(vec2 tex_coords) {
     vec4 offset = c + vec4(xcubic.yw, ycubic.yw) / s;
 
     offset *= inv_tex_size.xxyy;
+#ifdef VULKAN
+    vec2 lo = src_origin + 0.5 * inv_tex_size;
+    vec2 hi = max(lo, src_origin + src_span - 0.5 * inv_tex_size);
+    offset = clamp(offset, lo.xxyy, hi.xxyy);
+#endif
 
     vec4 sample0 = textureLod(input_texture, offset.xz, 0.0);
     vec4 sample1 = textureLod(input_texture, offset.yz, 0.0);
@@ -93,19 +111,25 @@ vec4 ColorDist(vec4 A, vec4 B, vec4 C, vec4 D) {
 }
 
 void main() {
-    vec4 bl = textureLodOffset(input_texture, tex_coord, 0.0, ivec2(-1, -1));
-    vec4 bc = textureLodOffset(input_texture, tex_coord, 0.0, ivec2(0, -1));
-    vec4 br = textureLodOffset(input_texture, tex_coord, 0.0, ivec2(1, -1));
-    vec4 cl = textureLodOffset(input_texture, tex_coord, 0.0, ivec2(-1, 0));
-    vec4 cc = textureLod(input_texture, tex_coord, 0.0);
-    vec4 cr = textureLodOffset(input_texture, tex_coord, 0.0, ivec2(1, 0));
-    vec4 tl = textureLodOffset(input_texture, tex_coord, 0.0, ivec2(-1, 1));
-    vec4 tc = textureLodOffset(input_texture, tex_coord, 0.0, ivec2(0, 1));
-    vec4 tr = textureLodOffset(input_texture, tex_coord, 0.0, ivec2(1, 1));
-
-
     tex_size = vec2(textureSize(input_texture, 0));
     inv_tex_size = 1.0 / tex_size;
+#ifdef VULKAN
+    vec2 lo = src_origin + 0.5 * inv_tex_size;
+    vec2 hi = max(lo, src_origin + src_span - 0.5 * inv_tex_size);
+#define tap(x, y) textureLod(input_texture, clamp(tex_coord + vec2(x, y) * inv_tex_size, lo, hi), 0.0)
+#else
+#define tap(x, y) textureLodOffset(input_texture, tex_coord, 0.0, ivec2(x, y))
+#endif
+    vec4 bl = tap(-1, -1);
+    vec4 bc = tap(0, -1);
+    vec4 br = tap(1, -1);
+    vec4 cl = tap(-1, 0);
+    vec4 cc = tap(0, 0);
+    vec4 cr = tap(1, 0);
+    vec4 tl = tap(-1, 1);
+    vec4 tc = tap(0, 1);
+    vec4 tr = tap(1, 1);
+#undef tap
     center_matrix = mat4x3(cc.rgb, cc.rgb, cc.rgb, cc.rgb);
     center_alpha = cc.aaaa;
 

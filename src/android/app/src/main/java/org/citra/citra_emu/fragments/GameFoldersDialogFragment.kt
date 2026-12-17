@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.fragments
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.app.Dialog
 import android.net.Uri
 import android.os.Bundle
@@ -32,7 +33,7 @@ class GameFoldersDialogFragment : DialogFragment() {
     private val homeViewModel: HomeViewModel by activityViewModels()
 
     private val pickFolder =
-        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { result ->
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree().locatedIn("games")) { result ->
             if (result == null) {
                 return@registerForActivityResult
             }

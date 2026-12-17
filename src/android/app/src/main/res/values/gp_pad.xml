@@ -26,4 +26,14 @@
         <item>Rapid fire</item>
         <item>Toggle hold</item>
     </string-array>
+    <string name="gp_quick_empty">Unbound</string>
+    <string name="gp_quick_capture">Press one key or hold up to %1$d together on one controller or keyboard. Release to review. These shortcuts use the quick slot directly without Hotkey Enable.</string>
+    <string name="gp_quick_retry">Release all keys and try again.</string>
+    <string name="gp_quick_conflict">Key already in use</string>
+    <string name="gp_quick_confirm">Confirm shortcut</string>
+    <string name="gp_quick_again">Record again</string>
+    <string name="gp_quick_accept">Bind anyway</string>
+    <string name="gp_quick_warning">Existing bindings are kept. The key that completes the shortcut takes priority over its normal action. Earlier keys can still perform their usual actions.</string>
+    <string name="gp_quick_overlap">%1$s overlaps with %2$s. Use distinct shortcuts so that saving and loading cannot trigger each other.</string>
+    <string name="gp_quick_disabled">Quick save and load overlap. Both shortcuts are disabled until you change the bindings.</string>
 </resources>

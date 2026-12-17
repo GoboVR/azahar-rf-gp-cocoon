@@ -595,7 +595,7 @@ bool System::SendSignalLocked(Signal signal, u32 param, u64 expected_state, u64 
         LOG_ERROR(Core, "Unable to {} as {} is ongoing", signal, current_signal);
         return false;
     }
-    if (signal == Signal::Save) {
+    if (signal == Signal::Save || signal == Signal::Load) {
         expected_save_state = expected_state;
     }
     current_signal = signal;
@@ -854,27 +854,20 @@ void System::PrepareReschedule() {
 void System::StartPerfInterval() {
     std::scoped_lock lock{perf_mutex};
     if (perf_stats && timing) {
-        published_time = timing->GetGlobalTimeUs();
-        perf_stats->GetAndResetStats(*published_time, true);
+        perf_stats->GetAndResetStats(timing->GetGlobalTimeUs());
+        perf_active = true;
         perf_stats->BeginSystemFrame();
-    }
-}
-
-void System::PublishFrameTime(std::chrono::microseconds time) {
-    std::scoped_lock lock{perf_mutex};
-    if (published_time) {
-        published_time = time;
     }
 }
 
 PerfStats::Results System::GetAndResetPerfStats() {
     std::scoped_lock lock{perf_mutex};
-    return published_time ? perf_stats->GetAndResetStats(*published_time) : PerfStats::Results{};
+    return perf_active ? perf_stats->GetAndResetStats() : PerfStats::Results{};
 }
 
 PerfStats::Results System::GetLastPerfStats() {
     std::scoped_lock lock{perf_mutex};
-    return published_time ? perf_stats->GetLastStats() : PerfStats::Results{};
+    return perf_active ? perf_stats->GetLastStats() : PerfStats::Results{};
 }
 
 double System::GetStableFrameTimeScale() {
@@ -1227,7 +1220,7 @@ void System::Shutdown(bool is_deserializing) {
     is_powered_on = false;
     {
         std::scoped_lock lock{perf_mutex};
-        published_time.reset();
+        perf_active = false;
     }
     if (kernel && kernel->AreAsyncOperationsPending()) {
         kernel->DrainAsyncRequests();
@@ -1523,7 +1516,8 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         gpu->ClearAll(should_flush);
     }
     if (Archive::is_saving::value) {
-        // Before anything that would have to record it is written
+        // A cancelled decoder also signals idle. Do not serialize a partial command stream.
+        GpuFault::Check();
         gpu->FinishHeldTransfer();
     }
     ar&* timing.get();

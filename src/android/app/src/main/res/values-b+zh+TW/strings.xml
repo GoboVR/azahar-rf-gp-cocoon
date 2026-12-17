@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    </resources>
+    <string name="gp_sampling_smart">智慧取樣（GP）</string>
+    <string name="gp_sampling_sharp">銳利線性（GP）</string>
+    <string name="texture_sampling_description">使用 Vulkan 時，智慧取樣會平滑辨識到的 2D 圖像，減少相鄰圖塊滲色。銳利線性在放大時保留更清晰的像素邊緣。其他紋理均由遊戲控制。</string>
+</resources>

@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.fragments
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.net.Uri
 import android.os.Bundle
 import android.util.TypedValue
@@ -64,7 +65,7 @@ class ModsFragment : Fragment() {
     private var isImporting: Boolean = false
 
     private val addExternalModLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree().locatedIn("mods")) { uri: Uri? ->
             if (uri != null) {
                 importExternalMod(uri)
             }

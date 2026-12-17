@@ -8,6 +8,8 @@ import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.features.input.GamepadHelper
 import org.citra.citra_emu.features.input.Hotkey
 import org.citra.citra_emu.features.input.Input
+import org.citra.citra_emu.features.input.PadRules
+import org.citra.citra_emu.features.input.QuickStateKeys
 import org.citra.citra_emu.features.settings.SettingKeys
 
 enum class InputMappingSetting(
@@ -198,9 +200,15 @@ enum class InputMappingSetting(
         outKey = Hotkey.SWAP_LEFT_STICK_DPAD.button
     );
 
+    val isQuickState: Boolean
+        get() = this == HOTKEY_QUICKSAVE || this == HOTKEY_QUICKLOAD
+
     /** Parse a configuration string into an input binding */
     override fun valueFromString(string: String): Input {
         if (string.isBlank()) return defaultValue
+        if (isQuickState && string.startsWith(QuickStateKeys.PREFIX)) {
+            return Input(shortcut = QuickStateKeys.decode(string))
+        }
 
         val params = string.split(",")
             .mapNotNull { part ->
@@ -220,6 +228,9 @@ enum class InputMappingSetting(
     override fun valueToString(binding: Input?): String {
         binding ?: return ""
         if (binding.empty) return ""
+        if (isQuickState && binding.shortcut.isNotEmpty()) {
+            return QuickStateKeys.PREFIX + binding.shortcut.joinToString("+")
+        }
         val ret = "engine:gamepad"
         return ret + when {
             binding.key != null -> ",code:${binding.key}"
@@ -236,6 +247,12 @@ enum class InputMappingSetting(
 
     /** What will display is different from what is saved in this case */
     fun displayValue(binding: Input?): String {
+        if (binding != null && binding.shortcut.isNotEmpty()) {
+            return binding.shortcut.joinToString(" + ") {
+                if (it > 0) GamepadHelper.getButtonName(it)
+                else GamepadHelper.getAxisName(PadRules.axisId(it), PadRules.direction(it))
+            }
+        }
         if (binding?.key != null) {
             return GamepadHelper.getButtonName(binding.key)
         } else if (binding?.axis != null) {

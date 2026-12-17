@@ -152,6 +152,10 @@ public:
         return swapchain.GetExtent();
     }
 
+    void ResetOutputPolicy() {
+        swapchain.ResetOutputPolicy();
+    }
+
     /// See Swapchain::SetNativeScale
     void SetNativeScale(float scale) {
         swapchain.SetNativeScale(scale);

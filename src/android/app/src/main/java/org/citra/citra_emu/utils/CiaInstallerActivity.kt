@@ -1,6 +1,7 @@
 // Licensed under GPLv2 or any later version. See misc/licenses/gplv2.txt.
 package org.citra.citra_emu.utils
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
@@ -27,10 +28,10 @@ import kotlinx.coroutines.*
 class CiaInstallerActivity : AppCompatActivity() {
     private val prefs by lazy { CiaQueue.prefs(this) }
     private val work by lazy { WorkManager.getInstance(this) }
-    private val files = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
+    private val files = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments().locatedIn("cia")) {
         if (it.isNotEmpty()) scan(it)
     }
-    private val tree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
+    private val tree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree().locatedIn("cia")) {
         if (it != null) scan(emptyList(), it)
     }
     private var rows = emptyList<CiaItem>()

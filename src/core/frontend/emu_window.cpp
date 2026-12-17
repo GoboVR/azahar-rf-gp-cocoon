@@ -293,6 +293,26 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
     }
     layout.render_3d_mode = stereo_option;
     NotifyFramebufferLayoutChanged(layout);
+#ifdef ANDROID
+    Bezel::Windows windows{};
+    if (stereo_option == Settings::StereoRenderOption::Off) {
+        windows[0] = layout.width;
+        windows[1] = layout.height;
+        const auto put = [&](int offset, const Common::Rectangle<u32>& rect) {
+            windows[offset] = rect.left;
+            windows[offset + 1] = rect.top;
+            windows[offset + 2] = rect.right;
+            windows[offset + 3] = rect.bottom;
+        };
+        if (layout.top_screen_enabled)
+            put(2, layout.top_screen);
+        if (layout.bottom_screen_enabled)
+            put(6, layout.bottom_screen);
+        if (layout.additional_screen_enabled)
+            put(10, layout.additional_screen);
+    }
+    Bezel::Publish(is_secondary, windows);
+#endif
 }
 
 void EmuWindow::UpdateMinimumWindowSize(std::pair<unsigned, unsigned> min_size) {

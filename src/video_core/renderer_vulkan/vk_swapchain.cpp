@@ -29,7 +29,6 @@ namespace {
 /// The share of the display's lines and columns to be drawn
 u32 WantedOutputPercent() {
 #ifdef ANDROID
-    std::scoped_lock lock{AndroidSession::config_mutex};
     return Common::Diagnostics::ComparesHalfOutput()
                ? 50
                : Settings::values.output_resolution.GetValue();
@@ -46,17 +45,25 @@ u32 AppliedNative(u32 native, u32 percent) {
 
 } // Anonymous namespace
 
-bool Swapchain::IsOutputOutdated() const {
+OutputPolicy::Mode Swapchain::PreferredMode() const {
+    return OutputPolicy::Preferred(Settings::values.use_vsync.GetValue(), Settings::GetFrameLimit(),
+                                   low_refresh_rate, has_immediate, has_mailbox);
+}
+
+bool Swapchain::IsOutputOutdated() {
+#ifdef ANDROID
+    std::scoped_lock lock{AndroidSession::config_mutex};
+    if (reset_output.exchange(false, std::memory_order_relaxed)) {
+        output_policy.Reset();
+    }
     const u32 percent = WantedOutputPercent();
     const u32 native = AppliedNative(native_scale.load(std::memory_order_relaxed), percent);
-    if ((native == 0) != (applied_native == 0)) {
-        return true;
-    }
-    if (native != 0) {
-        // (Not for every small change, such as one of the layout by a pixel)
-        return native * 50 > applied_native * 51 || native * 51 < applied_native * 50;
-    }
-    return output_percent != percent;
+    const bool changed = std::exchange(configured_percent, percent) != percent;
+    return output_policy.Recreate(applied_native, native, changed,
+                                  active_mode, PreferredMode());
+#else
+    return false;
+#endif
 }
 
 void Swapchain::SetNativeScale(float scale) {
@@ -89,7 +96,6 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
     reuse_surface = false;
     // A recreated swapchain may have fewer images and semaphores.
     frame_index = image_index = 0;
-    refresh_period = {};
     image_count = 0;
 
     if (surface_format.format == vk::Format::eUndefined || verify_format) {
@@ -155,18 +161,20 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
         throw;
     }
 
+    std::chrono::nanoseconds period{};
     if (instance.IsDisplayTimingSupported()) {
         vk::RefreshCycleDurationGOOGLE cycle{};
         if (instance.GetDevice().getRefreshCycleDurationGOOGLE(swapchain, &cycle) ==
             vk::Result::eSuccess) {
-            refresh_period = std::chrono::nanoseconds{cycle.refreshDuration};
+            period = std::chrono::nanoseconds{cycle.refreshDuration};
         }
     }
 
     SetupImages();
     RefreshSemaphores();
+    refresh_period.store(period, std::memory_order_relaxed);
     LOG_INFO(Render_Vulkan, "Swapchain with {} images, present mode {}, refresh period {} ns",
-             image_count, GetPresentModeName(), refresh_period.count());
+             image_count, GetPresentModeName(), period.count());
 }
 
 bool Swapchain::AcquireNextImage(const std::function<bool()>& interrupted) {
@@ -333,44 +341,22 @@ void Swapchain::SetPresentMode() {
 #ifdef ANDROID
     std::scoped_lock lock{AndroidSession::config_mutex};
 #endif
-    const bool use_vsync = Settings::values.use_vsync.GetValue();
-    const auto find_mode = [&modes](vk::PresentModeKHR requested) {
-        const auto it =
-            std::find_if(modes.begin(), modes.end(),
-                         [&requested](vk::PresentModeKHR mode) { return mode == requested; });
-
-        return it != modes.end();
-    };
-
-    present_mode = vk::PresentModeKHR::eFifo;
-    const bool has_immediate = find_mode(vk::PresentModeKHR::eImmediate);
-    const bool has_mailbox = find_mode(vk::PresentModeKHR::eMailbox);
-    if (!has_immediate && !has_mailbox) {
-        LOG_WARNING(Render_Vulkan, "Forcing Fifo present mode as no alternatives are available");
-        return;
-    }
-
-    // If the user has disabled vsync use immediate mode for the least latency.
-    // This may have screen tearing.
-    if (!use_vsync) {
-        present_mode =
-            has_immediate ? vk::PresentModeKHR::eImmediate : vk::PresentModeKHR::eMailbox;
-        return;
-    }
-
-    const auto frame_limit = Settings::GetFrameLimit();
-
-    // If vsync is enabled attempt to use mailbox mode in case the user wants to speedup/slowdown
-    // the game. If mailbox is not available use immediate and warn about it.
-    if (use_vsync &&
-        (frame_limit > 100 || frame_limit == 0 || low_refresh_rate)) { // 0 = unthrottled
-        present_mode = has_mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eImmediate;
-        if (!has_mailbox) {
-            LOG_WARNING(
-                Render_Vulkan,
-                "Vsync enabled while frame limiting and no mailbox support, expect tearing");
+    has_immediate = std::find(modes.begin(), modes.end(), vk::PresentModeKHR::eImmediate) != modes.end();
+    has_mailbox = std::find(modes.begin(), modes.end(), vk::PresentModeKHR::eMailbox) != modes.end();
+    active_mode = PreferredMode();
+    switch (active_mode) {
+    case OutputPolicy::Mode::Fifo:
+        present_mode = vk::PresentModeKHR::eFifo;
+        break;
+    case OutputPolicy::Mode::Immediate:
+        present_mode = vk::PresentModeKHR::eImmediate;
+        if (Settings::values.use_vsync.GetValue()) {
+            LOG_WARNING(Render_Vulkan, "No mailbox support, expect tearing");
         }
-        return;
+        break;
+    case OutputPolicy::Mode::Mailbox:
+        present_mode = vk::PresentModeKHR::eMailbox;
+        break;
     }
 }
 
@@ -424,7 +410,14 @@ void Swapchain::SetSurfaceProperties() {
     }
     // Android shows an image of another size than its surface's enlarged to that, where it can with the
     // scaler of the display's hardware
-    output_percent = WantedOutputPercent();
+    {
+#ifdef ANDROID
+        std::scoped_lock lock{AndroidSession::config_mutex};
+#endif
+        configured_percent = WantedOutputPercent();
+    }
+    output_policy.Reset();
+    output_percent = configured_percent;
     applied_native = AppliedNative(native_scale.load(std::memory_order_relaxed), output_percent);
     if (applied_native != 0) {
         // As large as the screens are in the game's own pixels

@@ -69,11 +69,15 @@ TEST_CASE("Terminated IPC releases the save barrier after worker completion", "[
 TEST_CASE("Restore starts a new performance interval", "[core][savestate]") {
     using namespace std::chrono_literals;
     auto stats = std::make_unique<Core::PerfStats>(0);
-    stats->GetAndResetStats(100s, true);
+    stats->GetAndResetStats(100s);
     for (auto time : {40s, 120s}) {
-        stats->GetAndResetStats(time, true);
+        stats->GetAndResetStats(time);
         CHECK(stats->GetLastStats().emulation_speed == 0);
-        CHECK(stats->GetAndResetStats(time).emulation_speed == 0);
+        CHECK(stats->GetAndResetStats().emulation_speed == 0);
+        stats->BeginSystemFrame();
+        stats->EndSystemFrame(time + 16ms);
+        CHECK(stats->GetAndResetStats().emulation_speed > 0);
+        CHECK(stats->GetAndResetStats().emulation_speed == 0);
     }
 }
 

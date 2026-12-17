@@ -51,6 +51,12 @@ import org.citra.citra_emu.viewmodel.CompressProgressDialogViewModel
  * with the native side of the Citra code.
  */
 object NativeLibrary {
+    @Keep
+    @JvmStatic
+    fun onBezelWindows(secondary: Boolean, windows: IntArray) {
+        org.citra.citra_emu.overlay.ScreenBezelView.layoutChanged(secondary, windows)
+    }
+
     external fun setBezelLayout(portrait: Boolean, coordinates: IntArray?)
 
     @Keep
@@ -72,8 +78,8 @@ object NativeLibrary {
 
     @Keep
     @JvmStatic
-    fun drawHdGlyphs(text: String, width: Int, height: Int): ByteArray? =
-        org.citra.citra_emu.utils.HdGlyphs.render(text, width, height)
+    fun drawHdGlyphs(text: String, width: Int, height: Int, fitted: Boolean): ByteArray? =
+        org.citra.citra_emu.utils.HdGlyphs.render(text, width, height, fitted)
 
     external fun validateSharedFont(bytes: ByteArray): Boolean
 
@@ -343,7 +349,8 @@ object NativeLibrary {
         sharpness: Int,
         bottomScreen: Boolean,
         outputResolution: Int,
-        supersampling: Boolean
+        supersampling: Boolean,
+        resolutionQuarters: Int
     )
 
     /**
@@ -835,6 +842,22 @@ object NativeLibrary {
 
     external fun removeAmiibo()
 
+    @Keep
+    @JvmStatic
+    fun onStateSaved(title: Long, token: Long) {
+        val activity = sEmulationActivity.get() ?: return
+        val generation = getStateGeneration()
+        if (generation == 0L) return
+        activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed &&
+                sEmulationActivity.get() === activity && generation == getStateGeneration() &&
+                title == getRunningTitleId()
+            ) {
+                org.citra.citra_emu.utils.StatePreviews.capture(activity, title, token)
+            }
+        }
+    }
+
     const val SAVESTATE_SLOT_COUNT = 11
     const val QUICKSAVE_SLOT = 0
 
@@ -846,14 +869,14 @@ object NativeLibrary {
 
     // True means the core accepted this request. Actual I/O runs on its emulation thread.
     private external fun nativeSaveState(slot: Int, expected: Long, generation: Long): Boolean
-    private external fun nativeLoadState(slot: Int, generation: Long): Boolean
+    private external fun nativeLoadState(slot: Int, expected: Long, generation: Long): Boolean
 
     // Menu commands and shortcut intents share the reservation made by the gamepad.
     fun saveState(slot: Int, expected: Long, generation: Long = 0L): Boolean =
         quickLoadOwner?.active != true && nativeSaveState(slot, expected, generation)
 
-    fun loadState(slot: Int, generation: Long = 0L): Boolean =
-        quickLoadOwner?.active != true && nativeLoadState(slot, generation)
+    fun loadState(slot: Int, generation: Long = 0L, expected: Long = 0L): Boolean =
+        quickLoadOwner?.active != true && nativeLoadState(slot, expected, generation)
 
     // All access to this token runs on the main thread. A new session never
     // waits for an old, cancelled storage query to finish.
@@ -886,9 +909,10 @@ object NativeLibrary {
 
     private fun quickLoadMessage(states: Array<SaveStateInfo>?, generation: Long): Int {
         if (states == null) return R.string.state_busy
+        val quick = states.firstOrNull { it.isReadable && it.slot == QUICKSAVE_SLOT }
         return when {
-            states.any { it.isReadable && it.slot == QUICKSAVE_SLOT } ->
-                if (nativeLoadState(QUICKSAVE_SLOT, generation)) R.string.loading else R.string.state_busy
+            quick != null ->
+                if (nativeLoadState(QUICKSAVE_SLOT, quick.token, generation)) R.string.loading else R.string.state_busy
             states.any { it.isReadable && it.isRecovery && it.baseSlot == QUICKSAVE_SLOT } ->
                 R.string.state_backup_available
             states.any { it.slot == QUICKSAVE_SLOT } -> R.string.state_slot_changed

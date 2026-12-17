@@ -35,6 +35,57 @@ for(const obj of [{path:'/sdcard/foo'}, {events:'other'}, {id:123}, {build:'bad\
  {model:'x'.repeat(5000)}, {constructor:'evil'}, {reason:'anything'}, {game:'xyz'}, {model:'<script>'}])
  assert.equal((await post({...sample,...obj})).status,400)
 assert.equal(rows(),0)
+const full = {...sample, config:{Renderer_GraphicsAPI:'Vulkan',Core_CPUClockPercentage:'100',
+  Renderer_TextureSampling:'SharpBilinear',Renderer_BottomResolutionFactor:'1.25',Renderer_AsyncPresentation:'true'},launchMs:{renderer:54,ready:105},
+  lastLoadMs:{kernelGpu:102},timeline:Array.from({length:128},(_,i)=>i+'ms Common.Filesystem.Error.'+(i+1)+'#archive')}
+for (const mode of ['GameControlled','NearestNeighbor','Linear','Smart','SharpBilinear']) {
+  assert.ok(valid({...sample,config:{Renderer_TextureSampling:mode}}))
+}
+assert.equal((await post({...sample,config:{Renderer_TextureSampling:'private'}})).status,400)
+const size = Buffer.byteLength(JSON.stringify(full))
+assert.ok(size>4096 && size<=16384)
+for(const length of [16385,16384]){
+  const body=JSON.stringify(full).padEnd(length)
+  const response=await worker.fetch(new Request('https://test.invalid/v1/report',{method:'POST',body,
+    headers:{'Content-Type':'application/json','Content-Length':String(length)}}),env)
+  assert.equal(response.status,length===16384?201:400)
+}
+assert.equal((await post(full)).status,201)
+const [stored]=await (await req('/api/list?id='+full.id,null,key)).json()
+assert.deepEqual(stored.timeline,full.timeline)
+assert.equal((await req('/api/report?id='+full.id,null,key,'DELETE')).status,204)
+for (const bad of [{config:{Renderer_PostProcessingShader:'private'}},{config:{Core_UseFastInterp:'path'}},
+    {config:{Renderer_FrameLimit:'9999999'}},{config:{Renderer_GraphicsAPI:['OpenGL']}},
+    {launchMs:{cpu:-1}},{lastLoadMs:{path:1}},{lastLoadMs:{shutdown:0.5}},{timeline:[...full.timeline,'1ms save.end']},
+    {timeline:['1ms PRIVATE.Error.12']},{timeline:['2ms Service.FS.Error.2#path']},
+    {timeline:['2ms Core.Error.2 /sdcard/path']},{timeline:['3ms save.begin slot 1']},
+    {timeline:[{path:'secret'}]},{timeline:[]},{timeline:null}])
+  assert.equal((await post({...sample,...bad})).status,400)
+assert.ok(valid({...sample,timeline:['0ms save.begin','100ms save.end','110ms cache.load','112ms hd.mode=6',
+  '112ms load.ms=221','212ms decoder.workMs=1.25 waitMs=0.05','355ms Service.FS.Warning.229#save x37']}))
+assert.equal(rows(),0)
+console.log('PASS 16 KiB boundary, context fields, timeline, malformed and unapproved data')
+const core = {reason:'core',guestFault:'Write32 @ 0x00000004 PC 0x00123456'}
+const driver = {reason:'driver',gpuFault:'present_pipeline vk=-13'}
+for(const fields of [core,driver,{reason:'driver',gpuFault:'cursor_pipeline null_handle'},
+    {reason:'vk_lost',gpuFault:'present vk=-4'}, {reason:'vk_capacity',gpuFault:'texture_image vk=-2'}]) {
+  const report={...sample,...fields,id:crypto.randomUUID()}
+  assert.equal((await post(report)).status,201)
+  const [saved]=await (await req('/api/list?id='+report.id,null,key)).json()
+  for(const name of Object.keys(fields)) assert.equal(saved[name],fields[name])
+  assert.equal((await req('/api/report?id='+report.id,null,key,'DELETE')).status,204)
+}
+for(const bad of [{...core,reason:'native'}, {...core,...driver}, {...core,writeValue:123},
+    {...core,guestFault:'Write32 0xDEADBEEF @ 0x00000004 PC 0x00123456'},
+    {...core,guestFault:'Read8 @ 0x1234567890ABCDEF PC 0x00123456'},
+    {...core,guestFault:core.guestFault+'\nsecret'}, {...core,guestFault:[core.guestFault]},
+    {...driver,reason:'vk_lost'}, {...driver,gpuFault:'present_pipeline vk=-4'},
+    {...driver,gpuFault:'present_pipeline vk=0'}, {...driver,gpuFault:'present_pipeline vk=2147483648'},
+    {...driver,gpuFault:'user_data vk=-13'}, {...driver,gpuFault:'present_pipeline vk=-13 /sdcard/file'},
+    {...driver,stack:'raw'}, {...driver,gpuFault:{}}]) {
+  assert.equal((await post({...sample,...bad})).status,400)
+}
+assert.equal(rows(),0)
 assert.equal((await post(sample)).headers.get('X-GP-Receipt'),sample.id)
 assert.equal((await post(sample)).status,201)
 assert.equal((await post({...sample,reason:'core'})).status,409)

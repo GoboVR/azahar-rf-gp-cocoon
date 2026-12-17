@@ -18,6 +18,7 @@
 #include <fmt/ranges.h>
 #include "common/archives.h"
 #include "common/file_util.h"
+#include "common/gpu_fault.h"
 #include "common/logging/log.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
@@ -132,6 +133,18 @@ private:
 #endif
 };
 
+static u64 StateToken(const CSTHeader& header, u64 size, std::span<const u8> tail) {
+    u64 token = size;
+    const auto mix = [&](u8 b) { token = (token ^ b) * 1099511628211ULL; };
+    for (const auto b : std::span<const u8>{reinterpret_cast<const u8*>(&header), sizeof(header)}) {
+        mix(b);
+    }
+    for (const auto b : tail) {
+        mix(b);
+    }
+    return (token & 0x7fffffffffffffffULL) | 2;
+}
+
 // Compare the on-disk header, size and trailing bytes (checksum on current saves).
 // This is a change detector, not a substitute for full validation at load time.
 static SaveStateInfo InspectSlot(const StateDirectory& directory, u64 program_id, u64 movie_id,
@@ -160,15 +173,7 @@ static SaveStateInfo InspectSlot(const StateDirectory& directory, u64 program_id
         file.ReadBytes(tail.data(), tail.size()) != tail.size() || !file.Close()) {
         return info;
     }
-    u64 token = size;
-    const auto mix = [&](u8 b) { token = (token ^ b) * 1099511628211ULL; };
-    for (const auto b : std::span<const u8>{reinterpret_cast<const u8*>(&header), sizeof(header)}) {
-        mix(b);
-    }
-    for (const auto b : tail) {
-        mix(b);
-    }
-    info.token = (token & 0x7fffffffffffffffULL) | 2;
+    info.token = StateToken(header, size, tail);
     info.unavailable = false;
     return info;
 }
@@ -232,6 +237,7 @@ static Common::Compression::CompressedState SerializeState(const System& system,
         oarchive archive{stream};
         archive & system;
     }
+    GpuFault::Check();
     if (!stream.good()) {
         throw std::runtime_error("Incomplete savestate serialization");
     }
@@ -263,8 +269,19 @@ void System::SaveState(u32 slot, u64 expected_state) const {
     const auto header = MakeStateHeader(title_id);
     StateIO::Commit(path, {reinterpret_cast<const u8*>(&header), sizeof(header)},
                     {buffer.data.get(), buffer.size}, [&] {
-                        return CheckSaveTarget(title_id, movie_id, slot, snapshot) != EmptySlot;
+                        const auto current = CheckSaveTarget(title_id, movie_id, slot, snapshot);
+                        // The stage has been verified. Abort before renaming either file.
+                        GpuFault::Check();
+                        return current != EmptySlot;
                     });
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
+    // Match InspectSlot without opening the state again. Backups retain the same token.
+    if (buffer.size >= 4) {
+        const std::span<const u8> data{buffer.data.get(), buffer.size};
+        AndroidUtils::OnStateSaved(title_id, StateToken(header, sizeof(header) + data.size(),
+                                                         data.last(4)));
+    }
+#endif
 }
 
 void System::LoadState(u32 slot) {
@@ -307,7 +324,11 @@ void System::LoadState(u32 slot) {
         throw StateBuildMismatch(info.build_name);
     }
 
-    const auto cached = StateIO::Preflight(file, sizeof(header));
+    StateIO::PayloadInfo payload;
+    const auto cached = StateIO::Preflight(file, sizeof(header), &payload);
+    if (expected_save_state && expected_save_state != StateToken(header, payload.size, payload.tail)) {
+        throw std::runtime_error("SaveFix1:slot_changed");
+    }
     LOG_INFO(Core, "[SaveFix1] Slot {} verified, beginning restore", slot);
     const auto t_header = std::chrono::steady_clock::now();
     auto zstd_buf = StateIO::OpenPayload(file, cached);

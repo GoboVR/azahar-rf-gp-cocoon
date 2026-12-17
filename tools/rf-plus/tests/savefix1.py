@@ -29,6 +29,7 @@ code = r"""
 #include <unordered_set>
 using u8 = unsigned char;
 using u32 = unsigned;
+using u64 = std::uint64_t;
 using Bytes = std::vector<u8>;
 #define LOG_WARNING(...)
 #define LOG_ERROR(...)
@@ -173,7 +174,10 @@ int main(){
             IOFile f(slot,"rb");
             f.Seek(header.size(),SEEK_SET);
             bytes_read=0;
-            auto cached=Preflight(f,header.size());
+            PayloadInfo info;
+            auto cached=Preflight(f,header.size(),&info);
+            assert(info.size==disk[slot].size());
+            assert(std::equal(info.tail.begin(),info.tail.end(),data.end()-4));
             assert(cached.empty()==(data.size()>8*1024*1024));
             auto reader=OpenPayload(f,cached);
             reader.RequireSingleFrame();
@@ -341,6 +345,11 @@ code += r"""
         assert(system.SendSignal(Signal::Load,readonly));
         system.current_signal=Signal::None;
     }
+    assert(system.SendSignal(Signal::Load,0,789) && system.expected_save_state==789);
+    assert(!system.SendSignal(Signal::Save,0,123) && system.expected_save_state==789);
+    system.current_signal=Signal::None;
+    assert(system.SendSignal(Signal::Load,0) && system.expected_save_state==0);
+    system.current_signal=Signal::None;
     assert(system.SendSignal(Signal::Save,0,123));
     assert(!system.SendSignal(Signal::Save,1,456) && system.expected_save_state==123);
     std::cout<<"Pending and active save/load exclusion, slot bounds, quicksave passed\n";
@@ -356,6 +365,11 @@ using u32_le = u32;
 namespace Common {
 constexpr std::string_view g_build_version{"0"};
 constexpr std::string_view g_scm_rev{"b36570a5ad88ab60a60714a3f1634e0df85a6371"};
+}
+namespace GpuFault {
+struct Cancelled {};
+bool failed=false;
+void Check(){if(failed)throw Cancelled{};}
 }
 namespace Core {
 """
@@ -429,9 +443,26 @@ void CheckGuard() {
         assert(rows.size()==1 && rows.front().unavailable);
         try {CheckSaveTarget(42,0,1,0);assert(false);} catch(const std::runtime_error&){}
         fault.clear();
-        auto save=[&](u64 expected) {
-            Commit(slot,head,data,[&]{return CheckSaveTarget(42,0,1,expected)!=EmptySlot;});
+        auto save=[&](u64 snapshot) {
+            const u64 title_id=42, movie_id=0;
+            Commit(FileUtil::slot,head,data,[&,slot=1u]{
+"""
+start = savestate.index("const auto current = CheckSaveTarget(", savestate.index("StateIO::Commit("))
+test += savestate[start:savestate.index("});", start)]
+test += r"""
+            });
         };
+        // A decoder failure discovered after staging must not publish the new bytes.
+        GpuFault::failed=true;
+        for(bool exists : {true,false}){
+            if(!exists)disk.erase(slot);
+            const auto before=disk;
+            try {save(exists?snapshot:EmptySlot);assert(false);} catch(const GpuFault::Cancelled&){}
+            assert(disk==before && !Exists(tmp));
+        }
+        GpuFault::failed=false;
+        disk[slot]=a;
+        std::cout<<"GPU fault preserved empty slot, live slot and backup (atomic="<<fs<<")\n";
         // A stale empty menu or a change after serialization cannot replace the live file.
         try {save(EmptySlot);assert(false);} catch(const std::runtime_error&){}
         assert(disk.at(slot)==a && !Exists(tmp));

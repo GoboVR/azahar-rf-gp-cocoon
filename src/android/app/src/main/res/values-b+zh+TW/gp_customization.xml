@@ -1,7 +1,7 @@
 <resources>
     <string name="gp_save_failed_exit">結束遊戲時即時存檔失敗，最新進度可能未儲存。</string>
     <string name="gp_ui_hd">HD 字體增強</string>
-    <string name="gp_ui_hd_description">僅限 Vulkan。1.5 倍起增強文字與部分圖示。選擇「智慧重繪」後，2 倍及以上可用系統字型重繪已辨識字庫中的漢字和常用標點。未重繪的文字保留原字形，符合條件時使用筆畫增強。智慧重繪目前僅支援部分遊戲，後續將逐步擴大支援範圍。可能增加記憶體與 GPU 負擔。請關閉紋理濾鏡，取樣選擇由遊戲控制或線性。重新啟動遊戲後生效。</string>
+    <string name="gp_ui_hd_description">僅限 Vulkan。1.5 倍起增強文字與部分圖示。選擇「智慧重繪」後，2 倍及以上可用系統字型重繪已辨識字庫中的漢字、日文假名、英文字母、數字和常用標點。未重繪的文字保留原字形，符合條件時使用筆畫增強。智慧重繪目前僅支援部分遊戲，後續將逐步擴大支援範圍。可能增加記憶體與 GPU 負擔。請關閉紋理濾鏡，取樣選擇由遊戲控制或線性。重新啟動遊戲後生效。</string>
     <string-array name="gp_ui_hd_modes">
         <item>關閉（預設）</item>
         <item>銳化增強</item>

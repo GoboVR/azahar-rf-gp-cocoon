@@ -49,6 +49,9 @@ public:
     bool FitsDownload(u32 size) const;
     void ReleaseReadbacks();
 
+    // All reservations for one accelerated draw must be on the same lap.
+    bool BeginDraw(u64 needed);
+
     u64 Capacity() const noexcept { return stream_buffer_size; }
     u64 UsableBytes() const noexcept;
 

@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.features.settings.ui
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -46,7 +47,7 @@ class SettingsActivity :
     val settingsViewModel: SettingsViewModel by viewModels()
     private val presenter by lazy { SettingsActivityPresenter(this, settingsViewModel) }
 
-    private val fontPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    private val fontPicker = registerForActivityResult(ActivityResultContracts.OpenDocument().locatedIn("font")) { uri ->
         if (uri != null) {
             lifecycleScope.launch {
                 val success = withContext(Dispatchers.IO) {

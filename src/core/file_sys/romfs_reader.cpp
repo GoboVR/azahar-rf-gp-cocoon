@@ -19,16 +19,19 @@ SERIALIZE_EXPORT_IMPL(FileSys::DirectRomFSReader)
 namespace FileSys {
 
 std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, u8* buffer) {
-    length = std::min(length, GetSize() - offset);
-    if (length == 0)
-        return 0; // Crypto++ does not like zero size buffer
-
-    const auto segments = BreakupRead(offset, length);
-    std::size_t read_progress = 0;
-
-    // Skip cache if the read is too big
-    if (segments.size() == 1 && segments[0].second > cache_line_size) {
-        length = file->ReadAtBytes(buffer, length, offset);
+    const auto size = GetSize();
+    if (offset >= size || !length) {
+        return 0;
+    }
+    // Match the dispatch decision even if the final page clips an asynchronous read.
+    const bool use_cache = CacheReady(offset, length);
+    length = std::min(length, size - offset);
+    if (!use_cache) {
+        const auto bytes = file->ReadAtBytes(buffer, length, offset);
+        if (!bytes || bytes > length) [[unlikely]] {
+            return 0;
+        }
+        length = bytes;
         if (is_encrypted) {
             CryptoPP::CTR_Mode<CryptoPP::AES>::Decryption d(key.data(), key.size(), ctr.data());
             d.Seek(0x1000 + offset);
@@ -38,34 +41,38 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
         return length;
     }
 
-    // TODO(PabloMK7): Make cache thread safe, read the comment in CacheReady function.
-    // std::unique_lock<std::shared_mutex> read_guard(cache_mutex);
-    for (const auto& seg : segments) {
-        std::size_t read_size = cache_line_size;
-        std::size_t page = OffsetToPage(seg.first);
+    std::size_t read_progress = 0;
+    while (read_progress < length) {
+        const auto pos = offset + read_progress;
+        const auto page = OffsetToPage(pos);
+        const auto within = pos - page;
+        const auto count = std::min(length - read_progress, cache_line_size - within);
         // Check if segment is in cache
         auto cache_entry = cache.request(page);
         if (!cache_entry.first) {
             // If not found, read from disk and cache the data
-            read_size = file->ReadAtBytes(cache_entry.second.data(), read_size, page);
-            if (is_encrypted && read_size) {
+            const auto read_size = std::min(cache_line_size, size - page);
+            if (file->ReadAtBytes(cache_entry.second.data(), read_size, page) != read_size)
+                [[unlikely]] {
+                // request() already published this page. Never serve a partial or failed fill.
+                cache.clear();
+                return read_progress;
+            }
+            if (is_encrypted) {
                 CryptoPP::CTR_Mode<CryptoPP::AES>::Decryption d(key.data(), key.size(), ctr.data());
                 d.Seek(0x1000 + page);
                 d.ProcessData(cache_entry.second.data(), cache_entry.second.data(), read_size);
             }
-            LOG_TRACE(Service_FS, "RomFS Cache MISS: page={}, length={}, into={}", page, seg.second,
-                      (seg.first - page));
+            LOG_TRACE(Service_FS, "RomFS Cache MISS: page={}, length={}, into={}", page, count,
+                      within);
         } else {
-            LOG_TRACE(Service_FS, "RomFS Cache HIT: page={}, length={}, into={}", page, seg.second,
-                      (seg.first - page));
+            LOG_TRACE(Service_FS, "RomFS Cache HIT: page={}, length={}, into={}", page, count,
+                      within);
         }
-        std::size_t copy_amount =
-            (read_size > (seg.first - page))
-                ? std::min((seg.first - page) + seg.second, read_size) - (seg.first - page)
-                : 0;
-        std::memcpy(buffer + read_progress, cache_entry.second.data() + (seg.first - page),
-                    copy_amount);
-        read_progress += copy_amount;
+        // The request was clipped to EOF and the whole page range is valid.
+        std::memcpy(buffer + read_progress, cache_entry.second.data() + within,
+                    count);
+        read_progress += count;
     }
     return read_progress;
 }
@@ -74,47 +81,9 @@ bool DirectRomFSReader::AllowsCachedReads() const {
     return true;
 }
 
-bool DirectRomFSReader::CacheReady(std::size_t file_offset, std::size_t length) {
-    auto segments = BreakupRead(file_offset, length);
-    if (segments.size() == 1 && segments[0].second > cache_line_size) {
-        return false;
-    } else {
-        // TODO(PabloMK7): Since the LRU cache is not thread safe, a lock must be used.
-        // However, this completely breaks the point of using a cache, because
-        // smaller reads may be blocked by bigger reads. For now, always return
-        // data being in cache to prevent the need of a lock, and only read data
-        // asynchronously if it is too big to use the cache.
-        /*
-        std::shared_lock<std::shared_mutex> read_guard(cache_mutex);
-        for (auto it = segments.begin(); it != segments.end(); it++) {
-            if (!cache.contains(OffsetToPage(it->first)))
-                return false;
-        }
-        */
-        return true;
-    }
-}
-
-std::vector<std::pair<std::size_t, std::size_t>> DirectRomFSReader::BreakupRead(
-    std::size_t offset, std::size_t length) {
-
-    std::vector<std::pair<std::size_t, std::size_t>> ret;
-
-    // Reads bigger than the cache line size will probably never hit again
-    if (length > cache_line_size) {
-        ret.push_back(std::make_pair(offset, length));
-        return ret;
-    }
-
-    std::size_t curr_offset = offset;
-    while (length) {
-        std::size_t next_page = OffsetToPage(curr_offset + cache_line_size);
-        std::size_t curr_page_len = std::min(length, next_page - curr_offset);
-        ret.push_back(std::make_pair(curr_offset, curr_page_len));
-        curr_offset = next_page;
-        length -= curr_page_len;
-    }
-    return ret;
+bool DirectRomFSReader::CacheReady(std::size_t, std::size_t length) {
+    // Small requests run on the emulation thread, the only owner of this LRU.
+    return length <= cache_line_size;
 }
 
 ArticRomFSReader::ArticRomFSReader(std::shared_ptr<Network::ArticBase::Client>& cli,

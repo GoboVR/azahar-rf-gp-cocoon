@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include "common/gpu_fault.h"
+#include "video_core/renderer_vulkan/vk_depth_first_policy.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -231,6 +232,12 @@ std::array<GpuSpanMeter::Sum, GpuSpanMeter::KINDS> GpuSpanMeter::Take() {
 }
 
 GpuPassMeter::GpuPassMeter(const Instance& instance_) : instance{instance_} {
+#if !defined(GP_PERFLAB) && !defined(CITRA_ENABLE_TRACE_MARKERS)
+    // Only automatic depth-first trials consume per-pass timings in release builds.
+    if (!DepthFirstPolicy::EnabledByDefault(instance.OwnDriverVersion())) {
+        return;
+    }
+#endif
     const vk::PhysicalDevice physical_device = instance.GetPhysicalDevice();
     const auto families = physical_device.getQueueFamilyProperties();
     const u32 family = instance.GetGraphicsQueueFamilyIndex();
@@ -374,12 +381,12 @@ std::vector<GpuPassMeter::Sum> GpuPassMeter::Take() {
         sum->draws += entry.draws;
         if (entry.counted) {
             // (Ended before the pass's second time stamp, which is there)
-            std::array<u64, 2> count{};
+            std::array<u64, 2> fragments{};
             const vk::Result counted = instance.GetDevice().getQueryPoolResults(
-                *count_pool, entry.slot, 1, sizeof(count), count.data(), sizeof(count),
+                *count_pool, entry.slot, 1, sizeof(fragments), fragments.data(), sizeof(fragments),
                 vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
-            if (counted == vk::Result::eSuccess && count[1] != 0) {
-                sum->fragments += count[0];
+            if (counted == vk::Result::eSuccess && fragments[1] != 0) {
+                sum->fragments += fragments[0];
             }
         }
     }

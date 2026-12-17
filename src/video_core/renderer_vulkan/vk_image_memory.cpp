@@ -80,9 +80,8 @@ ImageMemory::~ImageMemory() {
         wake.notify_all();
         worker.join();
     }
-    const VkDevice device = instance.GetDevice();
-    for (const VkDeviceMemory memory : retired) {
-        VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
+    for (const Block& block : retired) {
+        FreeBlock(block);
     }
     for (const Block& block : blocks) {
         // (Images that outlive this have lost their memory either way)
@@ -91,8 +90,8 @@ ImageMemory::~ImageMemory() {
     }
     LOG_INFO(Render_Vulkan,
              "Image memory: {} images made in its blocks, {} not for it, {} times the maker "
-             "waited for a block",
-             made, not_here, waits);
+             "waited for a block ({} with enough aggregate space), {} empty blocks reused",
+             made, not_here, waits, fragmented_waits, reused);
 }
 
 VkResult ImageMemory::MakeBlock(Block& block, const char* how) {
@@ -172,6 +171,32 @@ void ImageMemory::TrimIdle(std::unique_lock<std::mutex>& lock) {
     lock.lock();
 }
 
+void ImageMemory::ResetReuse() {
+    std::scoped_lock lock{mutex};
+    reuse.Reset();
+    wake.notify_one();
+}
+
+// Called under mutex only after active blocks have been tried, or instead of prefetching.
+// The driver has not seen a free for this memory. Keep its empty VMA book intact.
+bool ImageMemory::ReuseRetired() {
+    if (retired.empty()) {
+        return false;
+    }
+    try {
+        blocks.push_back(retired.back());
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    retired.pop_back();
+    if (retired.empty()) {
+        reuse.Reset();
+    }
+    free_bytes += BLOCK_SIZE;
+    ++reused;
+    return true;
+}
+
 void ImageMemory::Work() {
     Common::SetCurrentThreadName("ImageMemory");
     std::unique_lock lock{mutex};
@@ -192,12 +217,19 @@ void ImageMemory::Work() {
             return;
         }
         if (!retired.empty()) {
-            std::vector<VkDeviceMemory> gone;
-            gone.swap(retired);
-            lock.unlock();
-            for (const VkDeviceMemory memory : gone) {
-                VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(instance.GetDevice(), memory, nullptr);
+            const auto release =
+                reuse.Release(ImagePoolPolicy::Clock::now(), retired.size(), growing);
+            if (release.defer) {
+                wake.wait_until(lock, release.until);
+                continue;
             }
+            const Block gone = retired.back();
+            retired.pop_back();
+            if (retired.empty()) {
+                reuse.Reset();
+            }
+            lock.unlock();
+            FreeBlock(gone);
             lock.lock();
             continue;
         }
@@ -294,9 +326,8 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
         while (true) {
             Block* in = nullptr;
             for (Block& block : blocks) {
-                if (need.size > BLOCK_SIZE - block.used ||
-                    (block.miss_size && need.size >= block.miss_size &&
-                     need.alignment >= block.miss_alignment)) {
+                if (ImageReusePolicy::CannotFit(BLOCK_SIZE - block.used, block.miss_size,
+                                                block.miss_alignment, need.size, need.alignment)) {
                     continue;
                 }
                 const VkResult fit = vmaVirtualAllocate(block.book, &want, &place.part, &offset);
@@ -315,7 +346,11 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
                 in->used += need.size;
                 place.memory = in->memory;
                 place.size = need.size;
+                place.alignment = need.alignment;
                 break;
+            }
+            if (!stop && ReuseRetired()) {
+                continue;
             }
             if (stop || growth_disabled) {
                 place = {};
@@ -325,6 +360,9 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
             if (!waited) {
                 waited = true;
                 waits++;
+                if (free_bytes >= need.size) {
+                    ++fragmented_waits;
+                }
                 wait_start = std::chrono::steady_clock::now();
             }
             // A single owner for growth prevents overlapping 64 MiB requests
@@ -342,8 +380,9 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
         made++;
         // Colour/depth targets arrive in bursts. Aim for space for the next pair,
         // bounded by one block. Keep the original headroom for smaller textures.
-        const VkDeviceSize reserve = ImagePoolPolicy::Reserve(need.size, compact);
-        if (free_bytes < reserve && !growing && !stop && !growth_disabled) {
+        if (!growing && !stop && !growth_disabled &&
+            ImageReusePolicy::NeedsBlock(blocks, free_bytes, need.size, need.alignment, compact) &&
+            !ReuseRetired()) {
             growing = true;
             wake.notify_one();
         }
@@ -382,14 +421,25 @@ void ImageMemory::Destroy(VkImage image, ImagePlace& place) {
         // it and the headroom: given back sooner, it would be asked for again at the next image
         if (it->used == 0 && free_bytes >= 2 * BLOCK_SIZE + HEADROOM) {
             try {
-                retired.push_back(it->memory);
+                retired.push_back(*it);
             } catch (const std::bad_alloc&) {
                 // Keep the empty block reusable if retirement cannot be queued.
                 break;
             }
-            vmaDestroyVirtualBlock(it->book);
             blocks.erase(it);
             free_bytes -= BLOCK_SIZE;
+#ifdef __ANDROID__
+            // A large sum of small holes cannot serve the same aligned request again.
+            // Use known failed fits only. Never walk VMA allocations on the render thread.
+            if (retired.size() == 1 && !stop && !growing && !growth_disabled &&
+                std::all_of(blocks.begin(), blocks.end(), [&](const Block& other) {
+                    return ImageReusePolicy::CannotFit(BLOCK_SIZE - other.used, other.miss_size,
+                                                       other.miss_alignment, place.size,
+                                                       place.alignment);
+                })) {
+                reuse.Defer(ImagePoolPolicy::Clock::now());
+            }
+#endif
             wake.notify_one();
         }
         break;

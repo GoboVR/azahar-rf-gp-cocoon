@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gp_graphics_quality">Resolution</string>
+    <string name="gp_graphics_enhancement">Text and textures</string>
+    <string name="gp_graphics_output">Final image</string>
+    <string name="gp_display_options">More display settings</string>
+    <string name="gp_display_options_summary">Output resolution, smoothing and scaling</string>
+    <string name="gp_performance">Performance</string>
+    <string name="gp_performance_summary">Shader compilation, disk cache and frame pacing</string>
+    <string name="gp_compatibility">Graphics fixes</string>
+    <string name="gp_compatibility_summary">Try these if a game flickers or objects disappear.</string>
+    <string name="gp_stereo">Stereoscopic 3D and VR</string>
+    <string name="gp_stereo_summary">Display selection, depth and Cardboard</string>
+    <string name="gp_texture_packs">Custom textures</string>
+    <string name="gp_texture_packs_summary">Load texture packs or export game textures.</string>
+    <string name="gp_graphics_developer">Graphics developer options</string>
+    <string name="gp_graphics_developer_summary">SPIR-V generation and optimization</string>
+    <string name="gp_font_summary">Vulkan at 1.5× or higher. Smart redraw needs 2× and supports some games. Restart the game after changing this.</string>
+    <string name="gp_font_sampling_conflict">For HD text, turn off texture filters and avoid nearest sampling. Restart the game after changing the font mode.</string>
+    <string name="gp_sampling_summary">Controls texture smoothing. On Vulkan, try Smart for seams or Sharp bilinear for crisper 2D art.</string>
+    <string name="gp_filter_summary">Enlarges game textures and uses more GPU memory. Leave off for HD text.</string>
+    <string name="gp_upscaling_summary">On Vulkan, sharpens the picture when scaled up to fill the screen.</string>
+    <string name="gp_upscaling_overridden">Post-processing takes priority. Turn it off to use the saved upscaling settings.</string>
+    <string name="gp_post_stereo">Turn off stereoscopic 3D to use RetroArch presets.</string>
+    <string name="gp_twin_draws_included">Already covered by Keep all draws. This choice takes effect again when that option is off. Restart required.</string>
+    <string name="gp_shader_parent">‹ Parent folder</string>
+    <string name="gp_sampling_game_default">Game controlled (default)</string>
+    <string name="gp_sampling_requires_hw">Smart and Sharp bilinear need Vulkan and hardware shaders. With hardware shaders off, both use the game’s sampling mode.</string>
+</resources>

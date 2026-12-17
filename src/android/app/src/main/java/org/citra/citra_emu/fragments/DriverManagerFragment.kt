@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.fragments
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -163,7 +164,7 @@ class DriverManagerFragment : Fragment() {
     }
 
     private val getDriver =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { result ->
+        registerForActivityResult(ActivityResultContracts.OpenDocument().locatedIn("driver")) { result ->
             if (result == null) {
                 return@registerForActivityResult
             }

@@ -267,7 +267,11 @@ class SecondaryDisplayPresentation(
             true
         }
 
-        setContentView(surfaceView) // Set SurfaceView as content
+        setContentView(android.widget.FrameLayout(context).apply {
+            addView(surfaceView, android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+            addView(org.citra.citra_emu.overlay.ScreenBezelView(context, secondary = true),
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+        })
     }
 
     // Publicly accessible method to get the SurfaceHolder

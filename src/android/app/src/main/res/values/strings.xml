@@ -162,7 +162,7 @@
     <string name="controller_circlepad">Circle Pad</string>
     <string name="controller_c">C-Stick</string>
     <string name="controller_hotkeys">Hotkeys</string>
-    <string name="controller_hotkeys_description">If the "Hotkey Enable" key is mapped, that key must be pressed in addition to the mapped hotkey</string>
+    <string name="controller_hotkeys_description">Record individual keys or combinations for quicksave and quickload. Newly recorded save and load shortcuts work directly. Other hotkeys require Hotkey Enable if assigned.</string>
     <string name="controller_hotkey_enable_button">Hotkey Enable</string>
     <string name="controller_triggers">Triggers</string>
     <string name="controller_trigger">Trigger</string>
@@ -325,9 +325,9 @@
     <string name="output_resolution_value">Output Resolution: %1$d%%</string>
     <string name="linear_filtering">Linear Filtering</string>
     <string name="linear_filtering_description">Enables linear filtering, which causes game visuals to appear smoother.</string>
-    <string name="post_processing_shader">Post-Processing Shader</string>
-    <string name="post_processing_shader_description">Draws the screens with a shader of your own: a .glsl file in the shaders folder of the Azahar folder. Takes the place of Screen Upscaling.</string>
-    <string name="post_processing_shader_description_presets">Draws the screens with a shader: one of your own (a .glsl file in the shaders folder of the Azahar folder) or, with Vulkan and 3D off, a RetroArch preset (LCD grids, CRTs, colours, sharpening and more) from libretro\'s shader pack, downloaded here. Takes the place of Screen Upscaling.</string>
+    <string name="post_processing_shader">Post-processing filter</string>
+    <string name="post_processing_shader_description">Select a .glsl file from the shaders folder. This takes priority over screen upscaling.</string>
+    <string name="post_processing_shader_description_presets">Choose a local .glsl shader or download RetroArch presets. This takes priority over screen upscaling.</string>
     <string name="post_processing_shader_none">None</string>
     <string name="shader_folder_retroarch">RetroArch</string>
     <string name="shader_preset_vulkan_only">%1$s (Vulkan only)</string>
@@ -394,7 +394,9 @@
     <string name="mods_needs_120hz">Needs a screen that refreshes at 120 Hz.</string>
     <string name="mods_credit">Credit: %1$s</string>
     <string name="texture_sampling_name">Texture Sampling</string>
-    <string name="texture_sampling_description">Overrides the sampling filter used by games. This can be useful in certain cases with poorly behaved games when upscaling. If unsure, set this to Game Controlled.</string>
+    <string name="gp_sampling_smart">Smart (GP)</string>
+    <string name="gp_sampling_sharp">Sharp bilinear (GP)</string>
+    <string name="texture_sampling_description">On Vulkan, Smart smooths recognized 2D sprites while limiting color bleed from nearby images. Sharp bilinear keeps pixel edges crisper when enlarged. Both follow the game for other textures.</string>
     <string name="use_skip_duplicate_frames">Skip Presenting Duplicate Frames</string>
     <string name="use_skip_duplicate_frames_description">Skips the presentation of frames that are not unique. It also allows external frame generation tools to work correctly with 30fps games</string>
     <string name="use_limit_frames_ahead_of_gpu">Limit frames ahead of GPU</string>
@@ -948,7 +950,7 @@
     <string name="vulkan" translatable="false">Vulkan</string>
 
     <!-- Texture filters -->
-    <string name="anime4k">Anime4K (OpenGL only)</string>
+    <string name="anime4k">Anime4K</string>
     <string name="bicubic" translatable="false">Bicubic</string>
     <string name="scaleforce" translatable="false">ScaleForce</string>
     <string name="xbrz" translatable="false">xBRZ</string>

@@ -80,8 +80,7 @@ void PerfStats::BeginSVCProcessing() {
     // over a thousand timed a second there). The few calls that process GPU commands are
     // far longer than the rest and would make such an estimate jump: that part is timed
     // every time, and kept out of what is scaled up.
-    svc_sample_interval = SVC_SAMPLE_INTERVAL;
-    svc_timed = (svc_count++ % svc_sample_interval) == 0;
+    svc_timed = (svc_count++ % SVC_SAMPLE_INTERVAL) == 0;
     if (svc_timed) {
         start_svc_time = Clock::now();
     }
@@ -89,7 +88,7 @@ void PerfStats::BeginSVCProcessing() {
 
 void PerfStats::EndSVCProcessing() {
     if (svc_timed) {
-        accumulated_svc_time += (Clock::now() - start_svc_time);
+        pending.svc += (Clock::now() - start_svc_time);
         svc_timed = false;
     }
 }
@@ -102,7 +101,7 @@ void PerfStats::BeginIPCProcessing() {
 
 void PerfStats::EndIPCProcessing() {
     if (svc_timed) {
-        accumulated_ipc_time += (Clock::now() - start_ipc_time);
+        pending.ipc += (Clock::now() - start_ipc_time);
     }
 }
 
@@ -112,9 +111,9 @@ void PerfStats::BeginGPUProcessing() {
 
 void PerfStats::EndGPUProcessing() {
     const Clock::duration taken = Clock::now() - start_gpu_time;
-    accumulated_gpu_time += taken;
+    pending.gpu += taken;
     if (svc_timed) {
-        accumulated_gpu_time_in_timed_svc += taken;
+        pending.gpu_in_svc += taken;
     }
 }
 
@@ -123,7 +122,7 @@ void PerfStats::StartSwap() {
 }
 
 void PerfStats::EndSwap() {
-    accumulated_swap_time += (Clock::now() - start_swap_time);
+    swap_ticks.fetch_add((Clock::now() - start_swap_time).count(), std::memory_order_relaxed);
 }
 
 void PerfStats::BeginSystemFrame() {
@@ -132,7 +131,7 @@ void PerfStats::BeginSystemFrame() {
     frame_begin = Clock::now();
 }
 
-void PerfStats::EndSystemFrame() {
+void PerfStats::EndSystemFrame(microseconds system_time) {
     std::scoped_lock lock{object_mutex};
 
     auto frame_end = Clock::now();
@@ -141,6 +140,12 @@ void PerfStats::EndSystemFrame() {
         perf_history[current_index++] =
             std::chrono::duration<double, std::milli>(frame_time).count();
     }
+    published_time = system_time;
+    accumulated_svc_time += pending.svc;
+    accumulated_ipc_time += pending.ipc;
+    accumulated_gpu_time += pending.gpu;
+    accumulated_gpu_time_in_timed_svc += pending.gpu_in_svc;
+    pending = {};
     accumulated_frametime += frame_time;
     last_system_frame_time = frame_time;
     system_frames += 1;
@@ -178,14 +183,19 @@ u64 PerfStats::GetGameFrameCount() const {
     return total_game_frames;
 }
 
-PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_us, bool restart) {
+PerfStats::Results PerfStats::GetAndResetStats(std::optional<microseconds> restart) {
     std::scoped_lock lock{object_mutex};
 
     const auto now = Clock::now();
     // Walltime elapsed since stats were reset
     const auto interval = std::max(1e-9, duration_cast<DoubleSecs>(now - reset_point).count());
 
-    const auto system_us_per_second = (current_system_time_us - reset_point_system_us) / interval;
+    if (restart) {
+        published_time = *restart;
+        pending = {};
+    }
+    const auto system_us_per_second = (published_time - reset_point_system_us) / interval;
+    const Clock::duration accumulated_swap_time{swap_ticks.exchange(0, std::memory_order_relaxed)};
 
     last_stats.system_fps = static_cast<double>(system_frames) / interval;
     last_stats.game_fps = static_cast<double>(game_frames) / interval;
@@ -196,7 +206,7 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
     // The system calls that were timed stand for all of them, but for the GPU command
     // processing in them, which is timed in every call
     const auto for_all_calls = [this](Clock::duration timed) {
-        return (timed - accumulated_gpu_time_in_timed_svc) * svc_sample_interval +
+        return (timed - accumulated_gpu_time_in_timed_svc) * SVC_SAMPLE_INTERVAL +
                accumulated_gpu_time;
     };
     const Clock::duration svc_time = for_all_calls(accumulated_svc_time);
@@ -212,14 +222,13 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
 
     // Reset counters
     reset_point = now;
-    reset_point_system_us = current_system_time_us;
+    reset_point_system_us = published_time;
     accumulated_frametime = Clock::duration::zero();
     system_frames = 0;
     accumulated_svc_time = Clock::duration::zero();
     accumulated_ipc_time = Clock::duration::zero();
     accumulated_gpu_time = Clock::duration::zero();
     accumulated_gpu_time_in_timed_svc = Clock::duration::zero();
-    accumulated_swap_time = Clock::duration::zero();
     game_frames = 0;
     artic_transmitted = 0;
     prev_artic_event.raw &= artic_events.raw;

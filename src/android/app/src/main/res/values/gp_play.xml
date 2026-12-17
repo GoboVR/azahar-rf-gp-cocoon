@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gp_home_emulator">Emulator</string>
+    <string name="gp_home_manage">Games and files</string>
+    <string name="gp_home_driver">Graphics driver</string>
+    <string name="gp_home_network">Network</string>
+    <string name="gp_home_maintenance">Support and preferences</string>
+    <string name="gp_controls_summary">Configure gamepad buttons and sticks</string>
+    <string name="gp_layout_summary">Arrange the top and bottom screens</string>
+    <string name="gp_quick_graphics">Quick graphics</string>
+    <string name="gp_quick_scope">Changes preview immediately. Done updates existing game overrides and saves other changes globally.</string>
+    <string name="gp_choice">%1$s · %2$s</string>
+    <string name="gp_restore">Revert</string>
+    <string name="gp_save_error">Some changes could not be saved. Check storage access.</string>
+    <string name="gp_latest">%1$s · Latest</string>
+    <string name="gp_empty">Empty</string>
+    <string name="gp_incompatible">Incompatible version · Protected</string>
+    <string name="gp_unavailable">Unreadable · Protected</string>
+    <string name="gp_confirm_overwrite">Overwrite this save state?</string>
+    <string name="gp_overwrite">Overwrite</string>
+    <string name="gp_history">Show history (%1$d) · Read only</string>
+    <string name="gp_hide_history">Hide history</string>
+    <string name="gp_game_folders">Game folders</string>
+</resources>

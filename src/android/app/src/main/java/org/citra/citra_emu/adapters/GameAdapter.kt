@@ -29,7 +29,9 @@ import androidx.core.content.edit
 import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.findNavController
 import androidx.preference.PreferenceManager
@@ -44,11 +46,14 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.HomeNavigationDirections
 import org.citra.citra_emu.NativeLibrary
+import org.citra.citra_emu.utils.StateCards
+import org.citra.citra_emu.utils.showMaterial
 import org.citra.citra_emu.R
 import org.citra.citra_emu.adapters.GameAdapter.GameViewHolder
 import org.citra.citra_emu.databinding.CardGameBinding
@@ -79,6 +84,7 @@ class GameAdapter(
     View.OnClickListener,
     View.OnLongClickListener {
     private var lastClickTime = 0L
+    private var pendingCheck: Job? = null
     private var imagePath: String? = null
     private var dialogShortcutBinding: DialogShortcutBinding? = null
 
@@ -122,74 +128,70 @@ class GameAdapter(
         }
         lastClickTime = SystemClock.elapsedRealtime()
 
-        val holder = view.tag as GameViewHolder
-        gameExists(holder)
-
-        val preferences =
-            PreferenceManager.getDefaultSharedPreferences(CitraApplication.appContext)
-        preferences.edit()
-            .putLong(
-                holder.game.keyLastPlayedTime,
-                System.currentTimeMillis()
-            )
-            .apply()
-
-        val action = HomeNavigationDirections.actionGlobalEmulationActivity(holder.game)
-        view.findNavController().navigate(action)
+        withAvailableGame(view) { holder ->
+            val game = holder.game
+            preferences.edit().putLong(game.keyLastPlayedTime, System.currentTimeMillis()).apply()
+            view.findNavController().navigate(HomeNavigationDirections.actionGlobalEmulationActivity(game))
+        }
     }
 
-    /**
-     * Opens the about game dialog for the game that was clicked on.
-     *
-     * @param view The view representing the game the user wants to play.
-     */
     override fun onLongClick(view: View): Boolean {
-        val context = view.context
-        val holder = view.tag as GameViewHolder
-        gameExists(holder)
-
-        if (!holder.game.valid) {
-            MaterialAlertDialogBuilder(context)
-                .setTitle(R.string.properties)
-                .setMessage(R.string.properties_not_loaded)
-                .setPositiveButton(android.R.string.ok, null)
-                .show()
-        } else {
-            showAboutGameDialog(context, holder.game, holder, view)
+        withAvailableGame(view) { holder ->
+            if (!holder.game.valid) {
+                MaterialAlertDialogBuilder(view.context)
+                    .setTitle(R.string.properties)
+                    .setMessage(R.string.properties_not_loaded)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+            } else {
+                showAboutGameDialog(view.context, holder.game, holder, view)
+            }
         }
         return true
     }
 
-    // Triggers a library refresh if the user clicks on stale data
-    private fun gameExists(holder: GameViewHolder): Boolean {
-        if (holder.game.isInstalled) {
-            return true
+    private fun withAvailableGame(view: View, action: (GameViewHolder) -> Unit) {
+        val holder = view.tag as GameViewHolder
+        val game = holder.game
+        val path = game.path
+        pendingCheck?.cancel()
+        if (game.isInstalled) {
+            action(holder)
+            return
         }
-        val path = holder.game.path
-        val pathUri = path.toUri()
-        var gameExists: Boolean
-        if (BuildUtil.isGooglePlayBuild || FileUtil.isNativePath(path)) {
-            gameExists =
-                DocumentFile.fromSingleUri(
-                    CitraApplication.appContext,
-                    pathUri
-                )?.exists() == true
-        } else {
-            val nativePath = NativeLibrary.getNativePath(pathUri)
-            gameExists = NativeLibrary.nativeFileExists(nativePath)
+        val owner = view.findViewTreeLifecycleOwner() ?: activity
+        pendingCheck = owner.lifecycleScope.launch {
+            val available = withContext(Dispatchers.IO) { gameExists(path) }
+            // The card may have been recycled while a document provider was responding.
+            if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                !view.isAttachedToWindow || holder.bindingAdapterPosition == RecyclerView.NO_POSITION ||
+                holder.game !== game || game.path != path
+            ) return@launch
+            if (available) {
+                action(holder)
+            } else {
+                Log.error("[GameAdapter] ROM file no longer accessible")
+                Toast.makeText(view.context, R.string.loader_error_file_not_found, Toast.LENGTH_LONG).show()
+                ViewModelProvider(activity)[GamesViewModel::class.java].reloadGames(true)
+            }
         }
-        return if (!gameExists) {
-            Log.error("[GameAdapter] ROM file does not exist: $path")
-            Toast.makeText(
-                CitraApplication.appContext,
-                R.string.loader_error_file_not_found,
-                Toast.LENGTH_LONG
-            ).show()
+    }
 
-            ViewModelProvider(activity)[GamesViewModel::class.java].reloadGames(true)
+    private fun gameExists(path: String): Boolean {
+        val pathUri = path.toUri()
+        return try {
+            when {
+                FileUtil.isNativePath(path) -> java.io.File(path).isFile
+                pathUri.scheme == "file" -> pathUri.path?.let { java.io.File(it).isFile } == true
+                pathUri.scheme == "content" -> {
+                    DocumentFile.fromSingleUri(CitraApplication.appContext, pathUri)?.exists() == true ||
+                        (!BuildUtil.isGooglePlayBuild &&
+                            NativeLibrary.nativeFileExists(NativeLibrary.getNativePath(pathUri)))
+                }
+                else -> path.isNotBlank() // Leave virtual launch paths to the loader.
+            }
+        } catch (_: SecurityException) {
             false
-        } else {
-            true
         }
     }
 
@@ -338,7 +340,7 @@ class GameAdapter(
             }
         }
 
-        popup.setOnMenuItemClickListener { menuItem ->
+        popup.menu.showMaterial(view.context, view.context.getString(R.string.gp_game_folders)) { menuItem ->
             val intent = Intent(Intent.ACTION_VIEW)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -385,7 +387,6 @@ class GameAdapter(
             } ?: false
         }
 
-        popup.show()
     }
 
     private fun showUninstallContextMenu(
@@ -412,7 +413,7 @@ class GameAdapter(
         val dlcTitleId = titleId or 0x8C00000000L
         val updateTitleId = titleId or 0xE00000000L
 
-        popup.setOnMenuItemClickListener { menuItem ->
+        popup.menu.showMaterial(view.context, view.context.getString(R.string.uninstall_cia)) { menuItem ->
             val uninstallAction: () -> Unit = {
                 val removed = CiaQueue.exclusive {
                     when (menuItem.itemId) {
@@ -456,7 +457,6 @@ class GameAdapter(
             }
         }
 
-        popup.show()
     }
 
     private fun translateRegions(regionsString: String): String {
@@ -555,10 +555,12 @@ class GameAdapter(
 
         bottomSheetView.findViewById<MaterialButton>(R.id.about_game_play).setOnClickListener {
             bottomSheetDialog.dismiss()
-            val action = HomeNavigationDirections.actionGlobalEmulationActivity(holder.game)
+            val action = HomeNavigationDirections.actionGlobalEmulationActivity(game)
             view.findNavController().navigate(action)
         }
 
+        var statePicker: androidx.appcompat.app.AlertDialog? = null
+        bottomSheetDialog.setOnDismissListener { statePicker?.dismiss() }
         val loadStateButton = bottomSheetView.findViewById<MaterialButton>(R.id.load_state)
         loadStateButton.setOnClickListener {
             loadStateButton.isEnabled = false
@@ -571,32 +573,21 @@ class GameAdapter(
                     loadStateButton.isEnabled = true
                 }
                 if (!bottomSheetDialog.isShowing || !view.isAttachedToWindow) return@launch
-                val savestates = all.filter { it.isReadable }.sortedBy { it.slot }
-                if (savestates.isEmpty()) {
-                    val message = if (all.any { it.buildMismatch }) {
-                        R.string.core_error_savestate_build_mismatch
-                    } else R.string.no_savestates
-                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                if (all.isEmpty()) {
+                    Toast.makeText(context, R.string.no_savestates, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
-                val labels = savestates.map { it.label(context) }.toTypedArray()
-
-                MaterialAlertDialogBuilder(context)
-                    .setTitle(R.string.emulation_load_state)
-                    .setItems(labels) { _, which ->
-                        val chosen = savestates[which]
-                        preferences.edit()
-                            .putLong(game.keyLastPlayedTime, System.currentTimeMillis())
-                            .apply()
-                        bottomSheetDialog.dismiss()
-                        val action = HomeNavigationDirections.actionGlobalEmulationActivity(
-                            game,
-                            chosen.slot
-                        )
-                        view.findNavController().navigate(action)
-                    }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
+                statePicker = StateCards.show(
+                    context, game.titleId, all, loadOnly = true, onDismiss = { statePicker = null }
+                ) { _, request, _ ->
+                    if (!bottomSheetDialog.isShowing || !view.isAttachedToWindow) return@show
+                    preferences.edit()
+                        .putLong(game.keyLastPlayedTime, System.currentTimeMillis())
+                        .apply()
+                    bottomSheetDialog.dismiss()
+                    val action = HomeNavigationDirections.actionGlobalEmulationActivity(game, request)
+                    view.findNavController().navigate(action)
+                }
             }
         }
 

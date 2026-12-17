@@ -17,21 +17,108 @@
 #include "video_core/heuristics/secondary_output_policy.h"
 #include "video_core/heuristics/scale_policy.h"
 #include "video_core/heuristics/subpixel_cull_policy.h"
+#include "video_core/heuristics/texture_sampling.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
+#include "video_core/renderer_vulkan/vk_compiler_worker_policy.h"
 #include "video_core/renderer_vulkan/vk_depth_first_policy.h"
+#include "video_core/renderer_vulkan/vk_image_reuse_policy.h"
+#include "video_core/renderer_vulkan/vk_output_policy.h"
 #include "video_core/renderer_vulkan/vk_in_place_policy.h"
 #include "video_core/renderer_vulkan/vk_render_pass_policy.h"
 #include "video_core/renderer_vulkan/vk_resource_pool_policy.h"
 #include "video_core/renderer_vulkan/vk_stand_in_config.h"
+#include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
+#include "video_core/shader/generator/spv_fs_interface.h"
 #include "video_core/shader/generator/shader_gen.h"
 #include "video_core/shader/generator/spv_vs_shader_gen.h"
 
 namespace {
+
+TEST_CASE("Vulkan image prefetch accounts for fragmented large targets",
+          "[video_core][image_reuse]") {
+    using namespace Vulkan::ImagePoolPolicy;
+    struct Block {
+        Size used;
+        Size miss_size{};
+        Size miss_alignment{};
+    };
+    constexpr Size target = 25720 * 1024;
+    Block blocks[] = {{44 * MiB}, {44 * MiB}, {32 * MiB, target, 4096}, {32 * MiB}};
+    const auto needs = [&](Size size, bool compact = false) {
+        Size available = 0;
+        for (const auto& block : blocks) {
+            available += BlockBytes - block.used;
+        }
+        return Vulkan::ImageReusePolicy::NeedsBlock(blocks, available, size, 4096, compact);
+    };
+    // One plausible slot despite 104 MiB free. Avoid an extra speculative block.
+    CHECK_FALSE(needs(target));
+    CHECK_FALSE(needs(target, true));
+    CHECK_FALSE(needs(4 * MiB));
+    blocks[3].used = 44 * MiB;
+    CHECK(needs(target));
+    CHECK(needs(target, true));
+    blocks[2] = {32 * MiB};
+    blocks[3] = {32 * MiB};
+    CHECK_FALSE(needs(target));
+    blocks[2] = {44 * MiB};
+    blocks[3] = {0};
+    CHECK_FALSE(needs(target));
+}
+
+TEST_CASE("Vulkan empty image blocks bridge only known fragmentation", "[video_core][image_reuse]") {
+    using Policy = Vulkan::ImageReusePolicy;
+    using namespace Vulkan::ImagePoolPolicy;
+    // A known failed fit is conclusive only for an equal or more demanding request.
+    CHECK(Policy::CannotFit(8 * MiB, 0, 0, 10 * MiB, 4096));
+    CHECK_FALSE(Policy::CannotFit(10 * MiB, 0, 0, 10 * MiB, 4096));
+    CHECK(Policy::CannotFit(32 * MiB, 10 * MiB, 4096, 10 * MiB, 4096));
+    CHECK(Policy::CannotFit(32 * MiB, 10 * MiB, 4096, 11 * MiB, 16384));
+    CHECK_FALSE(Policy::CannotFit(32 * MiB, 10 * MiB, 4096, 9 * MiB, 4096));
+    CHECK_FALSE(Policy::CannotFit(32 * MiB, 10 * MiB, 16384, 10 * MiB, 4096));
+    CHECK_FALSE(Policy::CannotFit(32 * MiB, 0, 0, 10 * MiB, 4096));
+
+    Policy policy;
+    const Time start = Clock::now();
+    CHECK_FALSE(policy.Release(start, 1, false).defer);
+    policy.Defer(start);
+    const auto burst = policy.Release(start + std::chrono::milliseconds{2340}, 1, false);
+    CHECK(burst.defer);
+    CHECK(burst.until == start + Policy::Thresholds::BURST);
+    CHECK_FALSE(policy.Release(burst.until, 1, false).defer);
+    CHECK_FALSE(policy.Release(start, 2, false).defer);
+    CHECK_FALSE(policy.Release(start, 1, true).defer);
+    policy.Reset();
+    CHECK_FALSE(policy.Release(start, 1, false).defer);
+}
+
+TEST_CASE("Vulkan background compiler pools respect the Android low RAM boundary",
+          "[video_core][compiler_workers]") {
+    using Policy = Vulkan::CompilerWorkerPolicy;
+    for (const long page_size : {4096L, 16384L, 65536L}) {
+        const long pages = static_cast<long>((4ULL << 30) / page_size);
+        CHECK(Policy::Resolve(8, pages, page_size).workers_per_pool == 2);
+        CHECK(Policy::Resolve(8, pages, page_size).limited);
+        CHECK(Policy::Resolve(6, pages - 1, page_size).workers_per_pool == 2);
+        CHECK(Policy::Resolve(8, pages + 1, page_size).workers_per_pool == 4);
+        CHECK_FALSE(Policy::Resolve(8, pages + 1, page_size).limited);
+    }
+
+    for (const unsigned cores : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 12U}) {
+        const auto normal = std::max(cores, 2U) / 2;
+        CHECK(Policy::Resolve(cores, 0, 0).workers_per_pool == normal);
+        CHECK(Policy::Resolve(cores, -1, 4096).workers_per_pool == normal);
+        CHECK(Policy::Resolve(cores, 1048576, -1).workers_per_pool == normal);
+        const auto low = Policy::Resolve(cores, 524288, 4096);
+        CHECK(low.workers_per_pool == std::min(normal, 2U));
+        CHECK(low.limited == (normal > 2));
+    }
+}
 
 TEST_CASE("Vulkan resource reuse checks refreshed progress and wraps safely", "[video_core]") {
     using Policy = Vulkan::ResourcePoolPolicy;
@@ -83,6 +170,62 @@ TEST_CASE("Vulkan descriptor allocation bounds retries and stops on faults", "[v
     });
     CHECK_FALSE(failed);
     CHECK(attempts == 1);
+}
+
+TEST_CASE("Android output ignores transient reductions but preserves detail", "[video_core]") {
+    using Policy = Vulkan::OutputPolicy;
+    using Mode = Policy::Mode;
+    Policy policy;
+    const auto resize = [&](unsigned from, unsigned to, bool changed = false) {
+        return policy.Recreate(from, to, changed, Mode::Fifo, Mode::Fifo);
+    };
+    CHECK_FALSE(resize(0, 1024));
+    CHECK_FALSE(resize(0, 1024));
+    CHECK_FALSE(resize(0, 0));
+    CHECK_FALSE(resize(0, 1024));
+    policy.Reset();
+    CHECK_FALSE(resize(3000, 2000));
+    CHECK_FALSE(resize(3000, 2000));
+    CHECK(resize(3000, 2000));
+    policy.Reset();
+    CHECK_FALSE(resize(1000, 1020));
+    CHECK_FALSE(resize(1020, 1000));
+    CHECK(resize(1000, 1021));
+    CHECK(resize(1000, 0));
+    CHECK(resize(0, 1024, true));
+    CHECK_FALSE(resize(1024, 1024, true));
+    CHECK(resize(0, 0, true));
+    CHECK(resize(1024, 0, true));
+}
+
+TEST_CASE("Vulkan turbo follows supported modes after sustained changes", "[video_core]") {
+    using Policy = Vulkan::OutputPolicy;
+    using Mode = Policy::Mode;
+    CHECK(Policy::Preferred(true, 100, false, true, true) == Mode::Fifo);
+    CHECK(Policy::Preferred(true, 50, false, false, true) == Mode::Fifo);
+    CHECK(Policy::Preferred(true, 200, false, true, true) == Mode::Mailbox);
+    CHECK(Policy::Preferred(true, 0, false, true, false) == Mode::Immediate);
+    CHECK(Policy::Preferred(true, 100, true, false, true) == Mode::Mailbox);
+    CHECK(Policy::Preferred(false, 100, false, true, true) == Mode::Immediate);
+    CHECK(Policy::Preferred(false, 100, false, false, true) == Mode::Mailbox);
+    CHECK(Policy::Preferred(false, 0, false, false, false) == Mode::Fifo);
+    Policy policy;
+    const auto change = [&](Mode from, Mode to) {
+        return policy.Recreate(0, 0, false, from, to);
+    };
+    CHECK_FALSE(change(Mode::Fifo, Mode::Immediate));
+    CHECK_FALSE(change(Mode::Fifo, Mode::Fifo));
+    CHECK_FALSE(change(Mode::Fifo, Mode::Mailbox));
+    policy.Reset();
+    for (unsigned i = 1; i < Policy::Thresholds::MODE_FRAMES; ++i) {
+        CHECK_FALSE(change(Mode::Fifo, Mode::Mailbox));
+    }
+    CHECK(change(Mode::Fifo, Mode::Mailbox));
+    policy.Reset();
+    for (unsigned i = 1; i < Policy::Thresholds::MODE_FRAMES; ++i) {
+        CHECK_FALSE(change(Mode::Mailbox, Mode::Fifo));
+    }
+    CHECK(change(Mode::Mailbox, Mode::Fifo));
 }
 
 TEST_CASE("Dynamic lower display keeps its output independent of cache scale", "[video_core]") {
@@ -463,6 +606,98 @@ TEST_CASE("ScalePolicy per-screen target attribution, scissor inheritance, and e
     CHECK(policy.ScaleOf(refreshed, top_scale, bottom_scale) == top_scale);
 }
 
+TEST_CASE("Nested lower viewports retain the current image across menu changes", "[video_core]") {
+    using Policy = VideoCore::ScalePolicy;
+    using Rect = Common::Rectangle<s32>;
+    using Range = Policy::SurfaceInterval;
+    using Scale = Common::ResolutionScale;
+    constexpr PAddr addr = 0x18000000;
+    constexpr Rect full{0, 320, 240, 0};
+    constexpr Rect menu{0, 240, 240, 80};
+    constexpr Rect partial{0, 360, 240, 160};
+    const Range rows{addr, addr + 320 * 240 * 4};
+    const Range inner{addr + 80 * 240 * 4, addr + 240 * 240 * 4};
+    const Range overlap{addr + 160 * 240 * 4, addr + 360 * 240 * 4};
+    const Scale top = Scale::FromSteps(20);
+    const Scale bottom = Scale::FromSteps(16);
+    Policy policy;
+    auto draw = [&](Rect area, Range span, u32 format = 0) -> Policy::TargetUse& {
+        return policy.NoteTargetUse(addr, 240, 400, format, area, area, [&] { return span; });
+    };
+    auto present = [&] {
+        policy.NoteCopiedOut(rows, 1);
+        policy.TickFrame(nullptr, top, bottom);
+    };
+    for (int i = 0; i < 3; ++i) {
+        draw(full, rows);
+        present();
+    }
+    SECTION("A new and an expired menu each inherit only the current lower parent") {
+        for (int i = 0; i < 2; ++i) {
+            CHECK(policy.ScaleOf(draw(full, rows), top, bottom) == bottom);
+            auto& popup = draw(menu, inner);
+            CHECK(policy.ScaleOf(popup, top, bottom) == bottom);
+            CHECK(policy.ScaleOf(popup, bottom, top) == top);
+            CHECK(policy.ScaleOf(popup, top, top) == top);
+            CHECK_FALSE(popup.mixed_scale);
+            CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == bottom);
+            CHECK(policy.ScaleOf(draw(full, rows), top, bottom) == bottom);
+            present();
+            for (u64 j = 0; j <= Policy::Thresholds::TARGET_USE_MARK_FRAMES; ++j) {
+                draw(full, rows);
+                present();
+            }
+        }
+    }
+    SECTION("Uncontained overlap keeps its own scale but needs the other image's contents") {
+        draw(full, rows);
+        auto& layer = draw(partial, overlap);
+        CHECK(policy.ScaleOf(layer, top, bottom) == top);
+        CHECK(layer.mixed_scale);
+        CHECK(draw(full, rows).mixed_scale);
+        CHECK(draw(full, rows).mixed_scale);
+    }
+    SECTION("An upper mark is never replaced by a provisional lower attribution") {
+        draw(full, rows);
+        auto& layer = draw(menu, inner);
+        layer.marked[0] = layer.used;
+        CHECK(policy.ScaleOf(layer, top, bottom) == top);
+        draw(full, rows);
+        CHECK(draw(menu, inner).mixed_scale);
+    }
+    SECTION("Other formats, completed transfers and prior frames cannot lend a scale") {
+        draw(full, rows);
+        CHECK(policy.ScaleOf(draw(menu, inner, 1), top, bottom) == top);
+        policy.TickFrame(nullptr, top, bottom);
+        CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == top);
+        policy.Reset();
+        CHECK_FALSE(draw(menu, inner).mixed_scale);
+        CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == top);
+    }
+    SECTION("A display transfer ends inheritance in the same frame") {
+        draw(full, rows);
+        policy.NoteCopiedOut(rows, 1);
+        CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == top);
+    }
+    SECTION("Eviction cannot retain a parent reference") {
+        draw(full, rows);
+        for (u32 i = 0; i < Policy::Thresholds::MOST_TARGET_USES + 2; ++i) {
+            policy.TickFrame(nullptr, top, bottom);
+            draw(menu, inner, i + 1);
+        }
+        CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == top);
+    }
+    SECTION("Only lower transfers sourced at a different upper scale need a snapshot") {
+        CHECK(Policy::SnapshotLower(1, top, top, bottom));
+        CHECK(Policy::SnapshotLower(1, bottom, bottom, top));
+        CHECK_FALSE(Policy::SnapshotLower(1, bottom, top, bottom));
+        CHECK_FALSE(Policy::SnapshotLower(1, top, top, top));
+        CHECK_FALSE(Policy::SnapshotLower(1, Scale{}, top, bottom));
+        CHECK_FALSE(Policy::SnapshotLower(0, top, top, bottom));
+        CHECK_FALSE(Policy::SnapshotLower(-1, top, top, bottom));
+    }
+}
+
 TEST_CASE("ScalePolicy matches display transfers with leading padded rows", "[video_core]") {
     using namespace VideoCore;
     ScalePolicy policy;
@@ -503,6 +738,28 @@ TEST_CASE("ScalePolicy matches display transfers with leading padded rows", "[vi
         CHECK(policy.ScaleOf(use, top_scale, bottom_scale) == top_scale);
         policy.TickFrame(nullptr, top_scale, bottom_scale);
     }
+}
+
+TEST_CASE("Shared depth survives a break while unknown targets follow RF prediction", "[video_core]") {
+    using Policy = Vulkan::DepthStorePolicy;
+    Policy policy;
+    constexpr u32 address = 0x100000;
+    constexpr Vulkan::PassRect full{0, 0, 1200, 2000};
+    constexpr u64 image = 1;
+    u64 pass = 1;
+    for (; pass <= Policy::Thresholds::UNREAD_TO_TRUST; ++pass) {
+        const auto state = policy.BeginPass(image, full, false, pass);
+        policy.EndPass(image, state.pass_index, full, true, "next", pass);
+    }
+    const auto last = policy.BeginPass(image, full, false, pass);
+    REQUIRE(last.may_omit_store);
+    policy.EndPass(image, last.pass_index, full, Policy::PreserveAtBreak(address, address),
+                   "external work", pass);
+    CHECK_FALSE(policy.BeginPass(image, full, true, ++pass).loaded_dropped);
+    CHECK_FALSE(Policy::PreserveAtBreak(address, 0));
+    CHECK_FALSE(Policy::PreserveAtBreak(0, 0));
+    CHECK_FALSE(Policy::PreserveAtBreak(0, address));
+    CHECK_FALSE(Policy::PreserveAtBreak(address, address * 2));
 }
 
 TEST_CASE("DepthStorePolicy unread streak, partial CutOff, miss backoff, and AlwaysStore",
@@ -1459,14 +1716,14 @@ TEST_CASE("HD font packed pages require ordered disjoint Han cells", "[video_cor
     CHECK(p.Pages()[0].cells.back().code == 0x4e21);
     CHECK(p.Ready(1));
 
-    SECTION("A fifth busy page stays in the background until admission is possible") {
+    SECTION("An extra busy page stays in the background until admission is possible") {
         P::Cache cache;
         for (u32 i = 0; i < T::MAX_IMAGES; ++i)
             cache.Save({i + 1, 1});
         constexpr u64 frame = T::RETRY_FRAMES;
         REQUIRE_FALSE(cache.Find({99, 1}, p.Revision(), frame));
-        REQUIRE_FALSE(cache.CanAdmit());
-        REQUIRE(p.Ready(frame, false, !cache.CanAdmit()));
+        REQUIRE_FALSE(cache.CanAdmit({99, 512, 512, 4}));
+        REQUIRE(p.Ready(frame, false, !cache.CanAdmit({99, 512, 512, 4})));
         REQUIRE(p.Background());
         P::Schedule schedule;
         for (u32 i = 1; i < T::BUSY_INTERVAL * 4; ++i)
@@ -1477,8 +1734,8 @@ TEST_CASE("HD font packed pages require ordered disjoint Han cells", "[video_cor
         p.Inspect(ram, hash, &cache);
         CHECK_FALSE(p.Finished());
         REQUIRE_FALSE(cache.Find({99, 1}, p.Revision(), frame + 1));
-        REQUIRE(cache.CanAdmit());
-        CHECK(p.Ready(frame + 1, false, !cache.CanAdmit()));
+        REQUIRE(cache.CanAdmit({99, 512, 512, 4}));
+        CHECK(p.Ready(frame + 1, false, !cache.CanAdmit({99, 512, 512, 4})));
         CHECK_FALSE(p.Background());
         p.Inspect(ram, hash, &cache);
         CHECK(p.Finished());
@@ -1613,6 +1870,172 @@ TEST_CASE("HD font packed pages require ordered disjoint Han cells", "[video_cor
     CHECK_FALSE(P::Eligible(512, 1032));
     CHECK_FALSE(P::Eligible(257, 512));
     CHECK(P::Eligible(256, 512));
+}
+
+TEST_CASE("HD leader cells preserve the number of dots drawn by the game",
+          "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    const P::Cell leader{0x2025, 1, 1, 16, 3};
+    std::array<u8, 20 * 4> mask{};
+    mask[41] = mask[42] = mask[46] = 255;
+    CHECK(P::LeaderGlyph(leader, mask, 20) == 0x2025);
+    mask[51] = 255;
+    CHECK(P::LeaderGlyph(leader, mask, 20) == 0x2026);
+    CHECK(P::LeaderGlyph(leader, mask, 16) == 0);
+    CHECK(P::LeaderGlyph(leader, {}, 20) == 0);
+    mask[55] = 255;
+    CHECK(P::LeaderGlyph(leader, mask, 20) == 0);
+    CHECK(P::LeaderGlyph({0x3002, 1, 1, 16, 3}, mask, 20) == 0x3002);
+}
+
+TEST_CASE("Only slanted exclamation marks need the extra width for lean",
+          "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    std::array<u8, 16 * 16> mask{};
+    const P::Cell ink{0xff01, 4, 2, 8, 13};
+    CHECK(P::ExclamationSlant(ink, mask, 16) == 0);
+    for (u32 i = 0; i < 10; ++i)
+        mask[(2 + i) * 16 + 11 - i / 2] = 255;
+    CHECK(P::ExclamationSlant(ink, mask, 16) == 0);
+    mask[13 * 16 + 4] = mask[14 * 16 + 5] = 255;
+    CHECK(P::ExclamationSlant(ink, mask, 16) == 1);
+    CHECK(P::ExclamationSlant({0xff1f, 4, 2, 8, 13}, mask, 16) == 0);
+    CHECK(P::ExclamationSlant(ink, mask, 11) == 0);
+    CHECK(P::ExclamationSlant(ink, {}, 16) == 0);
+    // Mirror horizontally, keeping the original rows.
+    for (u32 y = 0; y < 16; ++y)
+        std::reverse(mask.begin() + y * 16, mask.begin() + y * 16 + 16);
+    CHECK(P::ExclamationSlant({'!', 4, 2, 8, 13}, mask, 16) == -1);
+    mask.fill(255);
+    CHECK(P::ExclamationSlant(ink, mask, 16) == 0);
+    CHECK(P::ExclamationSlant({0xff01, 0, 0, 3, 14}, mask, 16) == 0);
+}
+
+TEST_CASE("Shared punctuation sharpens boundaries without losing faint ink",
+          "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    CHECK(P::ContourAlpha(0) == 0);
+    CHECK(P::ContourAlpha(255) == 255);
+    CHECK(P::ContourAlpha(72) < 72);
+    CHECK(P::ContourAlpha(150) > 150);
+    for (u32 i = 1; i <= 255; ++i) {
+        const auto a = static_cast<u8>(i);
+        CHECK(P::ContourAlpha(a) > 0);
+        CHECK(P::ContourAlpha(a) >= P::ContourAlpha(static_cast<u8>(i - 1)));
+    }
+}
+
+TEST_CASE("HD font verifies independent kana and Latin pages before fitting mixed scripts",
+          "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    using T = P::Thresholds;
+    std::vector<u8> data(32);
+    const auto put = [&](u32 code, u32 index, u32 w = 16) {
+        const u32 x = (index % 32) * 16, y = (index / 32) * 17;
+        const auto p = data.size();
+        data.resize(p + T::RECORD);
+        data[p] = static_cast<u8>(code);
+        data[p + 1] = static_cast<u8>(code >> 8);
+        data[p + 4] = 2;
+        data[p + 5] = static_cast<u8>(x);
+        data[p + 6] = static_cast<u8>((y << 4) | (x >> 8));
+        data[p + 7] = static_cast<u8>(y >> 4);
+        data[p + 9] = static_cast<u8>(w);
+        data[p + 10] = 16;
+        data[p + 11] = 1;
+        data[4] = static_cast<u8>(data.size() - 32);
+        data[5] = static_cast<u8>((data.size() - 32) >> 8);
+    };
+    put(' ', 0);
+    put('!', 1, 4);
+    put('0', 2, 9);
+    put('A', 3);
+    put('z', 4, 8);
+    P p;
+    SECTION("Punctuation and kana can be separated from Han by an unused page") {
+        put(0x3002, 5);
+        for (u32 i = 0; i < T::SAMPLES; ++i)
+            put(0x3041 + i, i + 6);
+        put(0x3099, 38); // Combining voicing mark.
+        put(0x30ab, 39);
+        put(0x4e00, 40);
+        put(0xe000, 5); // An icon aliases the full stop.
+        put(0xff01, 41);
+        put(0xff11, 42);
+        put(0xff2a, 43);
+        put(0xff71, 44, 8);
+        p.Inspect(data, nullptr);
+        REQUIRE(p.Pages().size() == 1);
+        const auto& sheet = p.Pages().front();
+        REQUIRE(sheet.cells.size() == 1);
+        REQUIRE(sheet.Samples().size() >= T::SAMPLES);
+        CHECK(sheet.Samples().front().code == 0x3041);
+        CHECK(sheet.Samples().back().code == 0x30ab);
+        CHECK(sheet.marks.size() == T::SAMPLES + 9);
+        CHECK(sheet.marks.front().w == 4);
+        CHECK(sheet.marks.back().code == 0xff71);
+        CHECK((P::Key{1, 512, 512, 4}.Matches(sheet)));
+        CHECK_FALSE((P::Key{2, 256, 512, 4}.Matches(sheet)));
+        p.Reset();
+        CHECK(p.Pages().empty());
+    }
+    SECTION("Only exact punctuation aliases keep one source contour") {
+        put('|', 6); // The alias may also precede its fitted punctuation.
+        put(0x3001, 6);
+        put(0x3002, 6);
+        for (u32 i = 0; i < T::SAMPLES; ++i)
+            put(0x3041 + i, i + 10);
+        put(0xff0c, 7);
+        put(0xff5c, 7);
+        p.Inspect(data, nullptr);
+        REQUIRE(p.Pages().size() == 1);
+        const auto& sheet = p.Pages().front();
+        CHECK(sheet.Samples().size() == T::SAMPLES);
+        CHECK(sheet.marks.size() == T::SAMPLES + 4);
+        REQUIRE(sheet.contours.size() == 2);
+        CHECK((sheet.contours[0] == P::Cell{0, 96, 0, 16, 16}));
+        CHECK((sheet.contours[1] == P::Cell{0, 112, 0, 16, 16}));
+    }
+    SECTION("Partial overlaps, icons and text veto shared contours in either order") {
+        put('|', 5);
+        put(0x3001, 5);
+        put(0x3002, 5, 15);
+        put(0x300c, 6);
+        put(0x300d, 6);
+        for (u32 i = 0; i < T::SAMPLES; ++i)
+            put(0x3041 + i, i + 10);
+        put(0xe000, 6);
+        put(0xe001, 7);
+        put(0xff0c, 7);
+        put(0xff0e, 3);
+        put(0xff1a, 8);
+        put(0xff1b, 8);
+        put(0xff5c, 7);
+        put(0xffff, 8); // A missing-glyph sentinel can follow an exact pair.
+        p.Inspect(data, nullptr);
+        REQUIRE(p.Pages().size() == 1);
+        CHECK(p.Pages().front().contours.empty());
+        CHECK(p.Pages().front().marks.size() == T::SAMPLES + 3);
+    }
+    SECTION("Latin letters qualify without Han, aliases do not count as evidence") {
+        for (u32 i = 0; i < T::SAMPLES - 3; ++i)
+            put(0xff21 + i + (i >= 26 ? 6 : 0), i + 5);
+        p.Inspect(data, nullptr);
+        REQUIRE(p.Pages().size() == 1);
+        CHECK(p.Pages().front().cells.empty());
+        CHECK(p.Pages().front().Samples().size() == T::SAMPLES);
+        CHECK(p.Pages().front().Samples().front().w == 9);
+        put(0xe000, 15);
+        p.Reset();
+        p.Inspect(data, nullptr);
+        CHECK(p.Pages().empty());
+    }
+    SECTION("Icons, spaces, combining marks and sparse tables alone cannot qualify") {
+        for (u32 i = 0; i < T::SAMPLES; ++i)
+            put(0xe000 + i, 5 + i);
+        p.Inspect(data, nullptr);
+        CHECK(p.Pages().empty());
+    }
 }
 
 TEST_CASE("HD font metadata supports nonzero first pages and wide sheets", "[video_core][font_atlas]") {
@@ -1800,7 +2223,36 @@ TEST_CASE("HD font scans make progress after normal waits and during busy compos
     CHECK(schedule.Due(true, false));
 }
 
-TEST_CASE("HD font five-page draws stabilize and admit a new scene", "[video_core][font_atlas]") {
+TEST_CASE("HD font keeps five small sheets within the four large sheet budget",
+          "[video_core][font_atlas]") {
+    using P = VideoCore::FontAtlasPolicy;
+    P::Cache cache;
+    for (u32 i = 0; i < 5; ++i) {
+        P::Key key{i, 512, 512, 4};
+        REQUIRE(cache.CanAdmit(key));
+        cache.Save(key);
+    }
+    CHECK_FALSE(cache.CanAdmit({6, 512, 512, 4}));
+    cache.Reset();
+    for (u32 i = 0; i < 4; ++i) {
+        P::Key key{i, 1024, 1024, 4};
+        REQUIRE(cache.CanAdmit(key));
+        cache.Save(key);
+    }
+    const P::Key small{6, 512, 512, 4};
+    CHECK_FALSE(cache.CanAdmit(small));
+    for (u32 f = 1; f <= P::T::KEEP_FRAMES; ++f)
+        REQUIRE(cache.Find({0, 1024, 1024, 4}, 1, f));
+    REQUIRE(cache.CanAdmit(small));
+    const auto slot = cache.Save(small);
+    CHECK(cache.Resident(slot));
+    CHECK(cache.Find({0, 1024, 1024, 4}, 1));
+    CHECK_FALSE(cache.Find({1, 1024, 1024, 4}, 1));
+    CHECK(cache.Find({2, 1024, 1024, 4}, 1));
+    CHECK(cache.Find({3, 1024, 1024, 4}, 1));
+}
+
+TEST_CASE("HD font over-capacity draws stabilize and admit a new scene", "[video_core][font_atlas]") {
     using P = VideoCore::FontAtlasPolicy;
     for (const u64 interval : {1u, 2u, 4u}) {
         P::Cache cache;
@@ -1808,7 +2260,7 @@ TEST_CASE("HD font five-page draws stabilize and admit a new scene", "[video_cor
         std::optional<P::Key> pending;
         for (u64 frame = 0; frame < 120; ++frame) {
             if (pending) {
-                REQUIRE(cache.CanAdmit());
+                REQUIRE(cache.CanAdmit(*pending));
                 cache.Save(*pending);
                 pending.reset();
             }
@@ -1817,7 +2269,7 @@ TEST_CASE("HD font five-page draws stabilize and admit a new scene", "[video_cor
             for (unsigned i = 0; i <= P::T::MAX_IMAGES; ++i) {
                 // After warm-up the missing page is visited first.
                 const P::Key key{(i + (frame < 20)) % (P::T::MAX_IMAGES + 1), 1};
-                if (!cache.Find(key, 1, frame) && !pending && cache.CanAdmit()) {
+                if (!cache.Find(key, 1, frame) && !pending && cache.CanAdmit(key)) {
                     pending = key;
                     ++jobs;
                 }
@@ -1825,9 +2277,9 @@ TEST_CASE("HD font five-page draws stabilize and admit a new scene", "[video_cor
         }
         CHECK(jobs == P::T::MAX_IMAGES);
         cache.Find({99, 1}, 1, 120);
-        CHECK_FALSE(cache.CanAdmit());
+        CHECK_FALSE(cache.CanAdmit({99, 512, 512, 4}));
         cache.Find({99, 1}, 1, 121);
-        CHECK(cache.CanAdmit());
+        CHECK(cache.CanAdmit({99, 512, 512, 4}));
     }
 }
 
@@ -1962,6 +2414,21 @@ TEST_CASE("HD font standard sheets require valid TGLP and CMAP bounds", "[video_
         CHECK(alternate.Pages().empty());
         write(30, 0);
     }
+    SECTION("Exact sheets also accept isolated digits, Latin and Japanese text") {
+        for (u32 code : {0x30u, 0x61u, 0x3042u, 0x30a2u, 0xff72u, 0xff18u, 0xff3au}) {
+            P sheet;
+            write(map + 8, code | (code << 16));
+            write(map + 12, 2);
+            write(map + 20, (code << 16) | 1);
+            write(map + 24, 16);
+            scan(sheet);
+            REQUIRE(sheet.Pages().size() == 1);
+            REQUIRE(sheet.Pages().front().marks.size() == 1);
+            CHECK(sheet.Pages().front().marks.front().code == code);
+        }
+        write(map + 8, 0x8b668b66);
+        write(map + 20, 0x8b660001);
+    }
     SECTION("Exact sheet hashes allow punctuation without Han, but never an alias") {
         P marks;
         write(map + 8, 0x30023001); // Ideographic comma and full stop.
@@ -1989,6 +2456,131 @@ TEST_CASE("HD font standard sheets require valid TGLP and CMAP bounds", "[video_
     write(80, 0x1000 + 85);
     scan(p);
     CHECK(p.Pages().empty());
+}
+
+TEST_CASE("Bounded sprite modes survive shader keys and both shader generators", "[video_core]") {
+    using namespace Pica::Shader;
+    using Key = Pica::Shader::TextureConfig;
+    using Source = Pica::TexturingRegs::TevStageConfig::Source;
+    using Type = Pica::TexturingRegs::TextureConfig::TextureType;
+    Pica::RegsInternal regs{};
+    regs.lighting.disable.Assign(1);
+    regs.framebuffer.output_merger.alphablend_enable.Assign(1);
+    regs.texturing.main_config.texture0_enable.Assign(1);
+    regs.texturing.texture0.type.Assign(Type::Texture2D);
+    regs.texturing.tev_stage0.color_source1.Assign(Source::Texture0);
+    Profile profile{};
+    profile.is_vulkan = 1;
+    const UserConfig user{};
+    for (const u8 mode : {Key::BoundedSprite, Key::SharpSprite, Key::FilteredSprite}) {
+        FSConfig fs{regs};
+        fs.texture.SetUiHd(mode);
+        REQUIRE(fs.texture.IsBoundedSprite());
+        Vulkan::StandInConfig temporary{};
+        u32 variant = 0;
+        REQUIRE(Vulkan::StandInConfigure(fs, user, Type::Texture2D, 0, temporary, variant));
+        CHECK(temporary.units[0].w == (mode == Key::FilteredSprite ? 3 : 2));
+        CHECK_FALSE(fs.texture.ReconstructGlyph());
+        CHECK_FALSE(fs.texture.ReconstructUiContour());
+        const auto glsl = Generator::GLSL::GenerateFragmentShader(fs, user, profile);
+        CHECK(glsl.find("tex_size[1].zw") != std::string::npos);
+        CHECK((glsl.find("tex_size[2].xy") != std::string::npos) == (mode == Key::FilteredSprite));
+        CHECK((glsl.find("fwidth(p)") != std::string::npos) == (mode == Key::SharpSprite));
+        const auto spv = Generator::SPIRV::GenerateFragmentShader(fs, profile, false);
+        REQUIRE_FALSE(spv.empty());
+        CHECK(spv.front() == 0x07230203);
+        if (const char* dir = std::getenv("AZAHAR_DUMP_TEST_SPV"); dir && *dir) {
+            const auto name = std::string(dir) + "/sprite_" + std::to_string(mode);
+            std::ofstream(name + ".frag") << glsl;
+            std::ofstream(name + ".spv", std::ios::binary)
+                .write(reinterpret_cast<const char*>(spv.data()), spv.size() * sizeof(u32));
+        }
+    }
+}
+
+TEST_CASE("Deferred texture regions respect the effective sampler", "[video_core]") {
+    using namespace VideoCore::Sampling;
+    CHECK(FetchRadius(false, false, true, false, false) == 0);
+    CHECK(FetchRadius(true, false, true, false, false) == 1);
+    CHECK(FetchRadius(true, true, true, false, false) < 0);
+    CHECK(FetchRadius(true, true, false, false, false) == 1);
+    CHECK(FetchRadius(false, false, false, true, false) < 0);
+    CHECK(FetchRadius(false, true, false, false, true) < 0);
+    for (const u32 scale : {1u, 5u}) {
+        const u32 size = 256 * scale;
+        const auto axis = [=](float x, Config::WrapMode wrap) {
+            return SampledAxis(x, x, static_cast<float>(scale), size, 0, wrap);
+        };
+        const auto first = axis(0, Config::ClampToEdge);
+        CHECK(first.begin == 0);
+        CHECK(first.end == 1);
+        const auto last = axis(256, Config::ClampToEdge);
+        CHECK(last.begin == size - 1);
+        CHECK(last.end == size);
+        const auto middle = axis(100, Config::ClampToEdge);
+        CHECK(middle.begin == 100 * scale);
+        CHECK(middle.end == middle.begin + 1);
+        for (auto wrap : {Config::Repeat, Config::MirroredRepeat, Config::Repeat2}) {
+            const auto seam = axis(256, wrap);
+            CHECK(seam.begin == 0);
+            CHECK(seam.end == size);
+            CHECK(axis(120, wrap).begin == 120 * scale);
+        }
+        const auto normal = SampledAxis(10, 20, float(scale), size, 1, Config::ClampToEdge);
+        CHECK(normal.begin == 10 * scale - 1);
+        CHECK(normal.end == 20 * scale + 1);
+    }
+}
+
+TEST_CASE("One accelerated draw must stay on a single stream lap", "[video_core]") {
+    using P = Vulkan::ResourcePoolPolicy;
+    const auto bytes = P::DrawBytes(6000, 768, true, 0, 256, 64);
+    CHECK(bytes == 8000);
+    CHECK(P::FitDraw(8192, 1024, bytes) == P::DrawFit::Wrap);
+    CHECK(P::FitDraw(8192, 192, bytes) == P::DrawFit::Fits);
+    CHECK(P::FitDraw(8192, 193, bytes) == P::DrawFit::Wrap);
+    CHECK(P::FitDraw(4096, 0, bytes) == P::DrawFit::TooLarge);
+    CHECK(P::DrawBytes(6000, 192, false, 1, 256, 64) ==
+          P::DrawBytes(6000, 192, false, 0, 256, 64) + 384);
+}
+
+TEST_CASE("Pass timestamps are necessary for automatic depth trials", "[video_core]") {
+    CHECK_FALSE(Vulkan::DepthFirstPolicy::EnabledByDefault(0));
+    CHECK_FALSE(Vulkan::DepthFirstPolicy::EnabledByDefault(20));
+    CHECK(Vulkan::DepthFirstPolicy::EnabledByDefault(21));
+    CHECK(Vulkan::DepthFirstPolicy::EnabledByDefault(50));
+}
+
+TEST_CASE("Texture overrides and sprite sampling have separate scopes", "[video_core]") {
+    using namespace VideoCore::Sampling;
+    CHECK(Resolve(Config::Nearest, Mode::Linear) == Config::Linear);
+    CHECK(Resolve(Config::Linear, Mode::NearestNeighbor) == Config::Nearest);
+    for (auto mode : {Mode::GameControlled, Mode::Smart, Mode::SharpBilinear}) {
+        CHECK(Resolve(Config::Nearest, mode) == Config::Nearest);
+        CHECK(Resolve(Config::Linear, mode) == Config::Linear);
+    }
+}
+
+TEST_CASE("Atlas bounds require two triangles mapping one rectangle", "[video_core]") {
+    using namespace VideoCore::Sampling;
+    const Vertex a{0, 0, 0, 1, 8, 0}, b{1, 0, 0, 1, 8, 32};
+    const Vertex c{0, 1, 0, 1, 24, 0}, d{1, 1, 0, 1, 24, 32};
+    std::array<Vertex, 6> quad{a, b, c, d};
+    CHECK(IsSprite(quad, 4, false, 8, 0, 24, 32));
+    CHECK_FALSE(IsSprite(quad, 4, true, 8, 0, 24, 32));
+    CHECK(IsSprite({a, b, d, c}, 4, true, 8, 0, 24, 32));
+    CHECK(IsSprite({a, c, b, b, c, d}, 6, false, 8, 0, 24, 32));
+    CHECK_FALSE(IsSprite({a, b, c, a, b, d}, 6, false, 8, 0, 24, 32));
+    CHECK_FALSE(IsSprite({a, b, c, a, a, d}, 6, false, 8, 0, 24, 32));
+    CHECK_FALSE(IsSprite(quad, 4, false, 8.5f, 0, 24, 32));
+    quad[3].w = 2;
+    CHECK_FALSE(IsSprite(quad, 4, false, 8, 0, 24, 32));
+    quad[3] = d;
+    quad[3].x = 2;
+    CHECK_FALSE(IsSprite(quad, 4, false, 8, 0, 24, 32));
+    quad[3] = d;
+    std::swap(quad[1].u, quad[3].u);
+    CHECK_FALSE(IsSprite(quad, 4, false, 8, 0, 24, 32));
 }
 
 } // namespace

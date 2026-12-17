@@ -87,6 +87,12 @@ struct PassRect {
  */
 class DepthStorePolicy {
 public:
+    // Preserve a known shared target even when the next viewport might only
+    // overwrite part of it. Unknown targets follow the usual read history.
+    static constexpr bool PreserveAtBreak(u32 previous, u32 upcoming) {
+        return previous != 0 && previous == upcoming;
+    }
+
     struct Thresholds {
         /// Consecutive unread passes over an area before omitting depth store (~1 s of frames).
         static constexpr u8 UNREAD_TO_TRUST = 60;

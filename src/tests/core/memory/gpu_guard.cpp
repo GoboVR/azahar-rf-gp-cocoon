@@ -288,7 +288,7 @@ TEST_CASE("Memory::WriteCounts and LateWrites standalone behavior",
     late.Post(p, std::vector<u8>(64, 0x7E), ticket);
     late.AdvanceVBlank();
     int written_cb = 0;
-    late.Apply([&](PAddr a) { return a == p ? buf.data() : nullptr; },
+    late.Apply(guard_mutex, [&](PAddr a) { return a == p ? buf.data() : nullptr; },
                [&](PAddr, u32) { refreshes++; }, [&](PAddr, u32) { written_cb++; });
     CHECK(written_cb == 1);
     CHECK(buf[0] == 0x7E);
@@ -308,7 +308,7 @@ TEST_CASE("Memory::WriteCounts and LateWrites standalone behavior",
     ticket = late.ExemptReads(p, 128, guard_mutex, [](PAddr, u32) {});
     const auto deliver = [&] {
         late.AdvanceVBlank();
-        late.Apply([&](PAddr) { return buf.data(); }, [](PAddr, u32) {},
+        late.Apply(guard_mutex, [&](PAddr) { return buf.data(); }, [](PAddr, u32) {},
                    [&](PAddr, u32) { ++written_cb; });
     };
     deliver();
@@ -316,6 +316,8 @@ TEST_CASE("Memory::WriteCounts and LateWrites standalone behavior",
     CHECK(written_cb == 1);
     late.Post(p, {4}, ticket);
     late.Revoke(ticket);
+    deliver();
+    CHECK(ticket.use_count() == 1);
     auto fresh = late.ExemptReads(p, 128, guard_mutex, [](PAddr, u32) {});
     late.Post(p, {5}, ticket);
     deliver();

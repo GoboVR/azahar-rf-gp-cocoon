@@ -116,16 +116,10 @@ public:
     /// that end the pass that is open (a texture to bring up, a copy to make), a draw into the
     /// same target is what follows, and the pass that takes it loads what this one leaves.
     /// Over when the draw has begun or given up (SetClearDeferral(false)).
-    /// depth_addr: the guest address of the depth buffer the draw's target has, 0 for none;
-    /// overwrites_depth: the draw replaces all of it where it goes. What the draw needs first
-    /// also ends a pass that was put aside (SuspendedPass), and that one may be for another
-    /// colour target with the same depth buffer, or the very pass the draw comes back to: the
-    /// passes ended like that which had this depth buffer store their depth, see EndRendering.
-    void NoteDrawGetsReady(bool into_same_target, PAddr depth_addr = 0,
-                           bool overwrites_depth = false) noexcept {
+    /// The render area isn't known yet. Keep the depth of either pass at this address.
+    void NoteDrawGetsReady(bool into_same_target, PAddr depth_addr = 0) noexcept {
         draw_goes_on = into_same_target;
         coming_depth_addr = depth_addr;
-        coming_overwrites_depth = overwrites_depth;
     }
     /// What a depth and stencil image holds is read otherwise than by a render pass that
     /// loads it as it begins: a copy, a blit, a conversion, a read back, new images made from it
@@ -248,13 +242,8 @@ private:
     /// See NoteDrawGetsReady, and the same for a pass that is begun anew for a wider area
     bool draw_goes_on{};
     bool pass_goes_on{};
-    /// See NoteDrawGetsReady: the depth buffer of the draw that is getting ready, the one the
-    /// draws of the pass that is open had, and whether what ends a pass right now is something
-    /// that draw needed first (EndRendering)
     PAddr coming_depth_addr{};
-    bool coming_overwrites_depth{};
     PAddr pass_depth_addr{};
-    bool ends_for_coming_draw{};
     /// What ends the pass that is open, where whoever ends it says (for the log of a miss)
     const char* pass_ends_because{};
 

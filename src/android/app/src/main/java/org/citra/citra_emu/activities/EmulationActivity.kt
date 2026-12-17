@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.activities
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.Manifest.permission
 import android.annotation.SuppressLint
 import android.content.Intent
@@ -27,7 +28,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.navigation.NavOptions
 import androidx.navigation.fragment.NavHostFragment
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
 import org.citra.citra_emu.camera.StillImageCameraHelper.onFilePickerResult
@@ -42,7 +42,6 @@ import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.model.StringSetting
-import org.citra.citra_emu.features.settings.model.TextureFilter
 import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.fragments.EmulationFragment
 import org.citra.citra_emu.fragments.MessageDialogFragment
@@ -289,20 +288,6 @@ class EmulationActivity : AppCompatActivity() {
             }
         }
 
-        if (CitraSettings.activeSettings.get(IntSetting.TEXTURE_FILTER) ==
-            TextureFilter.ANIME4K.int
-        ) {
-            // The renderer has no such filter. Written as a global setting if the texture
-            // filter is one, as this game's own if it is that.
-            CitraSettings.activeSettings.setByCurrentState(
-                IntSetting.TEXTURE_FILTER,
-                TextureFilter.NOFILTER.int
-            )
-            SettingsFile.saveSetting(IntSetting.TEXTURE_FILTER, CitraSettings.activeSettings)
-            NativeLibrary.reloadSettings()
-            showAnime4kDialog()
-        }
-
         // The display at the emulated one's rate: 60 Hz as set in onCreate, 120 Hz where the
         // game's built-in frame-rate mod has the emulated display refresh twice as often: left
         // at 60 Hz, a 120 Hz screen showed only every other image
@@ -532,17 +517,8 @@ class EmulationActivity : AppCompatActivity() {
         return gamepadEventHandler.handleMotionEvent(event)
     }
 
-    fun showAnime4kDialog() {
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.incompatible_texture_filter)
-            .setMessage(R.string.incompatible_texture_filter_description)
-            .setPositiveButton(android.R.string.ok, null)
-            .setCancelable(false)
-            .show()
-    }
-
     val openAmiiboFileLauncher =
-        registerForActivityResult(OpenFileResultContract()) { result: Intent? ->
+        registerForActivityResult(OpenFileResultContract().locatedIn("amiibo")) { result: Intent? ->
             if (result == null) return@registerForActivityResult
             val selectedFiles = FileBrowserHelper.getSelectedFiles(
                 result,

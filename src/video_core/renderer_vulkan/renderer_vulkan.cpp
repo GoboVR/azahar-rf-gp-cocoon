@@ -428,23 +428,30 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
 #ifdef GP_PERFLAB
     VideoCore::PerfLab::stats.Begin();
 #endif
-    CompileShaders();
-    BuildLayouts();
-    BuildPipelines();
-    LoadCustomShaders();
-    preset_runner = std::make_unique<ShaderPresetRunner>(instance, scheduler,
-                                                         main_present_window.GetSurfaceFormat());
-    LoadShaderPreset();
-    // A detached Android display may return after startup. The frame path
-    // creates its PresentWindow lazily once a live surface is visible again.
+    try {
+        CompileShaders();
+        BuildLayouts();
+        BuildPipelines();
+        LoadCustomShaders();
+        preset_runner = std::make_unique<ShaderPresetRunner>(instance, scheduler,
+                                                             main_present_window.GetSurfaceFormat());
+        LoadShaderPreset();
+        // A detached Android display may return after startup. The frame path
+        // creates its PresentWindow lazily once a live surface is visible again.
 #ifdef ANDROID
-    if (secondary_window && secondary_window->IsVisible() &&
-        secondary_window->GetWindowInfo().render_surface) {
+        if (secondary_window && secondary_window->IsVisible() &&
+            secondary_window->GetWindowInfo().render_surface) {
 #else
-    if (secondary_window) {
+        if (secondary_window) {
 #endif
-        secondary_present_window_ptr = std::make_unique<PresentWindow>(
-            *secondary_window, instance, scheduler, IsLowRefreshRate());
+            secondary_present_window_ptr = std::make_unique<PresentWindow>(
+                *secondary_window, instance, scheduler, IsLowRefreshRate());
+        }
+    } catch (...) {
+        // The destructor will not run if construction fails. Stop workers before
+        // releasing any raw handles already created for this renderer.
+        ShutdownRenderer();
+        throw;
     }
 }
 
@@ -454,6 +461,10 @@ RendererVulkan::~RendererVulkan() {
     // Android can stop the process before the log writer's periodic flush.
     Common::Log::Flush();
 #endif
+    ShutdownRenderer();
+}
+
+void RendererVulkan::ShutdownRenderer() {
     system.frame_limiter.SetPacingScale(1.0);
 
     vk::Device device = instance.GetDevice();
@@ -850,18 +861,16 @@ void RendererVulkan::CompileShaders() {
                                  vk::ShaderStageFlagBits::eFragment, device, preamble);
     present_shaders[2] = Compile(HostShaders::VULKAN_PRESENT_INTERLACED_FRAG,
                                  vk::ShaderStageFlagBits::eFragment, device, preamble);
-    present_shaders[SGSR_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_SGSR1_FRAG,
-                                             vk::ShaderStageFlagBits::eFragment, device, preamble);
+    // Optional scalers use the same non-fatal module path as custom shaders.
+    const auto scaler = [device](std::string_view source, std::string_view defines) {
+        return CompileSPV(CompileGLSL(source, vk::ShaderStageFlagBits::eFragment, defines), device);
+    };
+    present_shaders[SGSR_PIPELINE] = scaler(HostShaders::VULKAN_PRESENT_SGSR1_FRAG, preamble);
     const std::string edge_preamble = fmt::format("{}\n#define EDGE_DIRECTION", preamble);
-    present_shaders[SGSR_EDGE_PIPELINE] =
-        Compile(HostShaders::VULKAN_PRESENT_SGSR1_FRAG, vk::ShaderStageFlagBits::eFragment, device,
-                edge_preamble);
-    present_shaders[LIGHT_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_LIGHT_FRAG,
-                                              vk::ShaderStageFlagBits::eFragment, device, preamble);
-    present_shaders[CUBIC_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_CUBIC_FRAG,
-                                              vk::ShaderStageFlagBits::eFragment, device, preamble);
-    present_shaders[AREA_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_AREA_FRAG,
-                                             vk::ShaderStageFlagBits::eFragment, device, preamble);
+    present_shaders[SGSR_EDGE_PIPELINE] = scaler(HostShaders::VULKAN_PRESENT_SGSR1_FRAG, edge_preamble);
+    present_shaders[LIGHT_PIPELINE] = scaler(HostShaders::VULKAN_PRESENT_LIGHT_FRAG, preamble);
+    present_shaders[CUBIC_PIPELINE] = scaler(HostShaders::VULKAN_PRESENT_CUBIC_FRAG, preamble);
+    present_shaders[AREA_PIPELINE] = scaler(HostShaders::VULKAN_PRESENT_AREA_FRAG, preamble);
 
     cursor_vertex_shader =
         Compile(HostShaders::VULKAN_CURSOR_VERT, vk::ShaderStageFlagBits::eVertex, device);
@@ -913,8 +922,24 @@ void RendererVulkan::BuildLayouts() {
     cursor_pipeline_layout = instance.GetDevice().createPipelineLayoutUnique(cursor_layout_info);
 }
 
-vk::Pipeline RendererVulkan::BuildPresentPipeline(vk::ShaderModule fragment_shader,
-                                                  bool blends) const {
+// Use the non-throwing Vulkan overload so the first fault retains the actual VkResult.
+static vk::Pipeline CreateDisplayPipeline(vk::Device device,
+                                          const vk::GraphicsPipelineCreateInfo& info,
+                                          const char* required_stage) {
+    vk::Pipeline pipeline{};
+    const auto result = device.createGraphicsPipelines({}, 1, &info, nullptr, &pipeline);
+    if (required_stage || result == vk::Result::eErrorDeviceLost ||
+        result == vk::Result::eErrorOutOfHostMemory || result == vk::Result::eErrorOutOfDeviceMemory) {
+        return RequirePipeline(result, pipeline, required_stage ? required_stage : "optional pipeline");
+    }
+    if (result != vk::Result::eSuccess || !pipeline) {
+        LOG_ERROR(Render_Vulkan, "Optional present pipeline unavailable: {}", vk::to_string(result));
+        return {};
+    }
+    return pipeline;
+}
+
+vk::Pipeline RendererVulkan::BuildPresentPipeline(u32 index, bool blends) const {
     const vk::VertexInputBindingDescription binding = {
         .binding = 0,
         .stride = sizeof(ScreenRectVertex),
@@ -1016,7 +1041,7 @@ vk::Pipeline RendererVulkan::BuildPresentPipeline(vk::ShaderModule fragment_shad
         },
         vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = fragment_shader,
+            .module = present_shaders[index],
             .pName = "main",
         },
     };
@@ -1036,26 +1061,36 @@ vk::Pipeline RendererVulkan::BuildPresentPipeline(vk::ShaderModule fragment_shad
         .renderPass = main_present_window.Renderpass(),
     };
 
-    try {
-        const auto [result, pipeline] =
-            instance.GetDevice().createGraphicsPipeline({}, pipeline_info);
-        if (result == vk::Result::eSuccess) {
-            return pipeline;
-        }
-        LOG_ERROR(Render_Vulkan, "A present pipeline could not be made: {}", vk::to_string(result));
-    } catch (const vk::SystemError& err) {
-        LOG_ERROR(Render_Vulkan, "A present pipeline could not be made: {}", err.what());
+    return CreateDisplayPipeline(instance.GetDevice(), pipeline_info,
+                                 index < SGSR_PIPELINE ? "present pipeline" : nullptr);
+}
+
+// The same filter must work with and without blending. Store each handle as
+// soon as it is created so shutdown can also clean up an interrupted build.
+bool RendererVulkan::BuildPresentPair(u32 index) {
+    if (!present_shaders[index]) {
+        return false;
     }
-    return {};
+    auto& blending = present_pipelines[index];
+    auto& opaque = opaque_present_pipelines[index];
+    blending = BuildPresentPipeline(index, true);
+    if (!blending) {
+        return false;
+    }
+    opaque = BuildPresentPipeline(index, false);
+    if (!opaque) {
+        instance.GetDevice().destroyPipeline(blending);
+        blending = vk::Pipeline{};
+        return false;
+    }
+    return true;
 }
 
 void RendererVulkan::BuildPipelines() {
     // (The post-processing shaders' ones are made when they are loaded)
     for (u32 i = 0; i < CUSTOM_PIPELINE; i++) {
-        for (const bool blends : {true, false}) {
-            const vk::Pipeline pipeline = BuildPresentPipeline(present_shaders[i], blends);
-            ASSERT_MSG(pipeline, "Unable to build present pipelines");
-            (blends ? present_pipelines : opaque_present_pipelines)[i] = pipeline;
+        if (!BuildPresentPair(i)) {
+            LOG_WARNING(Render_Vulkan, "Scaling pipeline {} unavailable, using default filter", i);
         }
     }
 
@@ -1173,10 +1208,8 @@ void RendererVulkan::BuildPipelines() {
             .renderPass = main_present_window.Renderpass(),
         };
 
-        const auto [result, pipeline] =
-            instance.GetDevice().createGraphicsPipeline({}, cursor_pipeline_info);
-        ASSERT_MSG(result == vk::Result::eSuccess, "Unable to build cursor pipeline");
-        cursor_pipeline = pipeline;
+        cursor_pipeline = CreateDisplayPipeline(instance.GetDevice(), cursor_pipeline_info,
+                                                "cursor pipeline");
     }
 }
 
@@ -1189,6 +1222,8 @@ void RendererVulkan::ConfigureFramebufferTexture(TextureInfo& texture,
     if (texture.image) {
         vmaDestroyImage(instance.GetAllocator(), texture.image, texture.allocation);
     }
+    // Allocation or view creation can throw. Teardown must only see live handles.
+    texture = {};
 
     const VideoCore::PixelFormat pixel_format =
         VideoCore::PixelFormatFromGPUPixelFormat(framebuffer.color_format);
@@ -1371,20 +1406,15 @@ void RendererVulkan::LoadCustomShaders() {
                       wanted[k]);
             continue;
         }
-        const vk::Pipeline blending = BuildPresentPipeline(module, true);
-        const vk::Pipeline opaque = BuildPresentPipeline(module, false);
-        if (!blending || !opaque) {
-            device.destroyPipeline(blending);
-            device.destroyPipeline(opaque);
+        present_shaders[index] = module;
+        if (!BuildPresentPair(index)) {
             device.destroyShaderModule(module);
+            present_shaders[index] = vk::ShaderModule{};
             LOG_ERROR(Render_Vulkan,
                       "Post-processing shader {} cannot be drawn with, the built-in one is used",
                       wanted[k]);
             continue;
         }
-        present_shaders[index] = module;
-        present_pipelines[index] = blending;
-        opaque_present_pipelines[index] = opaque;
         LOG_INFO(Render_Vulkan, "Post-processing shader {} loaded{}", wanted[k],
                  anaglyph ? " for anaglyph 3D" : "");
     }
@@ -1426,13 +1456,13 @@ u32 RendererVulkan::ChoosePresentPipeline(u32 screen_id, float width, float heig
     }
     switch (upscaling) {
     case Settings::ScreenUpscaling::SGSR1:
-        return SGSR_PIPELINE;
+        return present_pipelines[SGSR_PIPELINE] ? SGSR_PIPELINE : 0;
     case Settings::ScreenUpscaling::SGSR1Edge:
-        return SGSR_EDGE_PIPELINE;
+        return present_pipelines[SGSR_EDGE_PIPELINE] ? SGSR_EDGE_PIPELINE : 0;
     case Settings::ScreenUpscaling::Light:
-        return LIGHT_PIPELINE;
+        return present_pipelines[LIGHT_PIPELINE] ? LIGHT_PIPELINE : 0;
     case Settings::ScreenUpscaling::Cubic:
-        return CUBIC_PIPELINE;
+        return present_pipelines[CUBIC_PIPELINE] ? CUBIC_PIPELINE : 0;
     default:
         return current_pipeline;
     }
@@ -1440,7 +1470,8 @@ u32 RendererVulkan::ChoosePresentPipeline(u32 screen_id, float width, float heig
 
 bool RendererVulkan::Supersamples(u32 screen_id, float width, float height) const {
     // (A post-processing shader or a 3D mode draws the screens its own way)
-    if (current_pipeline != 0 || !Settings::values.screen_supersampling.GetValue() ||
+    if (current_pipeline != 0 || !present_pipelines[AREA_PIPELINE] ||
+        !Settings::values.screen_supersampling.GetValue() ||
         Common::Diagnostics::ComparesWithoutUpscaling() ||
         (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::NoSupersampling) != 0) {
         return false;
@@ -1993,6 +2024,14 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
         const u32 first_vertex = static_cast<u32>(offset) / (sizeof(float) * 2);
         cmdbuf.draw(12, 1, first_vertex, 0);
     });
+}
+
+void RendererVulkan::ResetPresentation() {
+    RendererBase::ResetPresentation();
+    main_present_window.ResetOutputPolicy();
+    if (secondary_present_window_ptr) {
+        secondary_present_window_ptr->ResetOutputPolicy();
+    }
 }
 
 void RendererVulkan::SwapBuffers() {

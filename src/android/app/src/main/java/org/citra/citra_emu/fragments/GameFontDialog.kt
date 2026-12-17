@@ -1,6 +1,7 @@
 // Licensed under GPLv3 or any later version
 package org.citra.citra_emu.fragments
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.app.Dialog
 import android.os.Bundle
 import android.view.View
@@ -33,7 +34,7 @@ class GameFontDialog : DialogFragment() {
     private fun t(zh: String, en: String) = requireContext().ciaText(zh, en)
     private fun note(text: String) = Toast.makeText(requireContext(), text, Toast.LENGTH_LONG).show()
 
-    private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument().locatedIn("font")) { uri ->
         if (uri == null) return@registerForActivityResult
         val context = requireContext()
         val input = EditText(context).apply {

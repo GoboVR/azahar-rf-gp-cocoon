@@ -19,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_memory_util.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
+#include "video_core/renderer_vulkan/vk_resource_pool_policy.h"
 
 namespace Vulkan {
 
@@ -226,6 +227,18 @@ void StreamBuffer::GrowTransfer(u32 required, bool rotate) {
     }
     invalidation_mark.reset();
     current_watch_cursor = wait_cursor = wait_bound = offset = mapped_size = 0;
+}
+
+bool StreamBuffer::BeginDraw(u64 needed) {
+    using Policy = ResourcePoolPolicy;
+    const auto fit = Policy::FitDraw(stream_buffer_size, offset, needed);
+    if (fit == Policy::DrawFit::Wrap) [[unlikely]] {
+        // Do not discard still-live tail watches when wrapping early. Map performs
+        // the normal watch swap and waits for the prefix before the first write.
+        WaitPendingOperations(stream_buffer_size);
+        offset = static_cast<u32>(stream_buffer_size);
+    }
+    return fit != Policy::DrawFit::TooLarge;
 }
 
 std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {

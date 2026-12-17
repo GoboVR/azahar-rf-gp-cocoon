@@ -318,6 +318,7 @@
 
     <string-array name="textureFilterNames">
         <item>@string/none</item>
+        <item>Anime4K</item>
         <item>@string/bicubic</item>
         <item>@string/scaleforce</item>
         <item>@string/xbrz</item>
@@ -326,6 +327,7 @@
 
     <integer-array name="textureFilterValues">
         <item>0</item>
+        <item>1</item>
         <item>2</item>
         <item>3</item>
         <item>4</item>
@@ -360,14 +362,18 @@
     </integer-array>
 
     <string-array name="textureSamplingNames">
-        <item>@string/game_controlled</item>
+        <item>@string/gp_sampling_game_default</item>
         <item>@string/nearest_neighbor</item>
         <item>@string/linear</item>
+        <item>@string/gp_sampling_smart</item>
+        <item>@string/gp_sampling_sharp</item>
     </string-array>
     <integer-array name="textureSamplingValues">
         <item>0</item>
         <item>1</item>
         <item>2</item>
+        <item>3</item>
+        <item>4</item>
     </integer-array>
 
     <string-array name="staticThemeNames">

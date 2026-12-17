@@ -38,6 +38,7 @@ class GamepadEventHandler(
     val hotkeyIsPressed: Boolean
         get() = activeHotkeys.values.any { keys -> keys.any { it != Hotkey.ENABLE.button } }
 
+    private val quick = QuickStateKeys { if (sessionActive()) handleHotkey(it) }
     private val heldInputs = HeldInputs()
     private val heldKeyAxes = mutableMapOf<Int, List<Pair<Int, Int>>>()
     private val analogByDevice = mutableMapOf<Int, Map<Int, Pair<Float, Float>>>()
@@ -60,10 +61,16 @@ class GamepadEventHandler(
 
     private fun refreshProfile() {
         val current = CitraSettings.activeSettings.get(StringSetting.GP_PAD)
-        if (profile == current) return
-        reset()
-        profile = current
-        router = createRouter(runCatching { PadRules.decode(current) }.getOrDefault(emptyList()))
+        if (profile != current) {
+            reset()
+            profile = current
+            router = createRouter(runCatching { PadRules.decode(current) }.getOrDefault(emptyList()))
+        }
+        val conflict = quick.configure(
+            InputMappingManager.getMappingForButton(Hotkey.QUICKSAVE.button),
+            InputMappingManager.getMappingForButton(Hotkey.QUICKLOAD.button)
+        )
+        if (conflict) Toast.makeText(context, R.string.gp_quick_disabled, Toast.LENGTH_SHORT).show()
     }
 
     fun onDeviceRemoved(deviceId: Int) {
@@ -71,6 +78,7 @@ class GamepadEventHandler(
             reset()
             return
         }
+        quick.removeDevice(deviceId)
         router.removeDevice(deviceId)
         axisRoutes.keys.removeAll { it.device == deviceId }
         activeHotkeys.keys.filter { it.device == deviceId }.forEach { releaseHotkeys(it) }
@@ -87,6 +95,7 @@ class GamepadEventHandler(
         val key = if (event.keyCode == 0) event.scanCode else event.keyCode
         refreshProfile()
         updateStickDpadSwap(event.device?.descriptor ?: "")
+        if (event.repeatCount == 0 && quick.input(event.deviceId, key, true)) return true
         if (router.maps(key)) {
             if (event.repeatCount == 0) router.input(event.deviceId, key, true)
             return true
@@ -118,7 +127,8 @@ class GamepadEventHandler(
         val enable = Hotkey.ENABLE.button
         val modifier = enable in buttons
         val hotkeys = if (modifier || (axisHotkey ?: hotkeysEnabled(device))) {
-            buttons.filter { it in hotkeyButtons }
+            buttons.filter { it in hotkeyButtons && !(quick.conflict &&
+                (it == Hotkey.QUICKSAVE.button || it == Hotkey.QUICKLOAD.button)) }
         } else emptyList()
         val passThrough = modifier || hotkeys.isEmpty()
         val ordinary = if (passThrough) buttons.filterNot { it in hotkeyButtons } else emptyList()
@@ -148,6 +158,7 @@ class GamepadEventHandler(
         val key = if (event.keyCode == 0) event.scanCode else event.keyCode
         refreshProfile()
         updateStickDpadSwap(event.device?.descriptor ?: "")
+        if (quick.input(event.deviceId, key, false)) return true
         if (router.maps(key)) {
             router.input(event.deviceId, key, false)
             return true
@@ -308,6 +319,7 @@ class GamepadEventHandler(
         updateStickDpadSwap(descriptor)
         val stickAccumulator = HashMap<Int, Pair<Float, Float>>()
 
+        quick.releaseAxes(event)
         for (range in device.motionRanges) {
             val axis = range.axis
             val origValue = event.getAxisValue(axis)
@@ -326,6 +338,7 @@ class GamepadEventHandler(
                 val magnitude = if (dir == activeDirection) abs(value) else 0f
 
                 val code = PadRules.axis(axis, dir)
+                if (quick.axis(event.deviceId, code, magnitude)) continue
                 if (router.maps(code)) {
                     if (magnitude > 0.5f || magnitude < 0.35f) {
                         router.input(event.deviceId, code, magnitude > 0.5f)
@@ -362,6 +375,7 @@ class GamepadEventHandler(
     fun reset() {
         // Discard stale activity state without delivering releases to a replacement game.
         val release = sessionActive()
+        quick.reset()
         router.reset(release)
         if (release) {
             activeHotkeys.values.flatten().distinct().forEach { handleHotkeyRelease(it) }

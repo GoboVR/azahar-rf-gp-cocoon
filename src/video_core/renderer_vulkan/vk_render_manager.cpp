@@ -511,21 +511,17 @@ void RenderManager::RecordColorInputBarrier() {
 }
 
 void RenderManager::EndRendering() {
-    // While a draw is getting ready, this is for something the draw needs before it can begin
-    // (a texture brought up, a copy made): the draw comes next, and the pass it begins or goes
-    // on with loads the depth its target has. What is ended here with that depth buffer
-    // stores it: the pass that is open, and the one that was put aside, which may be the very
-    // pass the draw comes back to (it would have gone on in it, had nothing come between).
-    ends_for_coming_draw = coming_depth_addr != 0 && !coming_overwrites_depth;
+    // Work before a draw can close either pass that holds its depth.
     if (pass.render_pass) {
-        pass_ends_because = ends_for_coming_draw ? "something a draw needed before it began"
-                                                 : "something that is not a draw";
+        pass_depth_read |= DepthStorePolicy::PreserveAtBreak(pass_depth_addr, coming_depth_addr);
+        pass_ends_because = coming_depth_addr ? "work before a draw" : "external work";
     }
-    // (The pass that is open, then the one that was put aside for it, then this)
-    ReleaseSuspended(ends_for_coming_draw ? "something a draw needed before it began is recorded"
-                                          : "something else is recorded");
+    if (suspended.active) {
+        suspended.depth_read |=
+            DepthStorePolicy::PreserveAtBreak(suspended.depth_addr, coming_depth_addr);
+        ReleaseSuspended(coming_depth_addr ? "work before a draw" : "external work");
+    }
     EndPass();
-    ends_for_coming_draw = false;
     CarryOutClears();
     suspend_policy.NoteOtherWork();
 }
@@ -669,7 +665,6 @@ void RenderManager::SetClearDeferral(bool on) {
     if (!on) {
         draw_goes_on = false;
         coming_depth_addr = 0;
-        coming_overwrites_depth = false;
     }
     if (!defer_clears) {
         CarryOutClears();
@@ -771,11 +766,7 @@ void RenderManager::EndPass() {
     // Whether its depth is stored, for a pass that was held back to say so now: not if it is
     // the end of what is drawn there, as far as can be told (see DepthUse)
     const bool may_leave_depth = pass_held && pass_without_depth_store;
-    // (See EndRendering)
-    const bool draw_loads_it =
-        ends_for_coming_draw && pass_depth_addr != 0 && pass_depth_addr == coming_depth_addr;
-    const bool stores_depth =
-        !may_leave_depth || draw_goes_on || draw_loads_it || pass_goes_on || pass_depth_read;
+    const bool stores_depth = !may_leave_depth || draw_goes_on || pass_goes_on || pass_depth_read;
     if (!stores_depth) {
         pass_target.loads &= ~4u;
     }

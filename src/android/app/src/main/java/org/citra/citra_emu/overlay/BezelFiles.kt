@@ -77,6 +77,39 @@ internal object BezelFiles {
         return backup
     }
 
+    // Three game rectangles followed by two background zones. Keep integer edges exact
+    // and round fractional edges outwards so even a one-pixel seam stays uncovered.
+    fun regions(layout: IntArray, width: Int, height: Int): IntArray {
+        val out = IntArray(20)
+        if (layout.size != 14 || layout[0] <= 0 || layout[1] <= 0 || width <= 0 || height <= 0)
+            return out
+        for (i in 0 until 12) {
+            val span = if (i % 2 == 0) width else height
+            val source = layout[i % 2]
+            val value = layout[i + 2].coerceIn(0, source).toLong() * span
+            out[i] = ((value + if (i % 4 >= 2) source - 1 else 0) / source).toInt()
+        }
+        fun visible(i: Int) = out[i] < out[i + 2] && out[i + 1] < out[i + 3]
+        if (visible(0)) { out[14] = width; out[15] = height }
+        if (visible(4)) { out[18] = width; out[19] = height }
+        if (visible(0) && visible(4)) {
+            // Split the gap once. For overlapping screens use the dominant centre offset.
+            fun offset(i: Int) = out[i] + out[i + 2] - out[i + 4] - out[i + 6]
+            val axis = when {
+                out[2] <= out[4] || out[6] <= out[0] -> 0
+                out[3] <= out[5] || out[7] <= out[1] -> 1
+                kotlin.math.abs(offset(0)) > kotlin.math.abs(offset(1)) -> 0
+                else -> 1
+            }
+            val first = if (offset(axis) <= 0) 0 else 4
+            val last = 4 - first
+            val split = (out[first + axis + 2] + out[last + axis]) / 2
+            out[12 + first + axis + 2] = split
+            out[12 + last + axis] = split
+        }
+        return out
+    }
+
     fun sample(width: Int, height: Int, budget: Long): Int {
         require(width in 1..16384 && height in 1..16384 && budget > 0)
         var factor = 1

@@ -22,7 +22,14 @@ namespace Vulkan {
  */
 class DepthFirstPolicy {
 public:
+    static constexpr bool EnabledByDefault(u32 own_driver_version) {
+        return own_driver_version >= Thresholds::FIRST_SUPPORTED_DRIVER;
+    }
+
     struct Thresholds {
+        /// RF enabled depth-first draws on its Turnip builds starting with azahar-v21.
+        static constexpr u32 FIRST_SUPPORTED_DRIVER = 21;
+
         /// Minimum eligible solid draws in the prior frame for a pass to enter A/B trials
         /// (Luigi's Mansion ~12 small draws stays off; MH4U scene has 80+ solid draws).
         static constexpr u32 MIN_ELIGIBLE = 12;

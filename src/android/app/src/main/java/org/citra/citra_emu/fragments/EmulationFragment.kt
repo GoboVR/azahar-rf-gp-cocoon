@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.fragments
 
+import org.citra.citra_emu.contracts.locatedIn
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
@@ -33,7 +34,6 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.PopupMenu
-import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -41,6 +41,7 @@ import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.drawerlayout.widget.DrawerLayout.DrawerListener
 import androidx.fragment.app.Fragment
@@ -52,7 +53,6 @@ import androidx.navigation.findNavController
 import androidx.navigation.fragment.navArgs
 import androidx.preference.PreferenceManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.slider.Slider
 import java.io.File
 import kotlin.math.roundToInt
@@ -64,6 +64,8 @@ import kotlinx.coroutines.launch
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.EmulationNavigationDirections
 import org.citra.citra_emu.NativeLibrary
+import org.citra.citra_emu.utils.StateCards
+import org.citra.citra_emu.utils.showMaterial
 import org.citra.citra_emu.utils.CrashLogs
 import org.citra.citra_emu.utils.DriverSwitchGate
 import org.citra.citra_emu.utils.SessionExit
@@ -79,6 +81,10 @@ import org.citra.citra_emu.display.ScreenAdjustmentUtil
 import org.citra.citra_emu.display.ScreenLayout
 import org.citra.citra_emu.display.SecondaryDisplayLayout
 import org.citra.citra_emu.features.input.Hotkey
+import org.citra.citra_emu.display.QuickGraphics
+import org.citra.citra_emu.display.StereoMode
+import org.citra.citra_emu.display.StereoWhichDisplay
+import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.IntSetting
@@ -104,6 +110,7 @@ class EmulationFragment :
         get() = PreferenceManager.getDefaultSharedPreferences(CitraApplication.appContext)
 
     private lateinit var emulationState: EmulationState
+    private var overlaysStarted = false
     private var perfStatsUpdater: Runnable? = null
     private var memorySample: Job? = null
     private var residentMiB: Long? = null
@@ -133,7 +140,7 @@ class EmulationFragment :
     private var bezel: org.citra.citra_emu.overlay.GameBezel? = null
     private var pendingBezel: String? = null
     private val bezelPicker = registerForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument().locatedIn("bezel")
     ) { uri ->
         val request = pendingBezel
         pendingBezel = null
@@ -266,10 +273,6 @@ class EmulationFragment :
             binding.surfaceInputOverlay.setIsInEditMode(false)
         }
 
-        // Show/hide the "Stats" overlay
-        updateShowPerformanceOverlay()
-        updateShowHitchOverlay()
-
         val position = activeSettings.get(IntSetting.PERFORMANCE_OVERLAY_POSITION)
         updateStatsPosition(position)
 
@@ -369,7 +372,12 @@ class EmulationFragment :
                 }
 
                 R.id.menu_emulation_savestates -> {
-                    showSavestateMenu()
+                    showStateSubmenu(true)
+                    true
+                }
+
+                R.id.menu_emulation_load_state -> {
+                    showStateSubmenu(false)
                     true
                 }
 
@@ -563,6 +571,8 @@ class EmulationFragment :
                             bezel?.refresh()
                             ViewUtils.hideView(binding.loadingIndicator)
                             ViewUtils.showView(binding.surfaceInputOverlay)
+                            binding.inGameMenu.menu.findItem(R.id.menu_emulation_load_state)
+                                .setVisible(NativeLibrary.getRunningTitleId() != 0L)
                             binding.inGameMenu.menu.findItem(R.id.menu_emulation_savestates)
                                 .setVisible(NativeLibrary.getRunningTitleId() != 0L)
                             binding.inGameMenu.menu.findItem(
@@ -594,6 +604,22 @@ class EmulationFragment :
         } else {
             emulationState.pause()
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        overlaysStarted = true
+        updateShowPerformanceOverlay()
+        updateShowHitchOverlay()
+    }
+
+    override fun onStop() {
+        overlaysStarted = false
+        stopPerformanceUpdates()
+        hitchOverlayUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
+        hitchOverlayUpdater = null
+        NativeLibrary.setHitchOverlayEnabled(false)
+        super.onStop()
     }
 
     override fun onResume() {
@@ -633,14 +659,12 @@ class EmulationFragment :
     }
 
     override fun onDestroyView() {
+        quickDialog?.dismiss()
+        quickDialog = null
+        stateDialog?.dismiss()
+        stateDialog = null
         bezel?.close()
         bezel = null
-        perfStatsUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
-        perfStatsUpdater = null
-        memorySample?.cancel()
-        memorySample = null
-        hitchOverlayUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
-        hitchOverlayUpdater = null
         super.onDestroyView()
     }
 
@@ -676,34 +700,11 @@ class EmulationFragment :
         }
     }
 
-    private fun showSavestateMenu() {
-        val popupMenu = PopupMenu(
-            requireContext(),
-            binding.inGameMenu.findViewById(R.id.menu_emulation_savestates)
-        )
-
-        popupMenu.menuInflater.inflate(R.menu.menu_savestates, popupMenu.menu)
-
-        popupMenu.setOnMenuItemClickListener {
-            when (it.itemId) {
-                R.id.menu_emulation_save_state -> {
-                    showStateSubmenu(true)
-                    true
-                }
-
-                R.id.menu_emulation_load_state -> {
-                    showStateSubmenu(false)
-                    true
-                }
-
-                else -> true
-            }
-        }
-
-        popupMenu.show()
-    }
+    private var stateDialog: androidx.appcompat.app.AlertDialog? = null
+    private var readingSlots = false
 
     private fun showStateSubmenu(isSaving: Boolean) {
+        if (readingSlots || stateDialog?.isShowing == true) return
         if (emulationState.isPaused) {
             Toast.makeText(context, R.string.state_resume_first, Toast.LENGTH_SHORT).show()
             return
@@ -712,63 +713,37 @@ class EmulationFragment :
         if (generation == 0L) return
         val title = NativeLibrary.getRunningTitleId()
         viewLifecycleOwner.lifecycleScope.launch {
-            val states = withContext(Dispatchers.IO) { NativeLibrary.getSavestateInfo() }
+            readingSlots = true
+            val states = try {
+                withContext(Dispatchers.IO) { NativeLibrary.getSavestateInfo() }
+            } finally {
+                readingSlots = false
+            }
             if (!isResumed || !isDrawerOpen() || title != NativeLibrary.getRunningTitleId()) return@launch
             if (generation != NativeLibrary.getStateGeneration()) return@launch
-            showStateSlots(isSaving, states, generation)
-        }
-    }
-
-    private fun showStateSlots(
-        isSaving: Boolean, states: Array<NativeLibrary.SaveStateInfo>?, generation: Long
-    ) {
-        if (states == null) {
-            Toast.makeText(context, R.string.state_busy, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val popupMenu = PopupMenu(
-            requireContext(),
-            binding.inGameMenu.findViewById(R.id.menu_emulation_savestates)
-        )
-        val bySlot = states.associateBy { it.slot }
-        val writable = 0 until NativeLibrary.SAVESTATE_SLOT_COUNT
-        val requests = writable.toMutableList()
-        if (!isSaving) {
-            // Legacy slot 11 and backups are load-only. Never use a slot as a menu index.
-            requests.addAll(bySlot.keys.filter { it !in writable })
-        }
-        for (request in requests) {
-            val state = bySlot[request]
-            val text = if (state?.buildMismatch == true) {
-                getString(R.string.state_slot_incompatible, state.baseSlot)
-            } else if (state?.unavailable == true) {
-                getString(R.string.state_slot_unavailable, state.baseSlot)
-            } else if (state != null) {
-                state.label(requireContext())
-            } else if (request == NativeLibrary.QUICKSAVE_SLOT) {
-                getString(R.string.emulation_quicksave_slot)
-            } else {
-                getString(R.string.emulation_empty_state_slot, request)
+            if (states == null) {
+                Toast.makeText(context, R.string.state_busy, Toast.LENGTH_SHORT).show()
+                return@launch
             }
-            val enabled = if (isSaving) state == null || state.isReadable else state?.isReadable == true
-            popupMenu.menu.add(text).setEnabled(enabled)
-                .setOnMenuItemClickListener {
-                    val accepted = if (isSaving) NativeLibrary.saveState(request, state?.token ?: 1L, generation)
-                        else NativeLibrary.loadState(request, generation)
-                    if (accepted && !isSaving) {
-                        scheduleBundledModNoticeCheck()
-                        binding.drawerLayout.close()
-                    }
-                    val message = when {
-                        !accepted -> R.string.state_busy
-                        isSaving -> R.string.saving
-                        else -> R.string.loading
-                    }
-                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                    true
+            stateDialog = StateCards.show(
+                requireContext(), title, states, isSaving, onDismiss = { stateDialog = null }
+            ) { save, request, state ->
+                if (!isResumed || !isDrawerOpen() || title != NativeLibrary.getRunningTitleId()) return@show
+                val accepted = if (save) {
+                    NativeLibrary.saveState(request, state?.token ?: 1L, generation)
+                } else NativeLibrary.loadState(request, generation, state?.token ?: return@show)
+                if (accepted) {
+                    if (!save) scheduleBundledModNoticeCheck()
+                    binding.drawerLayout.close()
                 }
+                val message = when {
+                    !accepted -> R.string.state_busy
+                    save -> R.string.saving
+                    else -> R.string.loading
+                }
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            }
         }
-        popupMenu.show()
     }
 
     /**
@@ -829,7 +804,7 @@ class EmulationFragment :
                 EmulationMenuSettings.dpadSlide
         }
 
-        popupMenu.setOnMenuItemClickListener {
+        popupMenu.menu.showMaterial(requireContext(), getString(R.string.emulation_overlay_options)) {
             when (it.itemId) {
                 R.id.menu_show_overlay -> {
                     EmulationMenuSettings.showOverlay = !EmulationMenuSettings.showOverlay
@@ -998,7 +973,6 @@ class EmulationFragment :
             }
         }
 
-        popupMenu.show()
     }
 
     private fun showAmiiboMenu() {
@@ -1009,7 +983,7 @@ class EmulationFragment :
 
         popupMenu.menuInflater.inflate(R.menu.menu_amiibo_options, popupMenu.menu)
 
-        popupMenu.setOnMenuItemClickListener {
+        popupMenu.menu.showMaterial(requireContext(), getString(R.string.menu_emulation_amiibo)) {
             when (it.itemId) {
                 R.id.menu_emulation_amiibo_load -> {
                     emulationActivity.openAmiiboFileLauncher.launch(false)
@@ -1025,7 +999,6 @@ class EmulationFragment :
             }
         }
 
-        popupMenu.show()
     }
 
     private fun showButtonSlidingMenu() {
@@ -1078,7 +1051,7 @@ class EmulationFragment :
         }
         popupMenu.menu.findItem(layoutOptionMenuItem).setChecked(true)
 
-        popupMenu.setOnMenuItemClickListener {
+        popupMenu.menu.showMaterial(requireContext(), getString(R.string.emulation_switch_screen_layout), true) {
             when (it.itemId) {
                 R.id.menu_screen_layout_largescreen -> {
                     screenAdjustmentUtil.changeScreenOrientation(ScreenLayout.LARGE_SCREEN.int)
@@ -1119,7 +1092,6 @@ class EmulationFragment :
             }
         }
 
-        popupMenu.show()
     }
 
     private fun showPortraitScreenLayoutMenu() {
@@ -1146,7 +1118,7 @@ class EmulationFragment :
 
         popupMenu.menu.findItem(layoutOptionMenuItem).setChecked(true)
 
-        popupMenu.setOnMenuItemClickListener {
+        popupMenu.menu.showMaterial(requireContext(), getString(R.string.emulation_switch_portrait_layout), true) {
             when (it.itemId) {
                 R.id.menu_portrait_layout_top_full -> {
                     screenAdjustmentUtil.changePortraitOrientation(
@@ -1178,97 +1150,144 @@ class EmulationFragment :
             }
         }
 
-        popupMenu.show()
     }
 
-    /**
-     * The upscalers and their sharpness, in a corner and without the menu or a dimmed picture, as what
-     * is chosen shows at once.
-     */
+    private var quickDialog: androidx.appcompat.app.AlertDialog? = null
+    private var previewFps: Boolean? = null
+
     private fun showScreenUpscalingDialog() {
-        val dialogBinding = DialogScreenUpscalingBinding.inflate(layoutInflater)
+        if (quickDialog?.isShowing == true) return
+        val ui = DialogScreenUpscalingBinding.inflate(layoutInflater)
+        val settings = activeSettings
+        val title = NativeLibrary.getRunningTitleId()
+        val generation = NativeLibrary.getStateGeneration()
+        fun sameSession() = activeSettings === settings &&
+            title == NativeLibrary.getRunningTitleId() && generation == NativeLibrary.getStateGeneration()
+        var original = QuickGraphics(settings)
+        var current = original
+        var committed = false
         val names = resources.getStringArray(R.array.screenUpscalingNames)
         val values = resources.getIntArray(R.array.screenUpscalingValues)
-        var upscaling = activeSettings.get(IntSetting.SCREEN_UPSCALING)
-        var changed = false
+        val resolutions = intArrayOf(0) + (4..72).toList()
+        fun scale(value: Int) = if (value == 0) getString(R.string.auto)
+            else IntSetting.RESOLUTION_FACTOR.valueToString(value) + "×"
+        val shader = settings.get(StringSetting.PP_SHADER_NAME)
+        val stereo = settings.get(IntSetting.RENDER_3D_WHICH_DISPLAY) != StereoWhichDisplay.NONE.int &&
+            settings.get(IntSetting.STEREOSCOPIC_3D_MODE) != StereoMode.OFF.int
+        val post = (shader.isNotEmpty() && !shader.endsWith("(builtin)")) ||
+            (!stereo && settings.get(StringSetting.SHADER_PRESET).isNotEmpty() && NativeLibrary.isShaderPresetSupported())
+        ui.postWarning.visibility = if (post) View.VISIBLE else View.GONE
 
-        dialogBinding.apply {
-            fun update() {
-                val sharpness = sliderSharpness.value.toInt()
-                textSharpness.text =
-                    getString(R.string.screen_upscaling_sharpness_value, sharpness)
-                textSharpness.isEnabled = upscaling != values.first()
-                sliderSharpness.isEnabled = upscaling != values.first()
-                checkBottom.isEnabled = upscaling != values.first()
-                textOutput.text =
-                    getString(R.string.output_resolution_value, sliderOutput.value.toInt())
-            }
-
-            fun applyChoice() {
-                changed = true
-                update()
-                screenAdjustmentUtil.changeScreenUpscaling(
-                    upscaling,
-                    sliderSharpness.value.toInt(),
-                    checkBottom.isChecked,
-                    sliderOutput.value.toInt(),
-                    checkSupersampling.isChecked
-                )
-            }
-
-            // (A slider only takes values that are on its steps)
-            fun Slider.setNearest(value: Int) {
-                val steps = ((value - valueFrom) / stepSize).roundToInt()
-                this.value = (valueFrom + steps * stepSize).coerceIn(valueFrom, valueTo)
-            }
-
-            names.forEachIndexed { index, name ->
-                val button = MaterialRadioButton(upscalers.context).apply {
-                    id = View.generateViewId()
-                    text = name
-                    isChecked = values[index] == upscaling
-                }
-                upscalers.addView(
-                    button,
-                    RadioGroup.LayoutParams(
-                        RadioGroup.LayoutParams.WRAP_CONTENT,
-                        RadioGroup.LayoutParams.WRAP_CONTENT,
-                        1f
-                    )
-                )
-            }
-            sliderSharpness.setNearest(activeSettings.get(IntSetting.SCREEN_UPSCALING_SHARPNESS))
-            sliderOutput.setNearest(activeSettings.get(IntSetting.OUTPUT_RESOLUTION))
-            checkBottom.isChecked = activeSettings.get(BooleanSetting.SCREEN_UPSCALING_BOTTOM)
-            checkSupersampling.isChecked =
-                activeSettings.get(BooleanSetting.SCREEN_SUPERSAMPLING)
-            update()
-
-            upscalers.setOnCheckedChangeListener { group, checkedId ->
-                upscaling = values[group.indexOfChild(group.findViewById(checkedId))]
-                applyChoice()
-            }
-            sliderSharpness.addOnChangeListener { _, _, _ -> applyChoice() }
-            sliderOutput.addOnChangeListener { _, _, _ -> applyChoice() }
-            checkBottom.setOnCheckedChangeListener { _, _ -> applyChoice() }
-            checkSupersampling.setOnCheckedChangeListener { _, _ -> applyChoice() }
+        fun Slider.setNearest(value: Int) {
+            val steps = ((value - valueFrom) / stepSize).roundToInt()
+            this.value = (valueFrom + steps * stepSize).coerceIn(valueFrom, valueTo)
         }
 
+        fun render() = with(ui) {
+            buttonResolution.text = getString(R.string.gp_choice, getString(R.string.internal_resolution),
+                scale(current.resolution))
+            buttonUpscaling.text = getString(R.string.gp_choice, getString(R.string.screen_upscaling),
+                names.getOrElse(values.indexOf(current.upscaling)) { names.first() })
+            val enabled = current.upscaling != 0 && !post
+            textSharpness.visibility = if (enabled) View.VISIBLE else View.GONE
+            sliderSharpness.visibility = textSharpness.visibility
+            checkBottom.visibility = textSharpness.visibility
+            textSharpness.text = getString(R.string.screen_upscaling_sharpness_value, current.sharpness)
+            textOutput.text = getString(R.string.output_resolution_value, current.output)
+            sliderSharpness.setNearest(current.sharpness)
+            sliderOutput.setNearest(current.output)
+            checkBottom.isChecked = current.bottom
+            checkSupersampling.isChecked = current.supersampling
+            checkFps.isChecked = current.fps
+        }
+
+        fun update(next: QuickGraphics) {
+            if (next == current || !sameSession()) return
+            if (next.fps != current.fps) {
+                previewFps = next.fps.takeIf { it != original.fps }
+                updateShowPerformanceOverlay()
+            }
+            if (next != current.copy(fps = next.fps)) next.preview()
+            current = next
+            render()
+        }
+
+        var chooser: androidx.appcompat.app.AlertDialog? = null
+        fun select(label: Int, choices: Array<String>, index: Int, onSelect: (Int) -> Unit) {
+            chooser = MaterialAlertDialogBuilder(requireContext())
+                .setTitle(label)
+                .setSingleChoiceItems(choices, index) { dialog, which ->
+                    dialog.dismiss()
+                    onSelect(which)
+                }
+                .setNegativeButton(android.R.string.cancel, null).show()
+        }
+        render()
+        ui.buttonResolution.setOnClickListener {
+            select(R.string.internal_resolution, resolutions.map { scale(it) }.toTypedArray(),
+                resolutions.indexOf(current.resolution)) { update(current.copy(resolution = resolutions[it])) }
+        }
+        ui.buttonUpscaling.setOnClickListener {
+            select(R.string.screen_upscaling, names, values.indexOf(current.upscaling)) {
+                update(current.copy(upscaling = values[it]))
+            }
+        }
+        ui.sliderSharpness.addOnChangeListener { _, value, user ->
+            if (user) update(current.copy(sharpness = value.toInt()))
+        }
+        ui.sliderOutput.addOnChangeListener { _, value, user ->
+            if (user) update(current.copy(output = value.toInt()))
+        }
+        ui.checkBottom.setOnClickListener { update(current.copy(bottom = ui.checkBottom.isChecked)) }
+        ui.checkSupersampling.setOnClickListener { update(current.copy(supersampling = ui.checkSupersampling.isChecked)) }
+        ui.checkFps.setOnClickListener { update(current.copy(fps = ui.checkFps.isChecked)) }
+
         binding.drawerLayout.close()
-        MaterialAlertDialogBuilder(requireContext())
-            .setView(dialogBinding.root)
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.gp_quick_graphics)
+            .setView(ui.root)
+            .setNeutralButton(R.string.gp_restore, null)
+            .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.emulation_done, null)
             .setOnDismissListener {
-                if (changed) {
-                    screenAdjustmentUtil.saveScreenUpscaling()
+                chooser?.dismiss()
+                if (!committed && current != original.copy(fps = current.fps) && sameSession()) original.preview()
+                if (previewFps != null) {
+                    previewFps = null
+                    if (view != null) updateShowPerformanceOverlay()
+                }
+                quickDialog = null
+            }.create()
+        quickDialog = dialog
+        dialog.window?.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        dialog.window?.setGravity(Gravity.BOTTOM or Gravity.START)
+        dialog.show()
+        fun saving(active: Boolean) {
+            dialog.setCancelable(!active)
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).isEnabled = !active
+            dialog.getButton(DialogInterface.BUTTON_NEGATIVE).isEnabled = !active
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL).isEnabled = !active
+            ui.quickOptions.isVisible = !active
+            ui.savingProgress.isVisible = active
+        }
+        dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener { update(original) }
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            if (current == original || !sameSession()) {
+                dialog.dismiss()
+                return@setOnClickListener
+            }
+            saving(true)
+            viewLifecycleOwner.lifecycleScope.launch {
+                committed = current.save(settings, original)
+                if (committed || !sameSession()) {
+                    dialog.dismiss()
+                } else {
+                    original = QuickGraphics(settings)
+                    saving(false)
+                    Toast.makeText(context, R.string.gp_save_error, Toast.LENGTH_LONG).show()
                 }
             }
-            .create()
-            .apply {
-                window?.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                window?.setGravity(Gravity.BOTTOM or Gravity.START)
-                show()
-            }
+        }
     }
 
     private fun showSecondaryScreenLayoutMenu() {
@@ -1345,7 +1364,7 @@ class EmulationFragment :
             )
         }
 
-        popupMenu.setOnMenuItemClickListener {
+        popupMenu.menu.showMaterial(requireContext(), getString(R.string.emulation_secondary_display_management), true) {
             when (it.itemId) {
                 R.id.menu_enable_secondary_layout -> {
                     if (!it.isChecked) {
@@ -1422,7 +1441,6 @@ class EmulationFragment :
                 }
             }
         }
-        popupMenu.show()
     }
 
     private fun editControlsPlacement() {
@@ -1689,16 +1707,26 @@ class EmulationFragment :
         }
     }
 
-    fun updateShowPerformanceOverlay() {
+    private fun stopPerformanceUpdates() {
+        perfStatsUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
+        perfStatsUpdater = null
         memorySample?.cancel()
         memorySample = null
         residentMiB = null
         availableMiB = null
-        if (perfStatsUpdater != null) {
-            perfStatsUpdateHandler.removeCallbacks(perfStatsUpdater!!)
-        }
+    }
 
-        if (activeSettings.get(BooleanSetting.PERF_OVERLAY_ENABLE)) {
+    fun updateShowPerformanceOverlay() {
+        stopPerformanceUpdates()
+        val enabled = previewFps == true || activeSettings.get(BooleanSetting.PERF_OVERLAY_ENABLE)
+        val showFps = previewFps ?: activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_FPS)
+        val visible = enabled && (showFps ||
+            activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_FRAMETIME) ||
+            activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_SPEED) ||
+            activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_APP_RAM_USAGE) ||
+            activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_AVAILABLE_RAM) ||
+            activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_BATTERY_TEMP))
+        if (visible && overlaysStarted) {
             @Suppress("UnusedVariable")
             val systemFps = 0
             val fps = 1
@@ -1714,7 +1742,7 @@ class EmulationFragment :
                 val perfStats = NativeLibrary.getPerfStats()
                 val dividerString = "\u00A0\u2502 "
                 if (perfStats[fps] > 0) {
-                    if (activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_FPS)) {
+                    if (showFps) {
                         sb.append(String.format("FPS:\u00A0%d", (perfStats[fps] + 0.5).toInt()))
                     }
 
@@ -1789,7 +1817,7 @@ class EmulationFragment :
         hitchOverlayUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
         hitchOverlayUpdater = null
 
-        val enabled = activeSettings.get(BooleanSetting.HITCH_OVERLAY_ENABLE)
+        val enabled = overlaysStarted && activeSettings.get(BooleanSetting.HITCH_OVERLAY_ENABLE)
         NativeLibrary.setHitchOverlayEnabled(enabled)
         if (!enabled) {
             binding.hitchOverlayText.visibility = View.GONE

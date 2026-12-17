@@ -26,4 +26,14 @@
         <item>按住连发</item>
         <item>按键锁定</item>
     </string-array>
+    <string name="gp_quick_empty">未绑定</string>
+    <string name="gp_quick_capture">按一个键，或在同一手柄、键盘上同时按住多个键（最多 %1$d 个），松开后确认。直接操作快速存档槽，无需额外按住热键启用键。</string>
+    <string name="gp_quick_retry">请松开全部按键后重新录入。</string>
+    <string name="gp_quick_conflict">按键已被占用</string>
+    <string name="gp_quick_confirm">确认快捷键</string>
+    <string name="gp_quick_again">重新录入</string>
+    <string name="gp_quick_accept">仍然绑定</string>
+    <string name="gp_quick_warning">原有设置会保留。触发快捷操作的最后一个键优先执行存读档，先按下的键仍可能触发原功能。</string>
+    <string name="gp_quick_overlap">「%1$s」与「%2$s」的按键相同或互相包含。为防止误存或误读，请换一个组合。</string>
+    <string name="gp_quick_disabled">快速存档与读档按键冲突，已停用这两个快捷键，请重新绑定。</string>
 </resources>

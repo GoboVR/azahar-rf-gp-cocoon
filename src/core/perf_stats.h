@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/thread.h"
@@ -85,10 +86,11 @@ public:
     void StartSwap();
     void EndSwap();
     void BeginSystemFrame();
-    void EndSystemFrame();
+    void EndSystemFrame(std::chrono::microseconds system_time);
     void EndGameFrame();
 
-    Results GetAndResetStats(std::chrono::microseconds current_system_time_us, bool restart = false);
+    // Only the emulation thread supplies a restart time, at startup or after restoration.
+    Results GetAndResetStats(std::optional<std::chrono::microseconds> restart = std::nullopt);
 
     Results GetLastStats();
 
@@ -163,7 +165,11 @@ private:
     /// BeginSVCProcessing
     static constexpr u32 SVC_SAMPLE_INTERVAL = 64;
     u32 svc_count = 0;
-    u32 svc_sample_interval = SVC_SAMPLE_INTERVAL;
+    std::chrono::microseconds published_time{};
+    // Single emulation-thread writer. Publish a complete frame under the existing frame lock.
+    struct FrameTimes {
+        Clock::duration svc{}, ipc{}, gpu{}, gpu_in_svc{};
+    } pending;
     bool svc_timed = false;
     /// The time of the system calls that were timed, and of requests to services in them
     Clock::time_point start_svc_time = reset_point;
@@ -178,7 +184,7 @@ private:
     Clock::duration accumulated_gpu_time = Clock::duration::zero();
 
     Clock::time_point start_swap_time = reset_point;
-    Clock::duration accumulated_swap_time = Clock::duration::zero();
+    std::atomic<Clock::rep> swap_ticks{0};
 
     /// Last recorded performance statistics.
     Results last_stats;

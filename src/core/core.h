@@ -219,7 +219,6 @@ public:
     /// Prepare the core emulation for a reschedule
     void PrepareReschedule();
 
-    void PublishFrameTime(std::chrono::microseconds time);
     [[nodiscard]] PerfStats::Results GetAndResetPerfStats();
     [[nodiscard]] bool HasPendingSave();
     // Emulation thread only, describes the most recent RunLoop result.
@@ -649,7 +648,7 @@ private:
 
     // Only the emulation thread may walk Timing's timer list.
     std::mutex perf_mutex;
-    std::optional<std::chrono::microseconds> published_time;
+    bool perf_active{};
     void StartPerfInterval();
 
     bool SendSignalLocked(Signal signal, u32 param, u64 expected_state, u64 generation);

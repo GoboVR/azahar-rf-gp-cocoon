@@ -14,6 +14,7 @@
 #include <vector>
 #include "common/common_types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_output_policy.h"
 
 namespace Vulkan {
 
@@ -40,8 +41,12 @@ public:
     /// Presents that image once `ready` is signalled, otherwise as the function below
     void Present(u32 image, vk::Semaphore ready, u32 present_id, u64 desired_time);
 
-    /// Whether it was made for another output resolution than the settings ask for by now
-    bool IsOutputOutdated() const;
+    /// Check once per presented frame, on the presentation thread.
+    bool IsOutputOutdated();
+
+    void ResetOutputPolicy() {
+        reset_output.store(true, std::memory_order_relaxed);
+    }
 
     /// Native output: the share of the display's lines and columns the screens take up in the
     /// game's own pixels, for the images to be that much smaller; 0 for none. Any thread.
@@ -78,7 +83,7 @@ public:
 
     /// Refresh period of the display, zero if unknown
     std::chrono::nanoseconds GetRefreshPeriod() const {
-        return refresh_period;
+        return refresh_period.load(std::memory_order_relaxed);
     }
 
     /// Name of the present mode in use
@@ -154,6 +159,7 @@ private:
 
     /// Sets the best available present mode
     void SetPresentMode();
+    OutputPolicy::Mode PreferredMode() const;
 
     /// Sets the surface properties according to device capabilities
     void SetSurfaceProperties();
@@ -173,11 +179,17 @@ private:
     vk::SurfaceKHR surface{};
     vk::SurfaceFormatKHR surface_format{};
     vk::PresentModeKHR present_mode{vk::PresentModeKHR::eFifo};
-    std::chrono::nanoseconds refresh_period{};
+    std::atomic<std::chrono::nanoseconds> refresh_period{};
     std::array<vk::PastPresentationTimingGOOGLE, 16> past_timings;
     vk::Extent2D extent{};
     vk::SurfaceTransformFlagBitsKHR transform;
     u32 pre_rotation{};
+    OutputPolicy output_policy;
+    std::atomic_bool reset_output{};
+    bool has_immediate{};
+    bool has_mailbox{};
+    OutputPolicy::Mode active_mode{};
+    u32 configured_percent = 100;
     u32 output_percent = 100;
     /// The native scale asked for and the one the images were made with, in 1/4096ths
     std::atomic<u32> native_scale{0};

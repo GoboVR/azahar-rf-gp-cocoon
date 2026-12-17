@@ -51,6 +51,8 @@ import org.citra.citra_emu.features.settings.ui.SettingsActivity
 import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.features.updatechecker.UpdateChecker
 import org.citra.citra_emu.model.Game
+import org.citra.citra_emu.model.HomeHeading
+import org.citra.citra_emu.model.HomeRow
 import org.citra.citra_emu.model.HomeSetting
 import org.citra.citra_emu.ui.main.MainActivity
 import org.citra.citra_emu.utils.BuildUtil
@@ -94,12 +96,82 @@ class HomeSettingsFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         mainActivity = requireActivity() as MainActivity
 
-        val optionsList = listOfNotNull(
+        val optionsList = listOfNotNull<HomeRow>(
+            HomeHeading(R.string.gp_home_emulator),
             HomeSetting(
                 R.string.grid_menu_core_settings,
                 R.string.settings_description,
                 R.drawable.ic_settings,
                 { SettingsActivity.launch(requireContext(), SettingsFile.FILE_NAME_CONFIG, "") }
+            ),
+            HomeSetting(
+                R.string.preferences_controls,
+                R.string.gp_controls_summary,
+                R.drawable.ic_controls_settings,
+                { SettingsActivity.launch(requireContext(), CitraSettings.SECTION_CONTROLS, "") }
+            ),
+            HomeSetting(
+                R.string.preferences_layout,
+                R.string.gp_layout_summary,
+                R.drawable.ic_fit_screen,
+                { SettingsActivity.launch(requireContext(), CitraSettings.SECTION_LAYOUT, "") }
+            ),
+            HomeHeading(R.string.gp_home_manage),
+            HomeSetting(
+                R.string.install_game_content,
+                R.string.install_game_content_description,
+                R.drawable.ic_install,
+                { mainActivity.showCiaInstaller() }
+            ),
+            HomeSetting(
+                R.string.select_games_folder,
+                R.string.select_games_folder_description,
+                R.drawable.ic_add,
+                {
+                    GameFoldersDialogFragment().show(
+                        childFragmentManager,
+                        GameFoldersDialogFragment.TAG
+                    )
+                },
+                details = homeViewModel.gamesDir
+            ),
+            HomeSetting(
+                R.string.select_citra_user_folder,
+                R.string.select_citra_user_folder_home_description,
+                R.drawable.ic_home,
+                { PermissionsHandler.compatibleSelectDirectory(mainActivity.openCitraDirectory) },
+                details = homeViewModel.userDir
+            ),
+            HomeSetting(
+                R.string.setup_system_files,
+                R.string.setup_system_files_description,
+                R.drawable.ic_system_update,
+                {
+                    exitTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
+                    parentFragmentManager.primaryNavigationFragment?.findNavController()
+                        ?.navigate(R.id.action_homeSettingsFragment_to_systemFilesFragment)
+                }
+            ),
+            HomeHeading(R.string.gp_home_driver),
+            HomeSetting(
+                R.string.gpu_driver_manager,
+                R.string.install_gpu_driver_description,
+                R.drawable.ic_install_driver,
+                {
+                    binding.root.findNavController()
+                        .navigate(R.id.action_homeSettingsFragment_to_driverManagerFragment)
+                },
+                { GpuDriverHelper.supportsCustomDriverLoading() },
+                R.string.custom_driver_not_supported,
+                R.string.custom_driver_not_supported_description,
+                driverViewModel.selectedDriverMetadata
+            ),
+            HomeHeading(R.string.gp_home_network),
+            HomeSetting(
+                R.string.multiplayer,
+                R.string.multiplayer_description,
+                R.drawable.ic_multiplayer,
+                { mainActivity.displayMultiplayerDialog() }
             ),
             HomeSetting(
                 R.string.artic_base_connect,
@@ -145,28 +217,7 @@ class HomeSettingsFragment : Fragment() {
                     }
                 }
             ),
-            HomeSetting(
-                R.string.multiplayer,
-                R.string.multiplayer_description,
-                R.drawable.ic_multiplayer,
-                { mainActivity.displayMultiplayerDialog() }
-            ),
-            HomeSetting(
-                R.string.install_game_content,
-                R.string.install_game_content_description,
-                R.drawable.ic_install,
-                { mainActivity.showCiaInstaller() }
-            ),
-            HomeSetting(
-                R.string.setup_system_files,
-                R.string.setup_system_files_description,
-                R.drawable.ic_system_update,
-                {
-                    exitTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
-                    parentFragmentManager.primaryNavigationFragment?.findNavController()
-                        ?.navigate(R.id.action_homeSettingsFragment_to_systemFilesFragment)
-                }
-            ),
+            HomeHeading(R.string.gp_home_maintenance),
             HomeSetting(
                 R.string.gp_feedback,
                 R.string.gp_feedback_description,
@@ -178,44 +229,6 @@ class HomeSettingsFragment : Fragment() {
                 R.string.share_log_description,
                 R.drawable.ic_share,
                 { shareLog() }
-            ),
-            HomeSetting(
-                R.string.gpu_driver_manager,
-                R.string.install_gpu_driver_description,
-                R.drawable.ic_install_driver,
-                {
-                    binding.root.findNavController()
-                        .navigate(R.id.action_homeSettingsFragment_to_driverManagerFragment)
-                },
-                { GpuDriverHelper.supportsCustomDriverLoading() },
-                R.string.custom_driver_not_supported,
-                R.string.custom_driver_not_supported_description,
-                driverViewModel.selectedDriverMetadata
-            ),
-            HomeSetting(
-                R.string.select_citra_user_folder,
-                R.string.select_citra_user_folder_home_description,
-                R.drawable.ic_home,
-                { PermissionsHandler.compatibleSelectDirectory(mainActivity.openCitraDirectory) },
-                details = homeViewModel.userDir
-            ),
-            HomeSetting(
-                R.string.select_games_folder,
-                R.string.select_games_folder_description,
-                R.drawable.ic_add,
-                {
-                    GameFoldersDialogFragment().show(
-                        childFragmentManager,
-                        GameFoldersDialogFragment.TAG
-                    )
-                },
-                details = homeViewModel.gamesDir
-            ),
-            HomeSetting(
-                R.string.preferences_theme,
-                R.string.theme_and_color_description,
-                R.drawable.ic_palette,
-                { SettingsActivity.launch(requireContext(), CitraSettings.SECTION_THEME, "") }
             ),
             if (!BuildUtil.supportsGpUpdates) {
                 null
@@ -229,6 +242,12 @@ class HomeSettingsFragment : Fragment() {
                 )
             },
             HomeSetting(
+                R.string.preferences_theme,
+                R.string.theme_and_color_description,
+                R.drawable.ic_palette,
+                { SettingsActivity.launch(requireContext(), CitraSettings.SECTION_THEME, "") }
+            ),
+            HomeSetting(
                 R.string.about,
                 R.string.about_description,
                 R.drawable.ic_info_outline,
@@ -237,14 +256,20 @@ class HomeSettingsFragment : Fragment() {
                     parentFragmentManager.primaryNavigationFragment?.findNavController()
                         ?.navigate(R.id.action_homeSettingsFragment_to_aboutFragment)
                 }
-            )
+            ),
         )
 
         binding.homeSettingsList.apply {
             layoutManager = GridLayoutManager(
                 requireContext(),
                 resources.getInteger(R.integer.game_grid_columns)
-            )
+            ).apply {
+                val columns = spanCount
+                spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                    override fun getSpanSize(position: Int) =
+                        if (optionsList[position] is HomeHeading) columns else 1
+                }
+            }
             adapter = HomeSettingAdapter(
                 requireActivity() as AppCompatActivity,
                 viewLifecycleOwner,

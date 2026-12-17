@@ -35,6 +35,7 @@
 #include "core/memory.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/frame_state_dump.h"
+#include "video_core/heuristics/texture_sampling.h"
 #include "video_core/pica/output_vertex.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/pica_core_internal.h"
@@ -1064,9 +1065,7 @@ bool PicaCore::RepeatDrawKey(bool is_indexed, u64& key) {
                     return fail(OwnColourRead);
                 }
                 // A filtered read takes in the texel beside as well
-                const bool linear =
-                    texture.config.mag_filter == TexturingRegs::TextureConfig::Linear ||
-                    texture.config.min_filter == TexturingRegs::TextureConfig::Linear;
+                const bool linear = VideoCore::Sampling::LinearFootprint(texture.config);
                 const f32 margin = linear ? 1.f : 0.f;
                 if (low.x * width - margin < static_cast<f32>(area.left) ||
                     high.x * width + margin > static_cast<f32>(area.right) ||

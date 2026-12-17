@@ -58,6 +58,8 @@ internal class GameBezel(
     private val enabled get() = prefs.getBoolean("enabled", true)
     private val key get() = "$layout/$id"
     private val opacity get() = prefs.getInt("alpha:$layout", 100).coerceIn(0, 100)
+    private val split get() = prefs.getBoolean("split:$key", false)
+    private var backgrounds: Pair<Bitmap?, Bitmap?>? = null
     private val automatic get() = prefs.getBoolean("ini:$key", true)
     private var draw: Job? = null
     private var importing: Job? = null
@@ -90,6 +92,10 @@ internal class GameBezel(
     }
 
     private fun hide() {
+        if (backgrounds != null) {
+            backgrounds = null
+            ScreenBezelView.display(null, 1f)
+        }
         image.setImageDrawable(null)
         image.visibility = View.GONE
         current = null
@@ -113,24 +119,64 @@ internal class GameBezel(
         return opts
     }
 
-    private fun decode(file: File, info: BitmapFactory.Options): Bitmap {
+    private fun decode(file: File, info: BitmapFactory.Options, parts: Int = 1): Bitmap {
         val budget = (Runtime.getRuntime().maxMemory() / 64).coerceIn(512000L, 4194304L)
         val opts = BitmapFactory.Options().apply {
-            inSampleSize = BezelFiles.sample(info.outWidth, info.outHeight, budget)
+            inSampleSize = BezelFiles.sample(info.outWidth, info.outHeight, budget / parts)
             inScaled = false
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         return checkNotNull(BitmapFactory.decodeFile(file.path, opts))
     }
 
+    private fun screenFile(files: BezelFiles.Target, side: String) =
+        File(files.dir, "screens/$id-$side.png")
+
+    private fun refreshScreens(files: BezelFiles.Target) {
+        val requested = key
+        val top = prefs.getBoolean("top:$requested", true)
+        val bottom = prefs.getBoolean("bottom:$requested", true)
+        val previous = lastImage
+        draw = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                imageIo.withLock {
+                    ensureActive()
+                    val sources = listOf(screenFile(files, "top").takeIf { top },
+                        screenFile(files, "bottom").takeIf { bottom })
+                    val fingerprint = sources.joinToString("|") { file ->
+                        file?.let { "${it.path}:${it.lastModified()}:${it.length()}" }.orEmpty()
+                    }
+                    if (fingerprint == previous) return@withLock null
+                    fun load(file: File?) = file?.takeIf { it.isFile }?.let {
+                        runCatching { decode(it, bounds(it), parts = 2) }.getOrNull()
+                    }
+                    val upper = load(sources[0])
+                    ensureActive()
+                    fingerprint to (upper to load(sources[1]))
+                }
+            }
+            if (closed || requested != key || !split || !enabled) return@launch
+            if (result != null) {
+                lastImage = result.first
+                backgrounds = result.second
+            }
+            image.visibility = View.VISIBLE
+            ScreenBezelView.display(backgrounds, opacity / 100f)
+        }
+    }
+
     fun refresh() {
         if (closed || active.get() !== this) return
         draw?.cancel()
         val requested = layout
-        if (requested != lastLayout || !enabled) hide()
+        if (requested != lastLayout || !enabled || split != (backgrounds != null)) hide()
         lastLayout = requested
         if (!enabled) return
         val files = target()
+        if (split) {
+            refreshScreens(files)
+            return
+        }
         val preferred = prefs.getString(key, null)
         val portrait = vertical
         val useIni = automatic && custom
@@ -168,8 +214,40 @@ internal class GameBezel(
     }
 
     private fun select(value: String?) {
-        prefs.edit().putBoolean("enabled", true).putString(key, value).apply()
+        prefs.edit().putBoolean("enabled", true).putBoolean("split:$key", false).putString(key, value).apply()
         refresh()
+    }
+
+    private fun screenMenu() {
+        val requested = key
+        val actions = mutableListOf<() -> Unit>()
+        val labels = mutableListOf<String>()
+        for (side in listOf("top", "bottom")) {
+            val title = if (side == "top") t("上屏", "Top") else t("下屏", "Bottom")
+            labels += t("导入${title}背景 PNG", "Import $title PNG")
+            actions.add { pick("$requested|$side") }
+            val visible = prefs.getBoolean("$side:$requested", true)
+            if (screenFile(target(), side).isFile) {
+                labels += if (visible) t("隐藏$title", "Hide $title") else t("显示$title", "Show $title")
+                actions.add {
+                    prefs.edit().putBoolean("$side:$requested", !visible)
+                        .putBoolean("split:$requested", true).putBoolean("enabled", true).apply()
+                    refresh()
+                }
+            }
+        }
+        if (split || labels.size > 2) {
+            labels += if (split) t("恢复整张遮罩", "Restore full bezel")
+                else t("使用分屏背景", "Use separate backgrounds")
+            actions.add {
+                prefs.edit().putBoolean("split:$requested", !split).putBoolean("enabled", true).apply()
+                refresh()
+            }
+        }
+        MaterialAlertDialogBuilder(context)
+            .setTitle(t("分屏背景 · 仅填充游戏画面外的留白", "Screen backgrounds · margins only"))
+            .setItems(labels.toTypedArray()) { _, i -> if (requested == key) actions[i]() }
+            .setNegativeButton(android.R.string.cancel, null).show()
     }
 
     fun show() {
@@ -184,6 +262,7 @@ internal class GameBezel(
             refresh()
         }
         action(t("设置布局默认 PNG（保留游戏选择）", "Set layout PNG (keep game choice)")) { pick("$key|default") }
+        action(t("分屏背景（当前游戏）", "Separate backgrounds for this game")) { screenMenu() }
         action(t("当前游戏的 PNG", "Set PNG for this game")) { pick("$key|game") }
         action(t("使用布局默认遮罩", "Use layout default")) { select("default") }
         action(t("自动匹配游戏、分组或默认遮罩", "Auto match game, group or default")) { select(null) }
@@ -218,12 +297,16 @@ internal class GameBezel(
         slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
                 image.alpha = value / 100f
+                backgrounds?.let { ScreenBezelView.display(it, image.alpha) }
                 dialog.setTitle(t("不透明度 ", "Opacity ") + "$value%")
             }
             override fun onStartTrackingTouch(bar: SeekBar) = Unit
             override fun onStopTrackingTouch(bar: SeekBar) = Unit
         })
-        dialog.setOnDismissListener { image.alpha = opacity / 100f }
+        dialog.setOnDismissListener {
+            image.alpha = opacity / 100f
+            backgrounds?.let { ScreenBezelView.display(it, image.alpha) }
+        }
         dialog.show()
     }
 
@@ -263,6 +346,7 @@ internal class GameBezel(
         val type = request.substringAfter('|')
         val isIni = type.startsWith("ini:")
         val png = when {
+            type == "top" || type == "bottom" -> screenFile(files, type)
             type == "game" -> files.game
             type == "default" -> files.default
             type.startsWith("group:") -> files.group(type.substringAfter(':'))
@@ -335,6 +419,11 @@ internal class GameBezel(
             when {
                 isIni -> {
                     prefs.edit().putBoolean("ini:$key", true).apply()
+                    refresh()
+                }
+                type == "top" || type == "bottom" -> {
+                    prefs.edit().putBoolean("enabled", true).putBoolean("split:$key", true)
+                        .putBoolean("$type:$key", true).apply()
                     refresh()
                 }
                 type == "game" -> select(null)

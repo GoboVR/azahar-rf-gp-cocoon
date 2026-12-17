@@ -26,6 +26,7 @@
 #include "common/zstd_compression.h"
 #include "core/file_sys/disk_archive.h"
 #include "core/file_sys/path_parser.h"
+#include "core/file_sys/romfs_reader.h"
 #include "core/file_sys/savedata_archive.h"
 
 TEST_CASE("SplitFilename83 Sanity", "[common]") {
@@ -147,6 +148,55 @@ TEST_CASE("ZstdIStreamBuf detects corruption, truncation, and IO errors", "[comm
         is.exceptions(std::ios_base::badbit);
         char c = 0;
         REQUIRE_THROWS_AS(is.read(&c, 1), std::runtime_error);
+    }
+}
+
+TEST_CASE("RomFS rejects failed reads without caching bad pages", "[core][file_sys]") {
+    struct FaultFile final : FileUtil::IOFile {
+        u64 GetSize() const override {
+            return 2 * 8192 + 17;
+        }
+        std::size_t ReadAtImpl(void* dst, std::size_t count, std::size_t offset) override {
+            ++reads;
+            if (offset == fail_at) {
+                return short_read ? count - 1 : std::numeric_limits<std::size_t>::max();
+            }
+            std::memset(dst, 0x5a, count);
+            return count;
+        }
+        std::size_t fail_at{};
+        unsigned reads{};
+        bool short_read{};
+    };
+    for (bool encrypted : {false, true}) {
+        auto file = std::make_unique<FaultFile>();
+        auto& io = *file;
+        FileSys::DirectRomFSReader reader{std::move(file), encrypted};
+        std::array<u8, 8193> out{};
+        CHECK(reader.ReadFile(0, out.size(), out.data()) == 0);
+        CHECK(reader.ReadFile(0, 5, out.data()) == 0);
+        CHECK(out.front() == 0);
+        io.fail_at = 8192;
+        CHECK(reader.ReadFile(8190, 6, out.data()) == 2);
+        CHECK(out[2] == 0);
+        io.short_read = true;
+        CHECK(reader.ReadFile(8192, 4, out.data()) == 0);
+        io.fail_at = reader.GetSize();
+        REQUIRE(reader.ReadFile(8192, 4, out.data()) == 4);
+        const auto count = io.reads;
+        CHECK(reader.ReadFile(8192, 4, out.data()) == 4);
+        CHECK(io.reads == count);
+        CHECK(reader.CacheReady(16384, 8192));
+        CHECK_FALSE(reader.CacheReady(16384, out.size()));
+        CHECK(reader.ReadFile(16384, out.size(), out.data()) == 17);
+        CHECK(io.reads == count + 1);
+        const auto tail = out;
+        CHECK(reader.ReadFile(16384, 20, out.data()) == 17);
+        CHECK(io.reads == count + 2);
+        CHECK(std::equal(tail.begin(), tail.begin() + 17, out.begin()));
+        CHECK(reader.ReadFile(16383, 8192, out.data()) == 18);
+        CHECK(io.reads == count + 2);
+        CHECK(reader.ReadFile(reader.GetSize() + 1, 4, out.data()) == 0);
     }
 }
 

@@ -39,9 +39,106 @@ internal object CrashReport {
         """^\[\s*[0-9.]+\] ([A-Za-z0-9_.]{1,32}) <(Error|Critical)> [A-Za-z0-9_./-]{1,180}\.(?:cpp|h|cc):[A-Za-z_0-9()~]+:(\d{1,6}): """
     )
     enum class Result { SENT, CONFLICT, LIMITED, INVALID, FAILED }
+    private const val MAX_REPORT_BYTES = 16 * 1024
     data class Draft(val id: String, val reason: String, val json: String, val file: File, val sent: Boolean) {
         val submission get() = File(file.parentFile, file.name + ".submission")
         val prompt get() = !sent && reason !in setOf("unknown", "stop", "memory")
+    }
+
+    // Read only known native sites. The optional write operand is deliberately not captured.
+    private val timestamp = """\[ *[0-9]{1,10}\.[0-9]{1,6}\] """
+    private val memorySite = Regex(
+        timestamp + """HW\.Memory <Error> core/memory\.cpp:UnmappedAccess:\d{1,6}: unmapped (Read|Write)(8|16|32|64)""" +
+            """(?: 0x[0-9A-F]{8,16})? @ (0x[0-9A-F]{8}) at PC (0x[0-9A-F]{8})"""
+    )
+    private val exceptionSite = Regex(timestamp + """Core <Critical> core/arm/exception_handler\.cpp:LogException:\d{1,6}: *""")
+    private val gpuSite = Regex(
+        timestamp + """Render\.Vulkan <Critical> common/gpu_fault\.h:Report:\d{1,6}: \[Compat1] fault=(100[123]) """ +
+            """stage=([A-Za-z ]{1,40}) result=(-?\d{1,10}) .{0,512}"""
+    )
+    private val gpuStages = setOf(
+        "present pipeline", "optional pipeline", "cursor pipeline", "graphics pipeline",
+        "Compute pipeline", "Depth stencil blit pipeline", "Filter pipeline", "shader module",
+        "present", "acquire", "direct acquire", "presentation submit", "presentation image",
+        "presentation fence", "texture image", "buffer allocation", "command buffer allocation",
+        "descriptor set allocation", "command worker", "game launch or execution"
+    )
+    private val gpuReasons = mapOf("vk_lost" to "1001", "vk_capacity" to "1002", "driver" to "1003")
+
+    private fun gpuDetail(body: String, reason: String): String? {
+        val match = gpuSite.matchEntire(body) ?: return null
+        val (fault, stage, code) = match.destructured
+        if (gpuReasons[reason] != fault || stage !in gpuStages) return null
+        val result = code.toIntOrNull() ?: return null
+        val expected = when (result) {
+            -4 -> "vk_lost"
+            -1, -2 -> "vk_capacity"
+            else -> "driver"
+        }
+        if (expected != reason) return null
+        val detail = when {
+            result != 0 -> "vk=$result"
+            body.endsWith(" result=0 Driver returned a null pipeline") -> "null_handle"
+            body.endsWith(" result=0 Missing shader module") ||
+                body.endsWith(" result=0 Required shader unavailable") -> "missing_shader"
+            else -> return null
+        }
+        return stage.lowercase().replace(' ', '_') + " " + detail
+    }
+
+    private val eventCode = Regex("""[A-Za-z0-9_.]{1,32}\.(?:Error|Critical)\.[0-9]{1,6}""")
+
+    // Recheck the private retry file before sharing or sending, including after an upgrade.
+    private fun validStoredField(key: String, value: JsonPrimitive): Boolean {
+        val text = value.content
+        return when (key) {
+            "id", "build", "game", "reason" -> true // already compared to the archive
+            "variant" -> value.isString && (text == "main" || text == "solo")
+            "versionCode", "androidApi", "ramMiB", "seconds" ->
+                !value.isString && text.toLongOrNull()?.let { it >= 0 } == true
+            "model", "VK_DRIVER", "VK_DEVICE", "VK_VERSION" -> value.isString && safe.matches(text)
+            "Core_UseCpuJit", "Renderer_UseShaderJit", "Renderer_DynamicResolution" ->
+                value.isString && text in listOf("true", "false", "0", "1")
+            "Renderer_UseResolutionFactor" -> value.isString && scale.matches(text)
+            "events" -> value.isString && text.split(',', limit = 17).let {
+                it.size <= 16 && it.all(eventCode::matches)
+            }
+            else -> false
+        }
+    }
+
+    // A core fault needs both the access and a matching exception in this launch.
+    // Skip unrelated exceptions, stack dumps and any addresses from the host process.
+    private fun diagnostic(reason: String, tail: String): Pair<String, String>? {
+        if (reason != "core" && reason !in gpuReasons) return null
+        var access: MatchResult? = null
+        var remaining = 0
+        for (line in tail.lineSequence()) {
+            if (remaining > 0) {
+                remaining--
+                if (line.startsWith("Exception Type: ")) {
+                    val (op, bits, address, pc) = (access ?: return null).destructured
+                    if (line != "Exception Type: Unmapped $op") return null
+                    return "guestFault" to "$op$bits @ $address PC $pc"
+                }
+                if (line.startsWith('[')) return null
+                continue
+            }
+            if (line.length > 800) continue
+            if (reason == "core") {
+                if (line.contains("] HW.Memory <Error> ")) {
+                    access = memorySite.matchEntire(line)?.takeIf {
+                        (it.groupValues[1] == "Write") == line.substringBefore(" @ ").contains(" 0x")
+                    }
+                } else if (access != null && line.contains("] Core <Critical> ") &&
+                    exceptionSite.matches(line)) {
+                    remaining = 3 // optional thread and process lines, then exception type
+                }
+            } else if (line.contains("] Render.Vulkan <Critical> ")) {
+                gpuDetail(line, reason)?.let { return "gpuFault" to it }
+            }
+        }
+        return null
     }
 
     fun prepare(file: File, model: String, sdk: Int, ram: Long, variant: String): Draft? {
@@ -56,8 +153,22 @@ internal object CrashReport {
         // Each local archive gets an unrelated, retry-stable ID. No stable device identifier.
         val id = UUID.nameUUIDFromBytes(file.name.toByteArray()).toString()
         val submission = File(file.parentFile, file.name + ".submission")
+        val log = text.substringAfter("\n\n")
+        val last = log.lastIndexOf("[RF-Draw] title=")
+        val verified = field("sessionVerified") == "1"
+        val sessionTail = when {
+            last < 0 -> log
+            log.startsWith("[RF-Draw] title=$game ", last) -> log.substring(last)
+            else -> ""
+        }
+        val details = buildJsonObject {
+            if (verified && sessionTail.isNotEmpty()) {
+                diagnostic(reason, sessionTail)?.let { (name, value) -> put(name, value) }
+                CrashContext.details(header, sessionTail).forEach { (name, value) -> put(name, value) }
+            }
+        }
         if (submission.exists()) {
-            if (submission.length() !in 1L..4120L) return null
+            if (submission.length() !in 1L..(MAX_REPORT_BYTES + 8L)) return null
             val stored = submission.readText()
             val json = stored.substringAfter('\n')
             val state = stored.substringBefore('\n')
@@ -65,28 +176,25 @@ internal object CrashReport {
             val parsed = runCatching { Json.parseToJsonElement(json) }.getOrNull() as? JsonObject ?: return null
             if (parsed["id"] != JsonPrimitive(id) || parsed["game"] != JsonPrimitive(game) ||
                 parsed["build"] != JsonPrimitive(build) || parsed["reason"] != JsonPrimitive(reason) ||
-                parsed.values.any { it !is JsonPrimitive }) return null
+                parsed.toString() != json || json.toByteArray().size > MAX_REPORT_BYTES ||
+                parsed.any { (key, value) ->
+                    details[key] != value && (value !is JsonPrimitive || !validStoredField(key, value))
+                }
+            ) return null
             return Draft(id, reason, json, file, state == "sent")
         }
-        val log = text.substringAfter("\n\n")
-        val last = log.lastIndexOf("[RF-Draw] title=")
-        val verified = field("sessionVerified") == "1"
         // Old recovered reports cannot establish a session boundary even if
         // the OS now supplies a trustworthy duration for the preceding process.
         val legacy = reason !in setOf("java", "native", "anr", "memory", "stop", "unknown") &&
             field("logOffset") == null && field("elapsedMs") != null &&
             last >= 0 && last == log.indexOf("[RF-Draw] title=")
-        val tail = when {
-            !verified && !legacy -> ""
-            last >= 0 && log.startsWith("[RF-Draw] title=$game ", last) -> log.substring(last)
-            verified && last < 0 -> log
-            else -> ""
-        }
+        val tail = if (verified || legacy) sessionTail else ""
         // Keep the newest unique sites per severity with bounded memory.
         val errors = linkedSetOf<String>()
         val critical = linkedSetOf<String>()
         for (line in tail.lineSequence()) {
             val parts = site.find(line)?.groupValues ?: continue
+            if (parts[1] !in CrashContext.modules) continue
             val bucket = if (parts[2] == "Critical") critical else errors
             val code = "${parts[1]}.${parts[2]}.${parts[3]}"
             bucket.remove(code)
@@ -115,8 +223,10 @@ internal object CrashReport {
                 put("Renderer_UseResolutionFactor", it)
             }
             if (events.isNotEmpty()) put("events", events)
-        }.toString()
-        return Draft(id, reason, json, file, false)
+        }
+        val payload = JsonObject(json + details).toString()
+        check(payload.toByteArray().size <= MAX_REPORT_BYTES)
+        return Draft(id, reason, payload, file, false)
     }
 
     // Only written after explicit confirmation. Retrying must send the exact
@@ -150,7 +260,7 @@ internal object CrashReport {
         val url = URL(endpoint)
         require(url.protocol == "https" && url.userInfo == null && url.path == "/v1/report")
         val bytes = draft.json.toByteArray()
-        require(bytes.size <= 4096)
+        require(bytes.size <= MAX_REPORT_BYTES)
         if (draft.sent) return Result.SENT
         if (draft.submission.exists()) {
             val prior = draft.submission.readText()

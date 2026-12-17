@@ -164,16 +164,20 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
             override fun getNewListSize() = newSettings?.size ?: 0
 
             override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
-                val oldItem = oldSettings?.get(oldItemPosition)?.setting
-                val newItem = newSettings?.get(newItemPosition)?.setting
-                return oldItem?.key == newItem?.key
+                val oldItem = oldSettings?.get(oldItemPosition) ?: return false
+                val newItem = newSettings?.get(newItemPosition) ?: return false
+                // Headers, submenus and actions have no configuration key.
+                return oldItem.type == newItem.type && oldItem.nameId == newItem.nameId &&
+                    oldItem.setting?.key == newItem.setting?.key
             }
 
             override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
                 val oldItem = oldSettings?.get(oldItemPosition)
                 val newItem = newSettings?.get(newItemPosition)
 
-                if (oldItem == null || newItem == null || oldItem.type != newItem.type) {
+                if (oldItem == null || newItem == null || oldItem.type != newItem.type ||
+                    oldItem.descriptionId != newItem.descriptionId
+                ) {
                     return false
                 }
 
@@ -431,6 +435,13 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
 
     fun onInputBindingClick(item: InputBindingSetting, position: Int) {
         val activity = fragmentView.activityView as FragmentActivity
+        if (item.inputSetting.isQuickState) {
+            QuickStateDialog(activity, item) {
+                notifyItemChanged(position)
+                fragmentView.onSettingChanged()
+            }.show()
+            return
+        }
         MotionBottomSheetDialogFragment.newInstance(
             item,
             { closeDialog() },

@@ -32,6 +32,8 @@
       update_document_location, "updateDocumentLocation",                                          \
       "(Ljava/lang/String;Ljava/lang/String;)Z")                                                   \
     V(GetBuildFlavor, std::string, (), get_build_flavor, "getBuildFlavor", "()Ljava/lang/String;") \
+    V(OnStateSaved, void, (std::uint64_t title, std::uint64_t token), on_state_saved,              \
+      "onStateSaved", "(JJ)V")                                                                    \
     V(IsPortraitMode, bool, (), is_portrait_mode, "isPortraitMode", "()Z")                         \
     V(IsUsingAngleForOpenGL, bool, (), is_using_angle_for_opengl, "isUsingAngleForOpenGL", "()Z")  \
     V(MoveFile, bool,                                                                              \

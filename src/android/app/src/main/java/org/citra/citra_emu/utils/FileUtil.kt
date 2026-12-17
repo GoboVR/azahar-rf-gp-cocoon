@@ -366,18 +366,37 @@ object FileUtil {
             val destinationUri = Uri.parse(destinationPath)
             val files: MutableList<Pair<CheapDocument, DocumentFile>> = ArrayList()
             val destination = requireNotNull(DocumentFile.fromTreeUri(context, destinationUri))
-            val dirs = ArrayDeque<Pair<Uri, DocumentFile>>()
-            val visited = HashSet<Uri>()
+            val resolver = context.contentResolver
+            val sameProvider = sourceUri.authority == destinationUri.authority
+            val sourceId = DocumentsContract.getTreeDocumentId(sourceUri)
             val targetId = DocumentsContract.getTreeDocumentId(destinationUri)
+            if (sameProvider) {
+                val sourceRoot = DocumentsContract.buildDocumentUriUsingTree(sourceUri, sourceId)
+                check(sourceId != targetId)
+                try {
+                    check(!DocumentsContract.isChildDocument(resolver, sourceRoot, destination.uri))
+                    check(!DocumentsContract.isChildDocument(resolver, destination.uri, sourceRoot))
+                } catch (_: UnsupportedOperationException) {
+                    // Fall back to the document ID checks below.
+                }
+            }
+
+            // Some providers cannot answer ancestry queries. Check the whole copy plan
+            // against source identities before any destination can be truncated.
+            val dirs = ArrayDeque<Pair<Uri, DocumentFile>>()
+            val sourceIds = hashSetOf(sourceId)
             dirs.addLast(sourceUri to destination)
             while (dirs.isNotEmpty()) {
                 val (fromUri, toDir) = dirs.removeFirst()
-                check(visited.add(fromUri))
                 listener?.onSearchProgress(fromUri.path.orEmpty())
                 for (document in listFiles(fromUri, true)) {
-                    if (document.uri.authority == destinationUri.authority &&
-                        DocumentsContract.getDocumentId(document.uri) == targetId
-                    ) continue
+                    val id = DocumentsContract.getDocumentId(document.uri)
+                    check(!sameProvider || id != targetId)
+                    if (document.isDirectory) {
+                        check(sourceIds.add(id))
+                    } else if (sameProvider) {
+                        sourceIds.add(id)
+                    }
                     val filename = document.filename
                     val target = requireNotNull(toDir.findFile(filename) ?: if (document.isDirectory) {
                         toDir.createDirectory(filename)
@@ -386,16 +405,19 @@ object FileUtil {
                     })
                     check(target.isDirectory == document.isDirectory && target.name == filename)
                     if (document.isDirectory) {
+                        check(!sameProvider || DocumentsContract.getDocumentId(target.uri) != sourceId)
                         dirs.addLast(document.uri to target)
                     } else {
                         files.add(document to target)
                     }
                 }
             }
+            if (sameProvider) {
+                for ((_, target) in files) {
+                    check(DocumentsContract.getDocumentId(target.uri) !in sourceIds)
+                }
+            }
             files.forEachIndexed { index, (source, target) ->
-                check(source.uri.authority != target.uri.authority ||
-                    DocumentsContract.getDocumentId(source.uri) != DocumentsContract.getDocumentId(target.uri))
-                val resolver = context.contentResolver
                 requireNotNull(resolver.openInputStream(source.uri)).use { input ->
                     requireNotNull(resolver.openOutputStream(target.uri, "wt")).use { output ->
                         input.copyTo(output)

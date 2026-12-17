@@ -11,6 +11,7 @@
 #include "common/common_types.h"
 #include "video_core/renderer_vulkan/image_pool_policy.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_image_reuse_policy.h"
 
 VK_DEFINE_HANDLE(VmaVirtualBlock)
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaVirtualAllocation)
@@ -26,6 +27,7 @@ struct ImagePlace {
     /// What the block's bookkeeping calls its part
     VmaVirtualAllocation part{};
     VkDeviceSize size{};
+    VkDeviceSize alignment{};
 
     explicit operator bool() const {
         return memory != VkDeviceMemory{};
@@ -62,6 +64,7 @@ public:
 
     /// Destroys an image made here and frees its part of the block
     void Destroy(VkImage image, ImagePlace& place);
+    void ResetReuse();
 #ifdef GP_PERFLAB
     void SampleBlocks(VkDeviceSize& used, VkDeviceSize& reserved);
 #endif
@@ -80,6 +83,7 @@ private:
     /// Asks the driver for a block; `how` says for the log who does
     VkResult MakeBlock(Block& block, const char* how);
     void FreeBlock(const Block& block);
+    bool ReuseRetired();
     /// The thread that asks ahead, and gives back the blocks left empty
     void Work();
     void TrimIdle(std::unique_lock<std::mutex>& lock);
@@ -96,8 +100,11 @@ private:
     std::condition_variable wake;
     std::condition_variable grown;
     std::vector<Block> blocks;
-    /// Blocks left empty that are to be given back to the driver
-    std::vector<VkDeviceMemory> retired;
+    /// Empty blocks remain reusable until the worker takes ownership under mutex.
+    std::vector<Block> retired;
+    ImageReusePolicy reuse;
+    u32 reused{};
+    u32 fragmented_waits{};
     /// What is free in all the blocks together
     VkDeviceSize free_bytes{};
     /// A block is being asked for ahead

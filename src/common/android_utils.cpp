@@ -250,6 +250,16 @@ std::string GetBuildFlavor() {
     return result;
 }
 
+void OnStateSaved(std::uint64_t title, std::uint64_t token) {
+    auto env = GetEnvForThread();
+    env->CallStaticVoidMethod(native_library, on_state_saved, static_cast<jlong>(title),
+                              static_cast<jlong>(token));
+    // An optional thumbnail must never turn a committed save into an error.
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}
+
 bool IsPortraitMode() {
     auto env = GetEnvForThread();
     return (JNI_FALSE != env->CallStaticBooleanMethod(native_library, is_portrait_mode));

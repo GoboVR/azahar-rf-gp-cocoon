@@ -10,6 +10,7 @@
 #include <cstring>
 #include "common/hash.h"
 #include "common/logging/log.h"
+#include "common/scope_exit.h"
 #include "common/trace_markers.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -34,14 +35,9 @@ bool RasterizerVulkan::StandInOnCpu(u32 vertices) {
         stand_in_cpu_vertices + vertices > STAND_IN_CPU_VERTICES_A_FRAME) {
         return false;
     }
-    // What will draw the triangles: the stand-in, where it is in use and knows the draw, if the
-    // draw's own fragment shader cannot. Without the stand-in only that shader can, in a
-    // pipeline with the pass-through vertex shader: the draw is taken if that pipeline is there
-    // now, which it is when only the vertex side was missing (the fragment part is built, and
-    // the two are put together without the driver compiling anything). A GPU the stand-in is
-    // not used on, one that cannot shade coarsely, left every such draw out.
-    const bool stand_in_draws = stand_in && StandInEntryOfDraw(StandInRateOfDraw()) != nullptr;
-    if (!stand_in_draws && !OwnPipelineForCpuVertices()) {
+    // Begin building the actual pass-through pipeline while the CPU shades vertices.
+    // Without a compatible stand-in, only accept an already usable game pipeline.
+    if (!PrepareCpuPipeline()) {
         return false;
     }
     if (stand_in_cpu_draw) {
@@ -56,22 +52,30 @@ bool RasterizerVulkan::StandInOnCpu(u32 vertices) {
     return true;
 }
 
-bool RasterizerVulkan::OwnPipelineForCpuVertices() {
+bool RasterizerVulkan::PrepareCpuPipeline() {
     // The pipeline DrawTriangles will ask for: the draw's state and fragment shader as they are
     // now, with what triangles shaded here are drawn with
     const PipelineCache::ChosenShader vs = pipeline_cache.ChosenFor(ProgramType::VS);
     const PipelineCache::ChosenShader gs = pipeline_cache.ChosenFor(ProgramType::GS);
+    const auto fs = pipeline_cache.ChosenFor(ProgramType::FS);
+    SCOPE_EXIT({
+        pipeline_cache.RestoreShader(ProgramType::VS, vs);
+        pipeline_cache.RestoreShader(ProgramType::GS, gs);
+        pipeline_cache.RestoreShader(ProgramType::FS, fs);
+    });
+    const u32 rate = stand_in ? StandInRateOfDraw() : 0;
+    const auto* entry = stand_in ? StandInEntryOfDraw(rate) : nullptr;
+    if (entry) {
+        pipeline_cache.RestoreShader(ProgramType::FS, {stand_in->ShaderOf(entry->variant),
+                                                       StandIn::IdOf(entry->variant, rate)});
+    }
     PipelineInfo info = pipeline_info;
     info.state.rasterization.topology.Assign(Pica::PipelineRegs::TriangleTopology::List);
     info.state.vertex_layout = software_layout;
     pipeline_cache.UseTrivialVertexShader(pica.DrawsWide());
     pipeline_cache.UseTrivialGeometryShader();
-    // (Not waited for; if it has to be built, that begins here and it is there for the frames
-    // that follow)
-    GraphicsPipeline* const pipeline = pipeline_cache.FindPipeline(info, false, false);
-    pipeline_cache.RestoreShader(ProgramType::VS, vs);
-    pipeline_cache.RestoreShader(ProgramType::GS, gs);
-    return pipeline != nullptr;
+    const bool urgent = entry != nullptr;
+    return pipeline_cache.FindPipeline(info, urgent, urgent) != nullptr;
 }
 
 void RasterizerVulkan::EndStandInCpuShading() {
@@ -103,6 +107,7 @@ RasterizerVulkan::StandInEntry* RasterizerVulkan::StandInEntryOfDraw(u32 rate) {
         fs.framebuffer.depth_from_viewport.Assign(stand_in_draw.depth_from_viewport);
         fs.texture.rows_from_top.Assign(stand_in_draw.rows_from_top);
         fs.texture.own_pixel.Assign(stand_in_draw.own_pixel);
+        fs.texture.SetUiHd(stand_in_draw.ui_hd);
         if (stand_in_draw.host_scissor &&
             fs.framebuffer.scissor_test_mode == Pica::RasterizerRegs::ScissorMode::Include) {
             fs.framebuffer.scissor_test_mode.Assign(Pica::RasterizerRegs::ScissorMode::Disabled);
@@ -137,10 +142,7 @@ GraphicsPipeline* RasterizerVulkan::FindStandIn(PipelineInfo& info,
     pipeline_cache.RestoreShader(
         ProgramType::FS, {stand_in->ShaderOf(entry.variant), StandIn::IdOf(entry.variant, rate)});
     info = pipeline_info;
-    // Put together from the draw's vertex stage and the stand-in's fragment stage if both are
-    // built. If not, the vertex stage is new as well: the pipeline is built from here on, ahead
-    // of those that draws can be left out for (it needs the vertex stage only, which the
-    // draw's own pipeline waits for too), and the draw is left out this time.
+    // Queue a missing stand-in urgently, but never make BindFound wait for it.
     GraphicsPipeline* const pipeline = pipeline_cache.FindPipeline(info, true, false);
     if (!pipeline || !pipeline->IsDone()) {
         pipeline_cache.RestoreShader(ProgramType::FS, own);

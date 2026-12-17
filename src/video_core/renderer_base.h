@@ -141,7 +141,7 @@ public:
         presentation.NotifyChange();
     }
 
-    void ResetPresentation() {
+    virtual void ResetPresentation() {
         presentation.Reset();
     }
 

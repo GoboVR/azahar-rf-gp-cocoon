@@ -182,7 +182,8 @@ private:
     std::array<std::array<s16, 2>, 4> resample_window{};
     double resample_position = 0.0;
     bool resampling = false;
-    std::vector<s16> resample_input;
+    // The callback stretches or resamples, never both at the same time.
+    std::vector<s16> fifo_input;
     TimeStretcher time_stretcher;
     std::unique_ptr<Sink> sink;
     /// Whether frames may be mixed ahead of the emulation, as the emulation thread last found

@@ -10,6 +10,7 @@
 #include <functional>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -36,6 +37,7 @@
 #include "core/loader/loader.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
+#include "video_core/renderer_vulkan/vk_compiler_worker_policy.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -56,6 +58,21 @@ MICROPROFILE_DEFINE(Vulkan_Bind, "Vulkan", "Pipeline Bind", MP_RGB(192, 32, 32))
 namespace Vulkan {
 
 namespace {
+
+unsigned CompilerWorkersPerPool() {
+    const auto concurrency = std::thread::hardware_concurrency();
+#ifdef __ANDROID__
+    const auto decision = CompilerWorkerPolicy::Resolve(concurrency, sysconf(_SC_PHYS_PAGES),
+                                                        sysconf(_SC_PAGESIZE));
+    if (decision.limited) {
+        LOG_INFO(Render_Vulkan, "Low RAM: {} workers per background pipeline and shader pool",
+                 decision.workers_per_pool);
+    }
+    return decision.workers_per_pool;
+#else
+    return CompilerWorkerPolicy::Resolve(concurrency, 0, 0).workers_per_pool;
+#endif
+}
 
 /// What heads a file of the driver's pipeline cache: the driver it is for, in full (identity_size
 /// bytes follow), then the driver's own data
@@ -262,7 +279,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              RenderManager& renderpass_cache_, DescriptorUpdateQueue& update_queue_)
     : instance{instance_}, scheduler{scheduler_}, renderpass_cache{renderpass_cache_},
       update_queue{update_queue_},
-      num_worker_threads{std::max(std::thread::hardware_concurrency(), 2U) / 2},
+      num_worker_threads{CompilerWorkersPerPool()},
       pipeline_workers{num_worker_threads, "Pipeline workers"},
       urgent_pipeline_workers{2, "Pipeline urgent"},
       shader_workers{num_worker_threads, "Shader workers"},

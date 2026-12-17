@@ -118,6 +118,7 @@ public:
 
     void NotifySurfaceChanged(bool second) override;
 
+    void ResetPresentation() override;
     void SwapBuffers() override;
     void ComposeFrame(u64 vblank) override;
     std::chrono::nanoseconds DisplayRefreshPeriod() const override {
@@ -139,9 +140,10 @@ private:
     void CompileShaders();
     void BuildLayouts();
     void BuildPipelines();
-    /// A pipeline that draws a screen with that fragment shader. Null where the driver cannot
-    /// make it.
-    vk::Pipeline BuildPresentPipeline(vk::ShaderModule fragment_shader, bool blends) const;
+    void ShutdownRenderer();
+    /// Scaling and custom shaders may fall back to the default display pipeline.
+    bool BuildPresentPair(u32 index);
+    vk::Pipeline BuildPresentPipeline(u32 index, bool blends) const;
     void ConfigureFramebufferTexture(TextureInfo& texture,
                                      const Pica::FramebufferConfig& framebuffer);
     void ConfigureRenderPipeline();
@@ -231,8 +233,8 @@ private:
     DescriptorHeap present_heap;
     vk::UniquePipelineLayout present_pipeline_layout;
     /// With blending, and without it
-    std::array<vk::Pipeline, PRESENT_PIPELINES> present_pipelines;
-    std::array<vk::Pipeline, PRESENT_PIPELINES> opaque_present_pipelines;
+    std::array<vk::Pipeline, PRESENT_PIPELINES> present_pipelines{};
+    std::array<vk::Pipeline, PRESENT_PIPELINES> opaque_present_pipelines{};
     /// Whether what is drawn now lets through what is below it
     bool layer_blends{};
     /// Pixels of the frame being drawn for one of the layout
@@ -248,9 +250,9 @@ private:
     std::array<GpuSpanMeter::Sum, 2> reported_copies{};
     u32 report_vblanks{};
     std::chrono::steady_clock::time_point report_start{};
-    std::array<vk::ShaderModule, PRESENT_PIPELINES> present_shaders;
-    std::array<vk::Sampler, 2> present_samplers;
-    vk::ShaderModule present_vertex_shader;
+    std::array<vk::ShaderModule, PRESENT_PIPELINES> present_shaders{};
+    std::array<vk::Sampler, 2> present_samplers{};
+    vk::ShaderModule present_vertex_shader{};
     u32 current_pipeline = 0;
     /// The names of the post-processing shaders that were loaded (or not found or failed), for
     /// CUSTOM_PIPELINE and CUSTOM_ANAGLYPH_PIPELINE; empty for the built-in ones. And their text.

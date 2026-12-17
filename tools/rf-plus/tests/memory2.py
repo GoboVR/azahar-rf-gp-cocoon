@@ -7,8 +7,8 @@ impl = (vk / "vk_image_memory.cpp").read_text(encoding="utf8")
 header = (vk / "vk_image_memory.h").read_text(encoding="utf8")
 
 
-def function(name):
-    start = impl.index("void ImageMemory::" + name + "(")
+def function(name, result="void"):
+    start = impl.index(result + " ImageMemory::" + name + "(")
     return impl[start:impl.index("\n}", start) + 2] + "\n"
 
 
@@ -21,6 +21,7 @@ code = r"""
 #include <vector>
 #include <atomic>
 #include "video_core/renderer_vulkan/image_pool_policy.h"
+#include "video_core/renderer_vulkan/vk_image_reuse_policy.h"
 using namespace Vulkan;
 using namespace std::chrono_literals;
 using namespace Vulkan::ImagePoolPolicy;
@@ -48,7 +49,11 @@ code += header[header.index("    struct Block {"):header.index("    /// Asks the
 code += r"""
     bool stop{},growing{},growth_disabled{},low_ram{true},compact{};
     std::vector<Block> blocks;
-    std::vector<int> retired;
+    std::vector<Block> retired;
+    ImageReusePolicy reuse;
+    unsigned reused{};
+    bool ReuseRetired();
+    void ResetReuse();
     std::mutex mutex;
     std::condition_variable wake,grown;
     Time last_growth{},next_trim{};
@@ -75,6 +80,7 @@ code += r"""
 };
 """
 code += function("TrimIdle") + function("Work")
+code += function("ReuseRetired", "bool") + function("ResetReuse")
 code += r"""
 int main(){
     static_assert(!LowRam(0,4096) && !LowRam(4096,0));
@@ -101,7 +107,7 @@ int main(){
     for(bool* flag : {&pool.stop,&pool.growing,&pool.growth_disabled}) {
         *flag=true;reject();*flag=false;
     }
-    pool.retired.push_back(4);reject();pool.retired.clear();
+    pool.retired.push_back({4,&spare});reject();pool.retired.clear();
     spare.empty=false;reject();spare.empty=true;
     pool.blocks[1].used=4;reject();pool.blocks[1].used=0;
     pool.blocks[1].empty_since=now;reject();pool.blocks[1].empty_since=old;
@@ -124,7 +130,32 @@ int main(){
     lock.unlock();
     worker.join();
     assert(pool.blocks.size()==1 && pool.free_bytes==28*MiB);
-    std::puts("Memory2: RAM boundary, idle age, live blocks, fragmentation, busy guards, unlocked free, regrowth, cooldown and shutdown passed");
+    // The back of the queue drains first. Its only deferred block can be reclaimed
+    // exactly once, with an intact VMA book and exactly one block of free space.
+    ImageMemory pending;
+    std::unique_lock pending_lock{pending.mutex};
+    Book other{true,BlockBytes};
+    pending.retired={{5,&spare},{6,&other}};
+    pending.reuse.Defer(Clock::now());
+    std::thread releaser([&]{ pending.Work(); });
+    assert(pending.grown.wait_for(pending_lock,2s,[&]{return pending.frees==1;}));
+    assert(pending.retired.size()==1 && pending.retired.back().memory==5);
+    assert(pending.ReuseRetired() && !pending.ReuseRetired());
+    assert(pending.blocks.size()==1 && pending.blocks.front().book==&spare);
+    assert(pending.free_bytes==BlockBytes && pending.reused==1);
+    assert(!pending.reuse.Release(Clock::now(),1,false).defer);
+    pending.retired.push_back({7,&other});
+    pending.reuse.Defer(Clock::now());
+    pending_lock.unlock();
+    pending.ResetReuse();
+    pending_lock.lock();
+    assert(pending.grown.wait_for(pending_lock,2s,[&]{return pending.frees==2;}));
+    assert(pending.retired.empty() && !pending.ReuseRetired());
+    pending.stop=true;
+    pending.wake.notify_one();
+    pending_lock.unlock();
+    releaser.join();
+    std::puts("Memory2: RAM boundary, trim, regrowth, reuse, worker handoff, reset and shutdown passed");
 }
 """
 Path(sys.argv[1]).write_text(code, encoding="utf8")

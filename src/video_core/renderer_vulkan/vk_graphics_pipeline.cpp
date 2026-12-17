@@ -484,6 +484,19 @@ bool GraphicsPipeline::BuildNowOrWait() {
     return false;
 }
 
+// Only a cache probe can defer compilation. A failed build must wake its waiters
+// without publishing an empty pipeline or marking a library part as built.
+static vk::UniquePipeline CreateGraphicsPipeline(vk::Device device, vk::PipelineCache cache,
+                                                  const vk::GraphicsPipelineCreateInfo& info) {
+    auto built = device.createGraphicsPipelineUnique(cache, info);
+    if (built.result == vk::Result::eErrorPipelineCompileRequiredEXT &&
+        (info.flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT)) {
+        return {};
+    }
+    RequirePipeline(built.result, built.value.get(), "graphics pipeline");
+    return std::move(built.value);
+}
+
 bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_draw, bool optimize) try {
     if (GpuFault::Failed()) [[unlikely]] {
         if (!optimize) {
@@ -804,7 +817,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         vk::GraphicsPipelineCreateInfo whole_info = pipeline_info;
         whole_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
         auto whole = instance.GetDevice().createGraphicsPipelineUnique(*pipeline_cache, whole_info);
-        if (whole.result == vk::Result::eSuccess) {
+        if (whole.result == vk::Result::eSuccess && whole.value) {
             pipeline = std::move(whole.value);
             found_whole = true;
         }
@@ -886,14 +899,11 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
                         part_cache = vk::PipelineCache{own};
                     }
                 }
-                auto part_result =
-                    instance.GetDevice().createGraphicsPipelineUnique(part_cache, part_info);
-                if (part_result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
+                auto built = CreateGraphicsPipeline(instance.GetDevice(), part_cache, part_info);
+                if (!built) {
                     return nullptr;
                 }
-                ASSERT_MSG(part_result.result == vk::Result::eSuccess,
-                           "Pipeline part creation failed!");
-                part.pipeline = std::move(part_result.value);
+                part.pipeline = std::move(built);
                 part.is_built.store(true, std::memory_order_release);
             }
             spent_ms += ShaderTiming::MsSince(part_start);
@@ -1003,27 +1013,21 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         if (fail_on_compile_required) {
             linked_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
         }
-        auto result =
-            instance.GetDevice().createGraphicsPipelineUnique(*pipeline_cache, linked_info);
-        if (result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
+        auto linked = CreateGraphicsPipeline(instance.GetDevice(), *pipeline_cache, linked_info);
+        if (!linked) {
             return false;
         }
-        ASSERT_MSG(result.result == vk::Result::eSuccess, "Putting a pipeline together failed!");
-        pipeline = std::move(result.value);
+        pipeline = std::move(linked);
         // In the places the log has for what the driver says of a pipeline built in one piece
         whole_feedback.duration = static_cast<u64>(ShaderTiming::MsSince(create_start) * 1e6);
         stage_feedbacks[0].duration = static_cast<u64>(vertex_ms * 1e6);
         stage_feedbacks[1].duration = static_cast<u64>(fragment_ms * 1e6);
     } else {
-        auto result =
-            instance.GetDevice().createGraphicsPipelineUnique(*pipeline_cache, pipeline_info);
-        if (result.result == vk::Result::eSuccess) {
-            (optimize ? optimized : pipeline) = std::move(result.value);
-        } else if (result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
+        auto built = CreateGraphicsPipeline(instance.GetDevice(), *pipeline_cache, pipeline_info);
+        if (!built) {
             return false;
-        } else {
-            UNREACHABLE_MSG("Graphics pipeline creation failed!");
         }
+        (optimize ? optimized : pipeline) = std::move(built);
     }
     current.store(optimize ? *optimized : *pipeline, std::memory_order_release);
 #ifdef GP_PERFLAB
@@ -1084,6 +1088,11 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         });
     }
     return true;
+} catch (const GpuFault::Cancelled&) {
+    if (!optimize) {
+        MarkDone();
+    }
+    return false;
 } catch (const vk::SystemError& error) {
     GpuFault::Driver("graphics pipeline", error.code().value(), error.what());
     // Release any draw waiting for this worker. The binding path checks the

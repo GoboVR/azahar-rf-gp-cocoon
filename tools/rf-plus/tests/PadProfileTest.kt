@@ -4,6 +4,19 @@ import org.citra.citra_emu.features.settings.model.*
 
 fun main() {
     val config = CitraSettings()
+    val save = InputMappingSetting.HOTKEY_QUICKSAVE
+    val load = InputMappingSetting.HOTKEY_QUICKLOAD
+    check(config.get(save)?.empty == true && config.get(load)?.empty == true)
+    check(save.valueFromString("engine:gamepad,code:98") == Input(key = 98))
+    for (bad in listOf("", "0", "4", "1+1", "97+foo", "1+2+3+5+6", "-129", "65536")) {
+        check(load.valueFromString(QuickStateKeys.PREFIX + bad).empty)
+    }
+    check(QuickStateKeys.ambiguous(listOf(102, 97), listOf(97, 102)))
+    check(QuickStateKeys.ambiguous(listOf(102), listOf(102, 97)))
+    check(!QuickStateKeys.ambiguous(listOf(102, 96), listOf(102, 97)))
+    check(Input(axis = 17, direction = 1).physicalKeys() == listOf(104))
+    config.setGlobal(save, Input(shortcut = listOf(102, 97)))
+    config.setGlobal(load, Input(shortcut = listOf(102, -31)))
     config.setGlobal(InputMappingSetting.BUTTON_A, Input(key = 96))
     config.setGlobal(InputMappingSetting.BUTTON_R, Input(axis = 18, direction = 1, threshold = 0.5f))
     config.setGlobal(InputMappingSetting.HOTKEY_COMBO_BUTTON, Input(key = 103))
@@ -19,6 +32,8 @@ fun main() {
     dest.setGlobal(StringSetting.NETWORK_TOKEN, "not-a-controller-field")
     PadProfile.read(snapshot.inputStream()).applyTo(dest)
     check(snapshot.contentEquals(PadProfile.from(dest).bytes()))
+    check(dest.get(save)?.shortcut == listOf(102, 97))
+    check(dest.get(load)?.shortcut == listOf(102, -31))
     check(dest.get(InputMappingSetting.BUTTON_L)?.empty == true)
     check(dest.get(StringSetting.NETWORK_TOKEN) == "not-a-controller-field")
     check(!snapshot.decodeToString().contains("not-a-controller-field"))

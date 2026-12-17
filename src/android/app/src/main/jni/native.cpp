@@ -168,6 +168,7 @@ struct UpscalingPreview {
     bool bottom;
     u32 output;
     bool supersampling;
+    jint resolution_quarters;
 
     void Apply() const {
         std::scoped_lock lock{AndroidSession::config_mutex};
@@ -176,6 +177,9 @@ struct UpscalingPreview {
         Settings::values.screen_upscaling_bottom = bottom;
         Settings::values.output_resolution = output;
         Settings::values.screen_supersampling = supersampling;
+        if (resolution_quarters == 0 || (resolution_quarters >= 4 && resolution_quarters <= 72)) {
+            Settings::values.resolution_factor = resolution_quarters * 0.25f;
+        }
     }
 };
 std::optional<UpscalingPreview> queued_preview;
@@ -398,16 +402,17 @@ static void WakeStoppedLaunch() {
 }
 
 // Called on the font worker, never from a fragment or a UI callback.
-std::vector<u8> Vulkan::UiHd::DrawGlyphs(const std::u16string& text, int width, int height) {
+std::vector<u8> Vulkan::UiHd::DrawGlyphs(const std::u16string& text, int width, int height,
+                                           bool fitted) {
     auto* env = IDCache::GetEnvForThread();
     if (!env)
         return {};
     const auto cls = IDCache::GetNativeLibraryClass();
-    const auto method = env->GetStaticMethodID(cls, "drawHdGlyphs", "(Ljava/lang/String;II)[B");
+    const auto method = env->GetStaticMethodID(cls, "drawHdGlyphs", "(Ljava/lang/String;IIZ)[B");
     auto input = method ? env->NewString(reinterpret_cast<const jchar*>(text.data()),
                                         static_cast<jsize>(text.size())) : nullptr;
     auto result = input ? static_cast<jbyteArray>(env->CallStaticObjectMethod(
-                              cls, method, input, width, height)) : nullptr;
+                              cls, method, input, width, height, static_cast<jboolean>(fitted))) : nullptr;
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         result = nullptr;
@@ -948,6 +953,34 @@ DriverLoad InitializeGpuDriver(const std::string& hook_lib_dir, const std::strin
     return custom_driver_taken ? DriverLoad::Requested : DriverLoad::System;
 }
 
+void Frontend::Bezel::Publish(bool secondary, const Windows& windows) {
+    // Only send changed geometry. The UI retains the last snapshot for a newly attached view.
+    static std::array<Windows, 2> last{};
+    static std::mutex publish_mutex;
+    std::scoped_lock lock{publish_mutex};
+    if (last[secondary] == windows) {
+        return;
+    }
+    auto* env = IDCache::GetEnvForThread();
+    const auto cls = IDCache::GetNativeLibraryClass();
+    static const auto method = env->GetStaticMethodID(cls, "onBezelWindows", "(Z[I)V");
+    const auto coords = env->NewIntArray(windows.size());
+    if (coords && method) {
+        env->SetIntArrayRegion(coords, 0, windows.size(), windows.data());
+        env->CallStaticVoidMethod(cls, method, static_cast<jboolean>(secondary), coords);
+        if (!env->ExceptionCheck()) {
+            last[secondary] = windows;
+        }
+    }
+    if (coords) {
+        env->DeleteLocalRef(coords);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOG_WARNING(Frontend, "Could not notify bezel geometry");
+    }
+}
+
 extern "C" {
 
 JNIEXPORT void JNICALL Java_org_citra_citra_1emu_NativeLibrary_setBezelLayout(
@@ -1047,13 +1080,14 @@ void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]]
                                                                 [[maybe_unused]] jobject obj,
                                                                 jint upscaling, jint sharpness,
                                                                 jboolean bottom, jint output,
-                                                                jboolean supersampling) {
+                                                                jboolean supersampling,
+                                                                jint resolution_quarters) {
     {
         std::scoped_lock queue{config_queue_mutex};
         queued_preview = UpscalingPreview{
             Core::running_title_id.load(), static_cast<Settings::ScreenUpscaling>(upscaling),
             static_cast<u32>(sharpness), bottom != JNI_FALSE, static_cast<u32>(output),
-            supersampling != JNI_FALSE};
+            supersampling != JNI_FALSE, resolution_quarters};
         settings_requested.store(true, std::memory_order_release);
     }
     LOG_INFO(Frontend,
@@ -1218,6 +1252,12 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getInstalledGamePathsImpl(
             path += '/';
             FileUtil::ForeachDirectoryEntry(nullptr, path, ScanDir);
         } else {
+            // GetLoader also recognizes archived programs by their contents. Only
+            // published title content can be listed and uninstalled by title ID.
+            if (virtual_name.size() < 4 ||
+                Common::ToLower(virtual_name.substr(virtual_name.size() - 4)) != ".app") {
+                return true;
+            }
             if (!FileUtil::Exists(path))
                 return false;
             auto loader = Loader::GetLoader(path);
@@ -1852,8 +1892,8 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeSaveState(
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeLoadState(
-    JNIEnv*, jobject, jint slot, jlong generation) {
-    return RequestState(Core::System::Signal::Load, slot, 0, generation);
+    JNIEnv*, jobject, jint slot, jlong expected, jlong generation) {
+    return RequestState(Core::System::Signal::Load, slot, expected, generation);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_logDeviceInfo([[maybe_unused]] JNIEnv* env,

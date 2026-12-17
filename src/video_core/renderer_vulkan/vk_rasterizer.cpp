@@ -21,12 +21,16 @@
 #include "core/memory.h"
 #include "video_core/frame_state_dump.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/heuristics/texture_sampling.h"
+#include "video_core/renderer_vulkan/vk_depth_first_policy.h"
+#include "video_core/renderer_vulkan/vk_resource_pool_policy.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/renderer_vulkan/vk_font_atlas.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first.h"
+#include "video_core/renderer_vulkan/vk_image_memory.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -158,7 +162,7 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     });
     depth_first = std::make_unique<DepthFirst>();
     // (Why from that version on, and only with that driver: the note at DepthFirst)
-    depth_first_by_default = instance.OwnDriverVersion() >= 21;
+    depth_first_by_default = DepthFirstPolicy::EnabledByDefault(instance.OwnDriverVersion());
     LOG_INFO(Render_Vulkan, "Depth drawn first by default: {} (the app's own driver: {})",
              depth_first_by_default ? "yes" : "no",
              instance.OwnDriverVersion() != 0 ? fmt::format("v{}", instance.OwnDriverVersion())
@@ -766,6 +770,11 @@ bool RasterizerVulkan::SetupGeometryShader() {
     return usable;
 }
 
+bool RasterizerVulkan::UsesAnisotropyForLinear(u32 unit) const {
+    return instance.IsAnisotropicFilteringSupported() &&
+           (unit != 0 || !UiHd::mode.load(std::memory_order_relaxed));
+}
+
 bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
     return AccelerateDrawBatch(is_indexed, VideoCore::DrawHints{});
 }
@@ -838,10 +847,10 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
     }
     // The driver may only have supplied a fraction of the requested ring.
     // Account for fixed attributes, indices and each noncoherent reservation.
-    const u64 indexed_bytes = is_indexed ? u64{regs.pipeline.num_vertices} * 2 : 0;
-    const u64 needed = u64{vertex_info.vs_input_size} + indexed_bytes +
-                       16 * sizeof(Common::Vec4f) + 3 * instance.NonCoherentAtomSize() + 16;
-    if (needed > stream_buffer.Capacity()) [[unlikely]] {
+    const auto needed = ResourcePoolPolicy::DrawBytes(
+        vertex_info.vs_input_size, regs.pipeline.num_vertices, is_indexed, hints.subpixel_cull_mask,
+        16 * sizeof(Common::Vec4f), instance.NonCoherentAtomSize());
+    if (!stream_buffer.BeginDraw(needed)) [[unlikely]] {
         site = nullptr;
         site_matches = false;
         return false; // Use the existing CPU vertex path.
@@ -889,7 +898,7 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed, u64 culled_t
         // that when this fails)
         if (vertices > 6 || !SmallDrawMustShow(is_indexed)) {
             if (StandInOnCpu(vertices)) {
-                LogWaitingDraw("its vertex source", "shaded on the CPU, not waited for");
+                LogWaitingDraw("its vertex source", "budgeted CPU shading");
                 waiting_cpu_batch = true;
                 return false;
             }
@@ -929,7 +938,7 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed, u64 culled_t
             // draw was counted as left out for that, and is counted again where it is drawn.)
             if (StandInOnCpu(vertices)) {
                 stand_in_not_ready = not_ready_before;
-                LogWaitingDraw("its pipeline", "shaded on the CPU, not waited for");
+                LogWaitingDraw("its pipeline", "budgeted CPU shading");
                 waiting_cpu_batch = true;
                 return false;
             }
@@ -1340,8 +1349,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     }
     // (Whatever of that ends the pass that is open: this draw goes on where that pass was.
     // And whatever it ends that had this draw's depth buffer leaves it for this draw.)
-    renderpass_cache.NoteDrawGetsReady(same_target, shadow_rendering ? 0 : target.depth_addr,
-                                       depth_overwritten);
+    renderpass_cache.NoteDrawGetsReady(same_target, shadow_rendering ? 0 : target.depth_addr);
     // And a draw that replaces the colour in all of its viewport needs nothing of what the
     // colour buffer held there, unless it reads the buffer it goes into: a texture unit that
     // takes its memory (a filter over the picture, done in place) reads it before it is
@@ -1649,6 +1657,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         .color_unused = color_unused,
         .rows_from_top = rows_from_top,
         .own_pixel = own_pixel,
+        .ui_hd = ui_hd,
         .flat_tables = flat_tables,
     };
     if (site_matches && site->has_fs && site->fs_depth_from_viewport == depth_range.has_value() &&
@@ -1878,7 +1887,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
                 stood_in = draw.pipeline != nullptr;
             }
         }
-        // (A draw shaded here only so as not to be left out is not waited for: StandInOnCpu)
+        // Avoid waiting for a new game shader on a budgeted CPU batch.
         bool waited = early_pipeline && !stand_in;
         if (!draw.pipeline && !stand_in_cpu_draw) {
             draw.pipeline = pipeline_cache.FindPipeline(pipeline_info, true);
@@ -1892,8 +1901,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         }
         if (waiting_cpu_batch && WaitingDrawsLogged()) [[unlikely]] {
             LOG_INFO(Render_Vulkan,
-                     "Waiting draws' triangles: frame {}, {} vertices, {} | target {:08X}, not "
-                     "waited for {}, fs {:016X}",
+                     "Waiting draws' triangles: frame {}, {} vertices, {} | target {:08X}, "
+                     "budgeted CPU batch {}, fs {:016X}",
                      frame_count, vertex_count,
                      stood_in         ? "drawn with the stand-in"
                      : !draw.pipeline ? "NOT DRAWN"
@@ -2020,6 +2029,9 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         // right after a save state was loaded: Fire Emblem Awakening, which leaves a cube in
         // a unit it switches off.)
         if (!texture.enabled) {
+            if (texture_index == 1 && ui_hd == Pica::Shader::TextureConfig::FilteredSprite) {
+                continue; // Already bound to the sprite's unfiltered edges.
+            }
             const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
             const auto view = empty_view(is_cube(texture.config.type.Value()));
             bind(texture_index, view, null_sampler.Handle());
@@ -2071,6 +2083,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         const auto fmt = surface.pixel_format;
         const u8 hd_mode = texture_index == 0 ? UiHd::mode.load(std::memory_order_relaxed) : 0;
         Surface* redrawn = nullptr;
+        bool color_ui = false;
         if (hd_mode) [[unlikely]] {
             using Flags = VideoCore::SurfaceFlagBits;
             using Config = Pica::TexturingRegs::TextureConfig;
@@ -2112,6 +2125,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 .alpha_only = alpha_only,
             };
             ui_hd = UiHd::Select(hd_mode, draw);
+            color_ui = ui_hd && draw.color_with_alpha;
 #ifdef __ANDROID__
             // Repeat and depth-tested draws are never sent through ordinary UI sharpening.
             // Only a positively identified font can supply a replacement for such a draw.
@@ -2136,11 +2150,81 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             }
 #endif
         }
-        // The remapped coordinates require linear interpolation. Keep the guest sampler
-        // and every other texture binding unchanged, even if they share the same atlas.
+        // For a single verified sprite, the two disabled units leave room in
+        // tex_size for the atlas cell and the part untouched by filter spill.
+        using Key = Pica::Shader::TextureConfig;
+        // A colour icon can pass the HD UI heuristic. For a verified atlas cell,
+        // keep sharpening inside that cell. Masks and actual glyph replacements
+        // still use the font path.
+        bool font = texture_index == 0 && (ui_hd || redrawn);
+        bool native_atlas = false;
+        bool smooth_sprite = false;
+        bool bounded = false;
+        if (texture_index == 0 && texel_bounds && texel_bounds->sprite &&
+            (!font || (color_ui && !redrawn)) &&
+            !native_blur_dst && !surface.IsCustom() && !surface.keeps_etc_blocks &&
+            !surface.HasPartsLeftBehind() && surface.levels == 1 && surface.addr != 0 &&
+            surface.addr == texture.config.GetPhysicalAddress() &&
+            surface.width == texture.config.width && surface.height == texture.config.height &&
+            surface.FramebufferView() != color_view &&
+            !True(surface.flags & (VideoCore::SurfaceFlagBits::RenderTarget |
+                                   VideoCore::SurfaceFlagBits::ShadowSource))) {
+            using Mode = Settings::TextureSampling;
+            using Filter = Settings::TextureFilter;
+            const auto mode = Settings::values.texture_sampling.GetValue();
+            const auto filter = Settings::values.texture_filter.GetValue();
+            const bool adaptive = mode == Mode::Smart || mode == Mode::SharpBilinear;
+            const auto& box = *texel_bounds;
+            const float w = static_cast<float>(surface.width);
+            const float h = static_cast<float>(surface.height);
+            const float x0 = std::round(box.x0[0]), y0 = std::round(box.y0[0]);
+            const float x1 = std::round(box.x1[0]), y1 = std::round(box.y1[0]);
+            const bool atlas = x0 > 0 || y0 > 0 || x1 < w || y1 < h;
+            const bool clean = atlas && surface.IsScaled() && surface.HasCompleteBase();
+            native_atlas = adaptive && clean;
+            smooth_sprite = adaptive || mode == Mode::Linear;
+            bounded = atlas || (!font && mode == Mode::SharpBilinear);
+            if (bounded) {
+                const auto set_box = [&](u32 unit, float margin) {
+                    const Common::Vec4f limits{(x0 == 0 ? .5f : x0 + margin) / w,
+                                               (y0 == 0 ? .5f : y0 + margin) / h,
+                                               (x1 == w ? w - .5f : x1 - margin) / w,
+                                               (y1 == h ? h - .5f : y1 - margin) / h};
+                    if (fs_data.tex_size[unit] != limits) {
+                        fs_data.tex_size[unit] = limits;
+                        fs_data_dirty = true;
+                    }
+                };
+                set_box(1, .5f);
+                ui_hd = color_ui || mode == Mode::SharpBilinear ? Key::SharpSprite : Key::BoundedSprite;
+                smooth_sprite |= color_ui;
+                font = false;
+                // A full upload can bake neighbours into a filtered atlas before the
+                // draw. Preserve the filtered interior, using the base only at inner
+                // edges. Never replace a unit the guest combiner actually references.
+                const bool interpolating = filter == Filter::Bicubic ||
+                                           filter == Filter::ScaleForce || filter == Filter::Anime4K;
+                if (!adaptive && clean && interpolating) {
+                    const auto stages = regs.texturing.GetTevStages();
+                    const bool uses_one = std::any_of(stages.begin(), stages.end(), [](const auto& stage) {
+                        using Source = Pica::TexturingRegs::TevStageConfig::Source;
+                        return stage.color_source1 == Source::Texture1 ||
+                               stage.color_source2 == Source::Texture1 ||
+                               stage.color_source3 == Source::Texture1 ||
+                               stage.alpha_source1 == Source::Texture1 ||
+                               stage.alpha_source2 == Source::Texture1 ||
+                               stage.alpha_source3 == Source::Texture1;
+                    });
+                    if (!uses_one) {
+                        set_box(2, filter == Filter::Bicubic ? 2.f : 3.f);
+                        ui_hd = Key::FilteredSprite;
+                    }
+                }
+            }
+        }
         Sampler& sampler = [&]() -> Sampler& {
-            if (texture_index == 0 && (ui_hd || redrawn)) {
-                if (ui_hd && !(ui_hd_reported & (1u << ui_hd))) {
+            if (font || smooth_sprite) {
+                if (font && ui_hd && !(ui_hd_reported & (1u << ui_hd))) {
                     LOG_INFO(Render_Vulkan, "[UIHD] First matching texture {}x{} ({}) adaptive mode={}",
                              surface.width, surface.height,
                              VideoCore::PixelFormatAsString(surface.pixel_format), ui_hd);
@@ -2150,10 +2234,14 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
                 linear.mag_filter.Assign(Filter::Linear);
                 linear.min_filter.Assign(Filter::Linear);
-                return res_cache.GetSampler(linear);
+                return res_cache.GetSampler(linear, false, true);
             }
-            return res_cache.GetSampler(texture.config);
+            return res_cache.GetSampler(texture.config, false, bounded);
         }();
+        if (texture_index == 0 && ui_hd == Key::FilteredSprite) {
+            bind(1, surface.ImageView(ViewType::Sample, Type::Base), sampler.Handle());
+            reads_image(surface.Image(Type::Base));
+        }
         if (Common::Hitches::IsEnabled()) [[unlikely]] {
             const u32 summary = Common::Hitches::SummaryNumber();
             const bool first = surface.sampled_in_summary != summary;
@@ -2173,6 +2261,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             set_size(redrawn->width, redrawn->height);
             bind(texture_index, redrawn->ImageView(), sampler.Handle());
             reads(*redrawn);
+            continue;
+        }
+        if (native_atlas) {
+            set_size(surface.width, surface.height);
+            bind(texture_index, surface.ImageView(ViewType::Sample, Type::Base), sampler.Handle());
+            reads_image(surface.Image(Type::Base));
             continue;
         }
         // Report the size of the bound view for LOD. An averaged view below has
@@ -2217,7 +2311,8 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 reads_image(averaged_image);
                 continue;
             }
-            if (surface.HasPartsLeftBehind() && texel_bounds != nullptr &&
+            if (surface.HasPartsLeftBehind() && sampler.FetchRadius() >= 0 &&
+                texel_bounds != nullptr &&
                 texel_bounds->known[texture_index] &&
                 surface.addr == texture.config.GetPhysicalAddress() &&
                 surface.width == texture.config.width && surface.height == texture.config.height)
@@ -2233,20 +2328,13 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                     static_cast<f32>(surface.GetScaledWidth()) / static_cast<f32>(surface.width);
                 const f32 scale_y =
                     static_cast<f32>(surface.GetScaledHeight()) / static_cast<f32>(surface.height);
-                const f32 margin = texture.config.mag_filter != Filter::Nearest ||
-                                           texture.config.min_filter != Filter::Nearest
-                                       ? 1.f
-                                       : 0.f;
-                const auto low = [margin](f32 texel, f32 scale) {
-                    return static_cast<u32>(std::max(std::floor(texel * scale) - margin, 0.f));
-                };
-                const auto high = [margin](f32 texel, f32 scale) {
-                    return static_cast<u32>(std::max(std::ceil(texel * scale) + margin, 0.f));
-                };
-                const Common::Rectangle<u32> within{low(bounds.x0[texture_index], scale_x),
-                                                    high(bounds.y1[texture_index], scale_y),
-                                                    high(bounds.x1[texture_index], scale_x),
-                                                    low(bounds.y0[texture_index], scale_y)};
+                const auto x = VideoCore::Sampling::SampledAxis(
+                    bounds.x0[texture_index], bounds.x1[texture_index], scale_x,
+                    surface.GetScaledWidth(), sampler.FetchRadius(), texture.config.wrap_s);
+                const auto y = VideoCore::Sampling::SampledAxis(
+                    bounds.y0[texture_index], bounds.y1[texture_index], scale_y,
+                    surface.GetScaledHeight(), sampler.FetchRadius(), texture.config.wrap_t);
+                const Common::Rectangle<u32> within{x.begin, y.end, x.end, y.begin};
                 texture_view = surface.ImageView(ViewType::Sample, Type::Current, &within);
             } else {
                 texture_view = surface.ImageView();
@@ -2500,6 +2588,9 @@ void RasterizerVulkan::ClearAll(bool flush) {
 
 void RasterizerVulkan::ResetHeuristics([[maybe_unused]] bool preserve_fonts) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ResetHeuristics");
+    if (auto* images = instance.Images()) {
+        images->ResetReuse();
+    }
 #ifdef __ANDROID__
     if (!preserve_fonts) {
         fonts.reset();

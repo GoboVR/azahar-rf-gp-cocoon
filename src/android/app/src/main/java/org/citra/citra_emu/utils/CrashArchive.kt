@@ -132,7 +132,7 @@ internal class CrashArchive(private val dir: File) {
         if (lastTag >= 0 && !end.startsWith(tag, lastTag)) return ""
         val lastDraw = end.lastIndexOf(launch)
         if (lastDraw >= 0 && !end.startsWith("$launch$title ", lastDraw)) return ""
-        return "sessionVerified=1\n" + launchContext(info, current)
+        return "sessionVerified=1\n" + launchContext(info, current) + CrashContext.startup(current)
     }
 
     private fun launchContext(info: String, text: String): String {

@@ -50,6 +50,12 @@ c++ -std=c++20 -pthread -Isrc memory2.cpp -o memory2
 - `guest` 包含未细分的模拟线程开销，`off` 是未运行的时间估计，`schedule` 为调度延迟，`limiter` 包含限帧睡眠和超时。长间断时部分字段不可用。GPU 等待、编译和管线耗时可能嵌套，0 只说明对应计时点未记录到耗时。io 只统计模拟线程经过已插桩 IOFile 操作的调用次数、总耗时和最大耗时。它不覆盖全部 Android I/O。
 - 建议同一游戏分别记录 5 倍冷缓存、相同场景热缓存、持续切换场景三种情况。测试缩小缓冲区时应同时对照等待、回绕、RSS、VMA 及上屏间隔，先在目标 ARM64 设备验证再调整默认值。
 
+## Vulkan 图像空块复用
+
+Android 在按原规则归还空块时，如果其余块的空间或对齐失败记录表明都无法接纳同规格请求，延迟归还队首的一块 64 MiB 空块，最多 3 秒。时间来自旧日志里约 2.34 秒一次的同规格申请。后续申请先尝试活动块，再复用尚未交给释放线程的空块。重新使用并再次变空后会重新判断。读档或重置会取消延迟。低内存设备原有的空闲块回收仍单独生效。
+
+退出时的 Image memory 汇总中，with enough aggregate space 统计等待开始时总空闲字节足够的次数，可能包含对齐限制。empty blocks reused 计入按需和替代预分配的复用。验证时同时比较同场景的等待、长帧、峰值 PSS 和空闲后的内存变化。
+
 ## Beta 13 · Memory2
 
 普通版和 Solo 隐藏 Memory1 设置，按 512 MiB 初始容量请求上传缓冲区。旧全局和游戏配置中的 `gp_upload_buffer_mib` 不再参与读取。底层容量转换、自动降档、扩容和采集测试保留。仅在实验构建时给 Android JNI 的 config.cpp 定义 `GP_MEMORY1_EXPERIMENT`，才会读取专用实验键 `gp_lab_upload_buffer_mib`。单独开启 PerfLab 不会改变容量。

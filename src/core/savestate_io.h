@@ -39,9 +39,15 @@ inline auto Reader(FileUtil::IOFile& file) {
     };
 }
 
+struct PayloadInfo {
+    u64 size{};
+    std::array<u8, 4> tail{};
+};
+
 // Validate before touching guest state. Reuse small compressed payloads instead of
 // fetching them twice. Larger files retain the bounded-memory streaming path.
-inline std::vector<u8> Preflight(FileUtil::IOFile& file, std::size_t offset) {
+inline std::vector<u8> Preflight(FileUtil::IOFile& file, std::size_t offset,
+                                 PayloadInfo* info = nullptr) {
     constexpr std::size_t cache_limit = 8 * 1024 * 1024;
     const auto size = file.GetSize();
     if (size <= offset || size - offset <= ZstdMagic.size() || file.Tell() != offset) {
@@ -53,6 +59,10 @@ inline std::vector<u8> Preflight(FileUtil::IOFile& file, std::size_t offset) {
     if (cache_payload) {
         cached.reserve(static_cast<std::size_t>(payload_size));
     }
+    auto remaining = payload_size;
+    if (info) {
+        info->size = size;
+    }
     bool first = true;
     Common::Compression::ZstdIStreamBuf input{[&, read = Reader(file)](u8* dst, std::size_t len) {
         const auto n = read(dst, len);
@@ -62,10 +72,16 @@ inline std::vector<u8> Preflight(FileUtil::IOFile& file, std::size_t offset) {
             }
             first = false;
         }
+        if (n > remaining) {
+            throw std::runtime_error("Savestate changed during read");
+        }
+        remaining -= n;
+        // Collect the slot fingerprint in the existing read, even across a block boundary.
+        if (info && remaining < info->tail.size()) {
+            const auto count = std::min<std::size_t>(n, info->tail.size() - remaining);
+            std::copy_n(dst + n - count, count, info->tail.end() - remaining - count);
+        }
         if (cache_payload) {
-            if (n > payload_size - cached.size()) {
-                throw std::runtime_error("Savestate changed during read");
-            }
             cached.insert(cached.end(), dst, dst + n);
         }
         return n;

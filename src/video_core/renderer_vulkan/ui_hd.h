@@ -9,7 +9,8 @@
 namespace Vulkan::UiHd {
 
 #ifdef __ANDROID__
-std::vector<std::uint8_t> DrawGlyphs(const std::u16string& text, int width, int height);
+std::vector<std::uint8_t> DrawGlyphs(const std::u16string& text, int width, int height,
+                                     bool fitted);
 #endif
 
 // The Android config loader resolves per-title overrides before rendering starts.

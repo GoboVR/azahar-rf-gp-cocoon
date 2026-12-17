@@ -250,8 +250,11 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_resource_pool_policy.h
         renderer_vulkan/vk_image_memory.cpp
         renderer_vulkan/vk_image_memory.h
+        renderer_vulkan/vk_image_reuse_policy.h
+        renderer_vulkan/vk_output_policy.h
         renderer_vulkan/vk_instance.cpp
         renderer_vulkan/vk_instance.h
+        renderer_vulkan/vk_compiler_worker_policy.h
         renderer_vulkan/vk_pipeline_cache.cpp
         renderer_vulkan/vk_pipeline_cache.h
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_platform.cpp>
