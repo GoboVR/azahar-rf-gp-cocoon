@@ -22,52 +22,39 @@ layout(location = 0) out vec4 frag_color;
 
 layout(binding = 0) uniform sampler2D input_texture;
 
-// from http://www.java-gaming.org/index.php?topic=35123.0
-vec4 cubic(float v) {
-    vec4 n = vec4(1.0, 2.0, 3.0, 4.0) - v;
-    vec4 s = n * n * n;
-    float x = s.x;
-    float y = s.y - 4.0 * s.x;
-    float z = s.z - 4.0 * s.y + 6.0 * s.x;
-    float w = 6.0 - x - y - z;
-    return vec4(x, y, z, w) * (1.0 / 6.0);
-}
-
-vec4 textureBicubic(sampler2D tex_sampler, vec2 texCoords) {
-    vec2 texSize = vec2(textureSize(tex_sampler, 0));
-    vec2 invTexSize = 1.0 / texSize;
-
-    texCoords = texCoords * texSize - 0.5;
-
-    vec2 fxy = fract(texCoords);
-    texCoords -= fxy;
-
-    vec4 xcubic = cubic(fxy.x);
-    vec4 ycubic = cubic(fxy.y);
-
-    vec4 c = texCoords.xxyy + vec2(-0.5, +1.5).xyxy;
-
-    vec4 s = vec4(xcubic.xz + xcubic.yw, ycubic.xz + ycubic.yw);
-    vec4 offset = c + vec4(xcubic.yw, ycubic.yw) / s;
-
-    offset *= invTexSize.xxyy;
-#ifdef VULKAN
-    vec2 lo = src_origin + 0.5 * invTexSize;
-    vec2 hi = max(lo, src_origin + src_span - 0.5 * invTexSize);
-    offset = clamp(offset, lo.xxyy, hi.xxyy);
-#endif
-
-    vec4 sample0 = texture(tex_sampler, offset.xz);
-    vec4 sample1 = texture(tex_sampler, offset.yz);
-    vec4 sample2 = texture(tex_sampler, offset.xw);
-    vec4 sample3 = texture(tex_sampler, offset.yw);
-
-    float sx = s.x / (s.x + s.y);
-    float sy = s.z / (s.z + s.w);
-
-    return mix(mix(sample3, sample2, sx), mix(sample1, sample0, sx), sy);
-}
-
+// Separable Catmull-Rom. Merge the two positive weights on each axis
+// with hardware bilinear filtering. Omit the four small corner products
+// and renormalize the five remaining taps so flat areas stay constant.
 void main() {
-    frag_color = textureBicubic(input_texture, tex_coord);
+    vec2 size = vec2(textureSize(input_texture, 0));
+    vec2 p = tex_coord * size - 0.5;
+    vec2 base = floor(p) + 0.5;
+    vec2 f = fract(p);
+    vec2 k = 0.5 * f * (1.0 - f);
+    vec2 outer0 = -k * (1.0 - f);
+    vec2 outer3 = -k * f;
+    vec2 inner = 1.0 + k;
+    vec2 mid = base + f * (0.5 + f * (2.0 - 1.5 * f)) / inner;
+    vec2 low = base - 1.0;
+    vec2 high = base + 2.0;
+#ifdef VULKAN
+    vec2 lo = src_origin * size + 0.5;
+    vec2 hi = max(lo, (src_origin + src_span) * size - 0.5);
+    mid = clamp(mid, lo, hi);
+    low = clamp(low, lo, hi);
+    high = clamp(high, lo, hi);
+#endif
+    vec2 step_uv = 1.0 / size;
+    vec4 c = textureLod(input_texture, mid * step_uv, 0.0);
+    vec4 l = textureLod(input_texture, vec2(low.x, mid.y) * step_uv, 0.0);
+    vec4 r = textureLod(input_texture, vec2(high.x, mid.y) * step_uv, 0.0);
+    vec4 t = textureLod(input_texture, vec2(mid.x, low.y) * step_uv, 0.0);
+    vec4 b = textureLod(input_texture, vec2(mid.x, high.y) * step_uv, 0.0);
+    vec4 sum = c * (inner.x * inner.y)
+             + (l * outer0.x + r * outer3.x) * inner.y
+             + (t * outer0.y + b * outer3.y) * inner.x;
+    // Limit negative-lobe overshoot, including alpha on transparent outlines.
+    vec4 lower = min(c, min(min(l, r), min(t, b)));
+    vec4 upper = max(c, max(max(l, r), max(t, b)));
+    frag_color = clamp(sum / (1.0 - k.x * k.y), lower, upper);
 }

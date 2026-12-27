@@ -2,8 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
-// A screen enlarged with linear filtering and sharpened: what a pixel differs from its surroundings is
-// made more of. A sixth of what Snapdragon Game Super Resolution costs.
+// Both modes use the filtered screen sampler. Smooth pixels remaps the interpolation
+// fraction before one read, while Light sharpens the difference from four neighbours.
 
 #version 450 core
 #extension GL_ARB_separate_shader_objects : enable
@@ -28,6 +28,9 @@ layout (push_constant, std140) uniform DrawInfo {
 layout (set = 0, binding = 0) uniform mediump sampler2D screen_textures[3];
 
 mediump vec3 SampleScreen(highp vec2 coord) {
+    // A display can be a subrectangle of a shared render target. Keep both bilinear taps inside.
+    highp vec2 half_pixel = image_size.zw * 0.5;
+    coord = clamp(coord, screen_area.xy + half_pixel, screen_area.zw - half_pixel);
 #ifdef ARRAY_DYNAMIC_INDEX
     return textureLod(screen_textures[screen_id_l], coord, 0.0).rgb;
 #else
@@ -43,6 +46,18 @@ mediump vec3 SampleScreen(highp vec2 coord) {
 }
 
 void main() {
+#ifdef SMOOTH_PIXELS
+    // Pixel coverage AA. At 100%, the weight is the fraction of this output pixel
+    // across the nearest source edge. Work per axis so rotation and unequal scales
+    // do not change stroke width. The sampler integrates the four texels in one fetch.
+    highp vec2 pos = frag_tex_coord * image_size.xy;
+    highp vec2 span = fwidth(pos);
+    highp vec2 edge = floor(pos + 0.5);
+    highp vec2 width = mix(vec2(1.0), span, min(sharpness, 1.0)) / max(sharpness, 1.0);
+    highp vec2 offset = clamp((pos - edge) / width, -0.5, 0.5);
+    highp vec2 uv = (edge + offset) * image_size.zw;
+    color_out = vec4(SampleScreen(uv), 1.0);
+#else
     highp vec2 across = vec2(image_size.z, 0.0);
     highp vec2 along = vec2(0.0, image_size.w);
     mediump vec3 color = SampleScreen(frag_tex_coord);
@@ -54,4 +69,5 @@ void main() {
     mediump vec3 delta =
         clamp((color - 0.25 * around) * (0.5 * sharpness), -31.0 / 255.0, 31.0 / 255.0);
     color_out = vec4(color + delta, 1.0);
+#endif
 }

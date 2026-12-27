@@ -88,6 +88,9 @@ enum class StereoMode(val int: Int) {
     REVERSE_INTERLACED(5),
     CARDBOARD_VR(6);
 
+    val combinesEyes: Boolean
+        get() = this == ANAGLYPH || this == INTERLACED || this == REVERSE_INTERLACED
+
     companion object {
         fun from(int: Int): StereoMode = entries.firstOrNull { it.int == int } ?: OFF
     }

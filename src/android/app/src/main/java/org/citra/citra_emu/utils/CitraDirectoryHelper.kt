@@ -6,11 +6,12 @@ package org.citra.citra_emu.utils
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import org.citra.citra_emu.fragments.CitraDirectoryDialogFragment
 import org.citra.citra_emu.fragments.CopyDirProgressDialogFragment
-import org.citra.citra_emu.model.SetupCallback
 import org.citra.citra_emu.viewmodel.HomeViewModel
 
 /**
@@ -20,83 +21,68 @@ class CitraDirectoryHelper(
     private val fragmentActivity: FragmentActivity,
     private val lostPermission: Boolean
 ) {
-    fun showCitraDirectoryDialog(
-        result: Uri,
-        callback: SetupCallback? = null,
-        buttonState: () -> Unit
-    ) {
+    private val model get() = ViewModelProvider(fragmentActivity)[HomeViewModel::class.java]
+
+    fun showCitraDirectoryDialog(result: Uri) {
         if (CiaQueue.directoryLock.readLockCount > 0) {
-            android.widget.Toast.makeText(fragmentActivity, fragmentActivity.ciaText(
+            if (lostPermission) model.setPickingUserDir(false)
+            Toast.makeText(fragmentActivity, fragmentActivity.ciaText(
                 "请先退出游戏并等待安装结束后再更换用户目录", "Close games and wait for installation before changing directories."
-            ), android.widget.Toast.LENGTH_LONG).show()
-            buttonState()
+            ), Toast.LENGTH_LONG).show()
             return
         }
-        val citraDirectoryDialog = CitraDirectoryDialogFragment.newInstance(
-            fragmentActivity,
-            result.toString(),
-            CitraDirectoryDialogFragment.Listener { moveData: Boolean, path: Uri ->
-                val previous = PermissionsHandler.citraDirectory
-                // Do noting if user select the previous path.
-                if (path == previous && !lostPermission) {
-                    return@Listener
-                }
+        CitraDirectoryDialogFragment.newInstance(result, lostPermission)
+            .show(fragmentActivity.supportFragmentManager, CitraDirectoryDialogFragment.TAG)
+    }
 
-                val takeFlags = Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                fragmentActivity.contentResolver.takePersistableUriPermission(
-                    path,
-                    takeFlags
-                )
-                if (!moveData || previous.toString().isEmpty()) {
-                    val changed = initializeCitraDirectory(path)
-                    buttonState()
-                    if (!changed) {
-                        android.widget.Toast.makeText(fragmentActivity, fragmentActivity.ciaText(
-                            "未切换目录，请检查权限并等待安装结束。",
-                            "Directory not changed. Check access and wait for installation."
-                        ), android.widget.Toast.LENGTH_LONG).show()
-                        return@Listener
-                    }
-                    val viewModel = ViewModelProvider(fragmentActivity)[HomeViewModel::class.java]
-                    viewModel.setUserDir(fragmentActivity, path.path!!)
-                    viewModel.setPickingUserDir(false)
-                    return@Listener
+    fun confirmDirectory(path: Uri, moveData: Boolean) {
+        val previous = PermissionsHandler.citraDirectory
+        if (path == previous && !lostPermission) return
+        val flags = Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+        try {
+            fragmentActivity.contentResolver.takePersistableUriPermission(path, flags)
+            val manager = fragmentActivity.supportFragmentManager
+            if (moveData && previous.toString().isNotEmpty()) {
+                if (model.startCopy(previous, path)) {
+                    CopyDirProgressDialogFragment().show(manager, CopyDirProgressDialogFragment.TAG)
                 }
-
-                // If user check move data, show copy progress dialog.
-                CopyDirProgressDialogFragment.newInstance(
-                    fragmentActivity,
-                    previous,
-                    path,
-                    callback
-                )
-                    ?.show(
-                        fragmentActivity.supportFragmentManager,
-                        CopyDirProgressDialogFragment.TAG
-                    )
+                return
             }
-        )
-        citraDirectoryDialog.show(
-            fragmentActivity.supportFragmentManager,
-            CitraDirectoryDialogFragment.TAG
-        )
+            if (initializeCitraDirectory(path)) {
+                model.setUserDir(fragmentActivity, path.path.orEmpty())
+                model.setPickingUserDir(false)
+                manager.setFragmentResult(DIRECTORY_SELECTED, Bundle.EMPTY)
+                return
+            }
+        } catch (e: SecurityException) {
+            Log.error("[Directory] Access denied: ${e.message}")
+        }
+        if (lostPermission) model.setPickingUserDir(false)
+        Toast.makeText(fragmentActivity, fragmentActivity.ciaText(
+            "未切换目录，请检查权限并等待安装结束。",
+            "Directory not changed. Check access and wait for installation."
+        ), Toast.LENGTH_LONG).show()
     }
 
     companion object {
+        const val DIRECTORY_SELECTED = "citraDirectorySelected"
+
         fun initializeCitraDirectory(path: Uri): Boolean = CiaQueue.exclusive {
             val previous = PermissionsHandler.citraDirectory
-            PermissionsHandler.setCitraDirectory(path.toString())
-            DirectoryInitialization.resetCitraDirectoryState()
-            DirectoryInitialization.start()
-            if (DirectoryInitialization.areCitraDirectoriesReady()) {
-                true
-            } else {
-                PermissionsHandler.setCitraDirectory(previous.toString())
+            fun activate(directory: Uri): Boolean {
+                PermissionsHandler.setCitraDirectory(directory.toString())
                 DirectoryInitialization.resetCitraDirectoryState()
-                DirectoryInitialization.start()
-                false
+                return try {
+                    DirectoryInitialization.start()
+                    DirectoryInitialization.areCitraDirectoriesReady()
+                } catch (e: Exception) {
+                    Log.error("[Directory] Initialization failed: ${e.message}")
+                    false
+                }
             }
+            val changed = activate(path)
+            if (!changed) activate(previous)
+            changed
         }
     }
 }

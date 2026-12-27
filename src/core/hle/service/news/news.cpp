@@ -22,8 +22,9 @@
 #include "core/hle/service/news/news_s.h"
 #include "core/hle/service/news/news_u.h"
 #include "core/hle/service/service.h"
+#include "core/hle/service/system_save.h"
 
-SERVICE_CONSTRUCT_IMPL(Service::NEWS::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::NEWS::Module)
 
 namespace Service::NEWS {
 
@@ -90,6 +91,11 @@ void Module::Interface::AddNotificationImpl(Kernel::HLERequestContext& ctx, bool
         rb.PushMappedBuffer(message_buffer);
         rb.PushMappedBuffer(image_buffer);
     });
+    // Inserting a notification can delete old messages before the first write.
+    if (DeferSystemSaveWrite(news->system)) {
+        rb.Push(ResultSuccess);
+        return;
+    }
 
     if (!news_s) {
         // Set the program_id using the input process ID
@@ -138,6 +144,11 @@ void Module::Interface::AddNotificationSystem(Kernel::HLERequestContext& ctx) {
 
 void Module::Interface::ResetNotifications(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
+    if (DeferSystemSaveWrite(news->system)) {
+        auto rb = rp.MakeBuilder(1, 0);
+        rb.Push(ResultSuccess);
+        return;
+    }
 
     LOG_INFO(Service_NEWS, "called");
 
@@ -713,6 +724,9 @@ ResultVal<std::size_t> Module::LoadFileFromSavedata(std::string filename, std::s
 }
 
 Result Module::SaveFileToSavedata(std::string filename, std::span<const u8> buffer) {
+    if (DeferSystemSaveWrite(system)) {
+        return ResultSuccess;
+    }
     FileSys::Mode mode = {};
     mode.write_flag.Assign(1);
     mode.create_flag.Assign(1);
@@ -756,6 +770,8 @@ Module::Module(Core::System& system_) : system(system_) {
 
     LoadNewsDBSavedata();
 }
+
+Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {}
 
 void InstallInterfaces(Core::System& system) {
     auto& service_manager = system.ServiceManager();

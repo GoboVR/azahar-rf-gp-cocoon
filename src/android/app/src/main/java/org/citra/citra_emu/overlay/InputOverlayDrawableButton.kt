@@ -141,12 +141,16 @@ class InputOverlayDrawableButton(
     }
 
     private fun buttonUp(overlay: InputOverlay, preserveTrackId: Boolean) {
+        release(preserveTrackId)
+        overlay.hapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE)
+    }
+
+    fun release(preserveTrackId: Boolean = false) {
         pressedState = false
         isMotionFirstButton = false
         if (!preserveTrackId) {
             trackId = -1
         }
-        overlay.hapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE)
     }
 
     fun onConfigureTouch(event: MotionEvent): Boolean {

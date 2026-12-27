@@ -17,6 +17,7 @@
 #include <boost/icl/interval_map.hpp>
 #include <tsl/robin_map.h>
 
+#include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/heuristics/blur_target_policy.h"
 #include "video_core/heuristics/downscaled_target_policy.h"
 #include "video_core/heuristics/late_readback_policy.h"
@@ -69,7 +70,6 @@ enum class MatchFlags {
 
 DECLARE_ENUM_FLAG_OPERATORS(MatchFlags);
 
-class CustomTexManager;
 class RendererBase;
 enum class SurfaceFlagBits : u32;
 
@@ -144,7 +144,7 @@ public:
     Sampler& GetSampler(SamplerId sampler_id);
 
     /// Copy one surface's region to another
-    void CopySurface(Surface& src_surface, Surface& dst_surface, SurfaceInterval copy_interval);
+    bool CopySurface(Surface& src_surface, Surface& dst_surface, SurfaceInterval copy_interval);
 
     /// Load a texture from 3DS memory to OpenGL and cache it (if not already cached)
     SurfaceId GetSurface(const SurfaceParams& params, ScaleMatch match_res_scale,
@@ -308,6 +308,7 @@ private:
 
     /// Uploads a custom texture identified with hash to the target surface
     bool UploadCustomSurface(SurfaceId surface_id, SurfaceInterval interval);
+    bool ApplyCustomUpload(const CustomUpload& job, bool deferred);
 
     /// Copies pixel data in interval from the host GPU surface to the guest VRAM
     struct DownloadJob {
@@ -355,6 +356,8 @@ private:
 private:
     Memory::MemorySystem& memory;
     CustomTexManager& custom_tex_manager;
+    // Slot IDs belong to this cache. Decoded materials outlive renderer recreation.
+    CustomTextureQueue pending_uploads;
     Runtime& runtime;
     Pica::RegsInternal& regs;
     RendererBase& renderer;
@@ -469,6 +472,7 @@ private:
     /// Runtime staging state for a promoted late-readback slot (indexed by LateReadbackPolicy).
     struct LateReadbackState {
         std::shared_ptr<Memory::LateReadPermit> ticket;
+        LateReadbackPolicy::Download download;
         SurfaceId source{};
         SurfaceParams layout{};
         u64 pending_tick{};
@@ -571,17 +575,8 @@ private:
     void FollowHalfScaleDepth(SurfaceParams& color_params, SurfaceParams& depth_params,
                               const Common::Rectangle<u32>& viewport, bool reads_depth);
 
-    /// A small buffer that a filter steps through by its texels (NoteTexelStepped), and when
-    struct TexelSteppedBuffer {
-        PAddr addr;
-        u32 width;
-        u32 height;
-        u64 seen;
-    };
-    std::vector<TexelSteppedBuffer> texel_stepped_buffers;
-    /// The most pixels such a buffer has: a picture of the scene made small to be blurred, not
-    /// the scene itself
-    static constexpr u32 MAX_TEXEL_STEPPED_PIXELS = 128 * 256;
+    /// Isolated policy tracking small buffers stepped through by multi-unit filters/bloom pyramids
+    TexelSteppedPolicy texel_stepped_policy;
     /// Whether a filter stepped through the buffer of these parameters by its texels of late
     bool IsTexelStepped(const SurfaceParams& params) const;
 

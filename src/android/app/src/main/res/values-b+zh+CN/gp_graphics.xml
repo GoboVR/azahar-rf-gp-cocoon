@@ -1,10 +1,44 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="gp_game_override">本游戏覆盖</string>
+    <string name="gp_clear_legacy">长按清除本游戏的旧版增强设置</string>
+    <string name="gp_reset_legacy_confirmation">清除本游戏的纹理采样和旧版增强设置？单独指定的滤镜、文字、立绘和 AI 选项会保留。</string>
+    <string name="gp_remove_override">本游戏覆盖 · 长按移除覆盖</string>
+    <string name="gp_value_with_global">%1$s · 全局为%2$s</string>
+    <string name="gp_value_inherited">%1$s · 跟随全局</string>
+    <string name="gp_value_from_legacy">%1$s · 来自本游戏旧版设置</string>
+    <string name="gp_value_from_filter">%1$s · 受本游戏滤镜影响（全局为%2$s）</string>
+    <string name="use_global">本游戏覆盖 · 长按恢复全局</string>
+    <string name="reset_setting_global_confirmation">移除本游戏对此项的单独设置？</string>
+    <string name="editing_global_when_customized">当前游戏已覆盖此项。此处仅修改全局设置。</string>
+    <string name="gp_enhanced">GP 智能增强</string>
+    <string name="gp_manual_2d">纹理设置</string>
+    <string name="gp_manual_2d_summary">纹理采样、放大滤镜和 GP 自定义选项</string>
+    <string name="gp_smart_texture_summary">已选择 GP 智能增强，可在此调整细节。</string>
+    <string name="gp_sampling_summary">控制贴图像素的混合方式。想增强文字和立绘，可选「GP 智能增强」。</string>
+    <string name="gp_sampling_running">退出游戏后可切换 GP 智能增强。</string>
+    <string name="gp_filter_summary">绘制前放大贴图。倍率越高，显存占用越多。</string>
+    <string name="gp_smart_filter_saved">GP 使用原始贴图。滤镜选择会保留，切换到其他采样模式后恢复。</string>
+    <string name="gp_enhancement_settings">自定义 GP 智能增强</string>
+    <string name="gp_active_summary">调整基础采样、文字、二维画面、AI 和图集边界。</string>
+    <string name="gp_inactive_summary">可提前设置。将纹理采样改为「GP 智能增强」后生效。</string>
+    <string name="gp_base_sampling">基础采样</string>
+    <string name="gp_base_game">由游戏控制</string>
+    <string name="gp_base_summary">决定 GP 如何采样未参与重建的贴图。</string>
+    <string name="gp_font_mode">文字增强</string>
+    <string name="gp_font_summary">在高内部分辨率下改善可识别文字的笔画。</string>
+    <string name="gp_sprite_mode">二维画面重建</string>
+    <string name="gp_sprite_summary">改善可识别图标、精灵和立绘的轮廓。</string>
+    <string name="gp_ai_mode">AI 超分辨率</string>
+    <string name="gp_ai_summary">后台处理符合条件的二维素材，会占用 CPU 和显存，首次显示可能稍后才变清晰。</string>
+    <string name="gp_ai_saved">当前仅保存。将「二维画面重建」设为「自动」后生效。</string>
+    <string name="gp_atlas_isolation">图集边界隔离</string>
+    <string name="gp_atlas_summary">限制基础采样范围，减少相邻图块间的黑线和串色。已识别的彩色图块重建始终限制在块内。</string>
     <string name="gp_graphics_quality">基础画质</string>
     <string name="gp_graphics_enhancement">画质增强</string>
     <string name="gp_graphics_output">画面输出</string>
-    <string name="gp_display_options">更多显示设置</string>
-    <string name="gp_display_options_summary">输出分辨率、画面平滑、超采样和整数缩放</string>
+    <string name="gp_display_options">显示与输出</string>
+    <string name="gp_display_options_summary">下屏、动态分辨率、画面超分辨率、超采样和后处理</string>
     <string name="gp_performance">性能优化</string>
     <string name="gp_performance_summary">着色器编译、磁盘缓存和帧队列</string>
     <string name="gp_compatibility">兼容性修复</string>
@@ -15,13 +49,9 @@
     <string name="gp_texture_packs_summary">加载纹理包或导出游戏原始纹理</string>
     <string name="gp_graphics_developer">图形开发者选项</string>
     <string name="gp_graphics_developer_summary">SPIR-V 生成与优化，通常无需调整</string>
-    <string name="gp_font_summary">Vulkan 下 1.5 倍起增强文字。智慧重绘需 2 倍及以上，支持的游戏仍在增加。重启游戏生效。</string>
-    <string name="gp_font_sampling_conflict">当前纹理设置会限制字体增强。请关闭纹理放大滤镜，并将采样改为「由游戏控制」。更改字体模式后需重启游戏。</string>
-    <string name="gp_sampling_summary">决定贴图边缘是否平滑。Vulkan 下遇到拼接黑线可试智能采样，想让 2D 图像更清晰可试锐利线性。</string>
-    <string name="gp_filter_summary">放大游戏贴图，会增加显存占用。使用 HD 字体时建议关闭。</string>
-    <string name="gp_upscaling_summary">Vulkan 下，游戏画面需要放大到屏幕尺寸时才生效。</string>
-    <string name="gp_upscaling_overridden">后处理滤镜优先生效。关闭滤镜后将恢复这里的设置。</string>
-    <string name="gp_post_stereo">关闭立体显示后才能使用 RetroArch 预设。</string>
+    <string name="gp_upscaling_summary">仅在整幅画面放大显示时改善边缘。文字推荐像素平滑 100%，3D 可试 SGSR 1。</string>
+    <string name="gp_upscaling_overridden">后处理、色差或交错合成生效时会接管超分和超采样。仍可调整并保存设置。</string>
+    <string name="gp_post_stereo">改变整幅画面的风格。关闭立体显示后才能使用 RetroArch 预设。</string>
     <string name="gp_twin_draws_included">「关闭绘制跳过优化」已包含此效果。取消该选项后才会单独使用这里的设置。重启游戏生效。</string>
     <string name="gp_shader_parent">‹ 返回上一级</string>
     <string name="gp_sampling_game_default">由游戏控制（默认）</string>
@@ -52,12 +82,12 @@
     <string name="screen_upscaling_light">轻量</string>
     <string name="screen_upscaling_cubic">三次插值</string>
     <string name="screen_upscaling_sharpness">超分辨率锐度</string>
-    <string name="screen_upscaling_sharpness_description">100% 为标准锐度，降低后画面更柔和。</string>
+    <string name="screen_upscaling_sharpness_description">调高可突出边缘，调低让文字更柔和。像素平滑建议从 100% 开始，过高可能让细线闪烁。</string>
     <string name="screen_upscaling_sharpness_value">超分辨率锐度 %1$d%%</string>
     <string name="screen_upscaling_bottom">下屏也开启超分辨率</string>
-    <string name="screen_upscaling_bottom_description">关闭时只处理上屏，可减少 GPU 负载。</string>
+    <string name="screen_upscaling_bottom_description">下屏放大时也使用超分。下屏缩小时仍可独立使用超采样。</string>
     <string name="screen_supersampling">超采样抗锯齿</string>
-    <string name="screen_supersampling_description">内部分辨率高于显示尺寸时，缩小画面以平滑锯齿。仅限 Vulkan。</string>
+    <string name="screen_supersampling_description">画面缩小时平滑锯齿，不自动提高内部分辨率。仅限 Vulkan。</string>
     <string name="output_resolution">输出分辨率</string>
     <string name="output_resolution_value">输出分辨率 %1$d%%</string>
     <string name="output_resolution_description">调整最终输出尺寸。降低比例可减轻 GPU 负载，但画面会变模糊。仅限 Vulkan。</string>
@@ -74,5 +104,86 @@
     <string name="use_skip_duplicate_frames_description">画面没有变化时跳过重复提交，也方便外部补帧工具识别新帧。</string>
     <string name="use_limit_frames_ahead_of_gpu">限制预先渲染帧数</string>
     <string name="use_limit_frames_ahead_of_gpu_description">减少等待 GPU 处理的帧数，可降低操作延迟，部分游戏可能掉帧。</string>
-    <string name="gp_sampling_requires_hw">智能采样和锐利线性需要 Vulkan 和硬件着色器。当前已关闭硬件着色器，这两种模式将使用游戏原有采样。</string>
+    <string name="gp_smooth_pixels">像素平滑</string>
+    <string name="gp_nearest">最近点</string>
+    <string name="gp_linear">线性</string>
+    <string name="gp_post_filter">后处理</string>
+    <string name="gp_stereo_filter">立体合成</string>
+    <string name="gp_mixed_filter">混合</string>
+    <string name="gp_actual_filters">上屏 · %1$s　下屏 · %2$s</string>
+    <string name="gp_not_displayed">未显示</string>
+    <string-array name="gp_base_hints">
+        <item>其他贴图沿用游戏的采样规则。</item>
+        <item>平滑相邻像素之间的过渡。</item>
+        <item>针对可识别的图块平滑边缘，减少串色。</item>
+        <item>放大二维贴图时保留更锐利的边缘。</item>
+    </string-array>
+    <string-array name="gp_font_modes">
+        <item>关闭</item>
+        <item>边缘锐化</item>
+        <item>智能重绘</item>
+    </string-array>
+    <string-array name="gp_font_hints">
+        <item>跳过文字增强。</item>
+        <item>提高文字边缘的对比度。</item>
+        <item>2 倍及以上尝试高清重绘。等待或未识别时，对符合条件的文字使用边缘锐化。</item>
+    </string-array>
+    <string-array name="gp_sprite_modes">
+        <item>关闭</item>
+        <item>自动</item>
+        <item>边缘重建</item>
+        <item>像素重建 · Scale2x</item>
+        <item>轮廓重建 · RAVU</item>
+    </string-array>
+    <string-array name="gp_sprite_hints">
+        <item>跳过二维画面重建，保留文字增强设置。</item>
+        <item>按 AI 设置处理。关闭 AI 时使用边缘重建。</item>
+        <item>平滑图标和立绘轮廓，不使用 AI 模型。</item>
+        <item>保留像素画和小图标的硬边。</item>
+        <item>绘制时平滑斜线和轮廓，会增加 GPU 负载。</item>
+    </string-array>
+    <string-array name="gp_ai_modes">
+        <item>关闭</item>
+        <item>自动</item>
+        <item>ACNet F8B4</item>
+        <item>CuNNy NVL</item>
+    </string-array>
+    <string-array name="gp_ai_hints">
+        <item>只做边缘重建，减少后台运算。</item>
+        <item>由 GP 判断何时使用 AI。</item>
+        <item>适合线条细密的静态插画。</item>
+        <item>适合人物立绘和视觉小说。</item>
+    </string-array>
+    <string-array name="gp_sampling_hints">
+        <item>按游戏原本的采样规则绘制，不启用 GP 增强。</item>
+        <item>保留清晰的像素边缘，适合像素画。</item>
+        <item>混合相邻像素，画面更平滑，但文字可能变软。</item>
+        <item>针对可识别的图块平滑边缘，减少串色。</item>
+        <item>放大二维贴图时保留更锐利的边缘。</item>
+        <item>增强可识别的文字、图标和立绘，暂停纹理放大滤镜。仅限 Vulkan。</item>
+    </string-array>
+    <string-array name="gp_filter_hints">
+        <item>保留原始贴图尺寸。</item>
+        <item>立绘与动画。突出轮廓，细线可能变粗。</item>
+        <item>通用图文。用 Catmull–Rom 插值保留小字细节和渐变层次。</item>
+        <item>图标与线稿。沿边缘平滑斜线，细笔画可能变形。</item>
+        <item>圆润像素画。混合相邻颜色，减轻曲线的台阶感。</item>
+        <item>像素图标与精灵。保留原有配色和清晰转角。</item>
+    </string-array>
+    <string-array name="gp_upscaling_hints">
+        <item>不额外处理放大画面，其他画质设置仍生效。</item>
+        <item>平滑像素交界处，适合文字、图标和像素画。</item>
+        <item>以较低开销改善画面，适合 GPU 负担较重时使用。</item>
+        <item>柔化像素间的过渡，适合渐变和插画。</item>
+        <item>放大时突出轮廓，适合 3D 场景。</item>
+        <item>侧重边缘细节。可与 SGSR 1 对照，留意移动时的细线闪烁。</item>
+    </string-array>
+    <string name="layouts_to_cycle">轮换布局</string>
+    <string name="layouts_to_cycle_description">选择按「切换布局」快捷键时依次切换的布局。</string>
+    <string name="emulation_secondary_display_enable_description">开启后可在游戏快捷菜单中选择外接屏幕，关闭时由 Android 管理。</string>
+    <string name="emulation_switch_secondary_layout">副屏布局</string>
+    <string name="wide_top_screen">16:9 上屏</string>
+    <string name="wide_top_screen_description">在支持的游戏中横向扩展上屏视野，下屏比例不变。仅限 Vulkan。</string>
+    <string name="reset_all_settings_description">恢复所有默认设置，包括各游戏的专属设置。确认后无法撤销。</string>
+    <string name="reset_settings_to_global_description">清除本游戏的专属设置，重新使用全局设置。确认后无法撤销。</string>
 </resources>

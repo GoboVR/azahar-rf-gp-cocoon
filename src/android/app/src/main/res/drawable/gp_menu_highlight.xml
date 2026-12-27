@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:inset="2dp">
+    <shape android:shape="rectangle">
+        <corners android:radius="14dp" />
+        <solid android:color="@color/gp_menu_fill" />
+        <stroke android:width="3dp" android:color="@color/gp_menu_outline" />
+    </shape>
+</inset>

@@ -5,6 +5,8 @@
 #pragma once
 
 #include <array>
+#include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/base_object.hpp>
@@ -52,7 +54,7 @@ public:
     ~DirectRomFSReader() override = default;
 
     std::size_t GetSize() const override {
-        return file->GetSize();
+        return mounted_size;
     }
 
     std::size_t ReadFile(std::size_t offset, std::size_t length, u8* buffer) override;
@@ -63,27 +65,49 @@ public:
 
 private:
     std::unique_ptr<FileUtil::IOFileBase> file;
+    // RomFS is immutable while mounted. A backend may seek to EOF to measure it,
+    // which would race ReadAtBytes if CacheReady queried the live handle.
+    std::size_t mounted_size = file ? file->GetSize() : 0;
     bool is_encrypted = false;
     std::array<u8,16> key{}, ctr{};
 
-    // Total cache size: 128KB
-    static constexpr std::size_t cache_line_size = (1 << 13); // About 8KB
-    static constexpr std::size_t cache_line_count = 16;
+    // Total cache size: 256KB (32 x 8KB pages)
+    static constexpr std::size_t cache_line_size = (1 << 13); // 8KB
+    static constexpr std::size_t cache_line_count = 32;
 
-    Common::StaticLRUCache<std::size_t, std::array<u8, cache_line_size>, cache_line_count> cache;
-    // TODO(PabloMK7): Make cache thread safe, read the comment in CacheReady function.
-    // std::shared_mutex cache_mutex;
+    struct CachePage {
+        std::array<u8, cache_line_size> data;
+        std::size_t valid_size = 0;
+    };
+
+    Common::StaticLRUCache<std::size_t, CachePage, cache_line_count> cache;
+    // Protects only the in-memory LRU cache (never held across disk I/O so slow misses and big
+    // reads never block CacheReady() or cache hits).
+    mutable std::shared_mutex cache_mutex;
+    // Serializes underlying IOFileBase::ReadAtBytes for stateful wrappers (CryptoIOFile/Z3DS).
+    std::mutex io_mutex;
 
     DirectRomFSReader() = default;
 
-    std::size_t OffsetToPage(std::size_t offset) {
+    static std::size_t OffsetToPage(std::size_t offset) {
         return Common::AlignDown<std::size_t>(offset, cache_line_size);
     }
+
+    struct SmallSegments {
+        std::array<std::pair<std::size_t, std::size_t>, 2> items{};
+        std::size_t count = 0;
+    };
+
+    static SmallSegments BreakupSmallRead(std::size_t offset, std::size_t length);
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int version) {
         ar& boost::serialization::base_object<RomFSReader>(*this);
         ar & file;
+        if constexpr (Archive::is_loading::value) {
+            mounted_size = file ? file->GetSize() : 0;
+            cache.clear();
+        }
         if (version >= 1) {
             ar & is_encrypted;
             if (is_encrypted) {

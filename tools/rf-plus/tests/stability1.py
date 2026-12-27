@@ -2,7 +2,9 @@
 from pathlib import Path
 import sys
 
-source = (Path(__file__).resolve().parents[3] / 'src/android/app/src/main/jni/native.cpp').read_text(encoding='utf8')
+src = Path(__file__).resolve().parents[3] / 'src'
+source = (src / 'android/app/src/main/jni/native.cpp').read_text(encoding='utf8')
+storage = (src / 'common/app_storage.h').read_text(encoding='utf8')
 prefix = 'Java_org_citra_citra_1emu_NativeLibrary_'
 
 def method(name):
@@ -42,7 +44,7 @@ struct Result { bool IsError() const {return false;} };
 Result UninstallProgram(Service::FS::MediaType, u64) {++removals; return {};}
 }
 namespace FileUtil {
-enum class UserPath { ShaderDir };
+enum class UserPath { ShaderDir, CacheDir, ConfigDir };
 std::set<std::string> files;
 std::string fault;
 bool Delete(const std::string& path) {
@@ -50,7 +52,7 @@ bool Delete(const std::string& path) {
     files.erase(path);
     return true;
 }
-bool Exists(const std::string& path) {return path=="vulkan/pipeline";}
+bool Exists(const std::string& path) {return path.ends_with("/pipeline");}
 std::string GetUserPath(UserPath) {return {};}
 template<class F> bool ForeachDirectoryEntry(void*, const std::string& dir, F callback) {
     const auto snapshot=files;
@@ -59,7 +61,7 @@ template<class F> bool ForeachDirectoryEntry(void*, const std::string& dir, F ca
     return true;
 }
 }
-''' + method('uninstallTitle') + method('deleteVulkanShaderCache') + r'''
+''' + storage[storage.index('namespace AppStorage {'):] + method('uninstallTitle') + method('deleteVulkanShaderCache') + r'''
 int main(){
     const auto uninstall=[] {return uninstallTitle(nullptr,nullptr,1,0);};
     const auto clear=[] {return deleteVulkanShaderCache(nullptr,nullptr,1);};
@@ -87,6 +89,12 @@ int main(){
     assert(!clear() && files.contains(stem+"vs.vkch"));
     FileUtil::fault.clear();
     assert(clear() && clear() && files==others);
+    AppStorage::profile = "solo";
+    assert(AppStorage::ConfigDir()=="solo/" && AppStorage::JitDir()=="jit.solo/");
+    files=before;
+    files.insert("vulkan.solo/transferable/0000000000000001_vs.vkch");
+    files.insert("vulkan.solo/pipeline/0000000000000001-key.bin");
+    assert(clear() && files==before);
     fmt::print("PASS title lock, pending recovery, reset sidecars, partial failure and other titles intact\n");
 }
 '''

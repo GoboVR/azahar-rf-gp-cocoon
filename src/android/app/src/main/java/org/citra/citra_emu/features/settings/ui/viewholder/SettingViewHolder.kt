@@ -9,6 +9,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.textview.MaterialTextView
 import org.citra.citra_emu.R
 import org.citra.citra_emu.features.settings.model.CitraSettings
+import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.model.view.SettingsItem
 import org.citra.citra_emu.features.settings.ui.SettingsAdapter
 
@@ -49,26 +50,28 @@ abstract class SettingViewHolder<out T : SettingsItem>(
 
     fun showGlobalMessageIfNeeded(globalMessage: MaterialTextView) {
         globalMessage.visibility = View.GONE
-        setting ?: return
-        setting?.setting ?: return
-
-        val settings = adapter.fragmentView.activityView?.editingSettings
-        val showGlobal = settings?.isPerApp() == true &&
-            setting?.setting != null &&
-            settings.hasOverride(setting!!.setting!!)
-
-        if (showGlobal) {
-            globalMessage.visibility = View.VISIBLE
-            globalMessage.setText(R.string.use_global)
-            return
+        val item = setting ?: return
+        val key = item.setting ?: return
+        val settings = adapter.fragmentView.activityView?.editingSettings ?: return
+        val message = if (settings.isPerApp()) {
+            val overridden = settings.hasOverride(key)
+            val legacy = settings.hasLegacySampling()
+            if (!overridden && !(legacy && key == IntSetting.TEXTURE_SAMPLING)) return
+            when {
+                !item.isActive || adapter.resetBlockedWhileRunning(settings, key) -> {
+                    if (!overridden) return
+                    R.string.gp_game_override
+                }
+                !overridden -> R.string.gp_clear_legacy
+                legacy && key != IntSetting.TEXTURE_SAMPLING -> R.string.gp_remove_override
+                else -> R.string.use_global
+            }
+        } else {
+            val game = CitraSettings.activeSettings
+            if (!game.isPerApp() || (!game.hasOverride(key) && !game.isLegacyDerived(key))) return
+            R.string.editing_global_when_customized
         }
-        val showMessage =
-            settings?.isPerApp() == false && CitraSettings.activeSettings.isPerApp() &&
-                CitraSettings.activeSettings.hasOverride(setting!!.setting!!)
-
-        if (showMessage) {
-            globalMessage.visibility = View.VISIBLE
-            globalMessage.setText(R.string.editing_global_when_customized)
-        }
+        globalMessage.setText(message)
+        globalMessage.visibility = View.VISIBLE
     }
 }

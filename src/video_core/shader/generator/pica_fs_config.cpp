@@ -112,7 +112,18 @@ TextureConfig::TextureConfig(const Pica::TexturingRegs& regs) {
 
     const auto& stages = regs.GetTevStages();
     for (std::size_t i = 0; i < tev_stages.size(); i++) {
-        const auto& tev_stage = stages[i];
+        auto tev_stage = stages[i];
+        // Stage zero has no predecessor. Resolve source 1 before passthrough detection
+        // and shader key generation, including when both channels use Previous.
+        if (i == 0) {
+            using Source = Pica::TexturingRegs::TevStageConfig::Source;
+            if (tev_stage.color_source1 == Source::Previous) {
+                tev_stage.color_source1.Assign(tev_stage.color_source3.Value());
+            }
+            if (tev_stage.alpha_source1 == Source::Previous) {
+                tev_stage.alpha_source1.Assign(tev_stage.alpha_source3.Value());
+            }
+        }
         tev_stages[i].sources_raw = tev_stage.sources_raw;
         tev_stages[i].modifiers_raw = tev_stage.modifiers_raw;
         tev_stages[i].ops_raw = tev_stage.ops_raw;

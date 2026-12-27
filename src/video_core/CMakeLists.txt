@@ -36,6 +36,7 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     pica/list_handover.cpp
     pica/list_handover.h
     pica/list_repeat.cpp
+    pica/draw_vertex_policy.h
     pica/list_repeat_policy.h
     pica/pica_core.cpp
     pica/pica_core.h
@@ -66,6 +67,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     pica/vertex_loader.cpp
     pica/vertex_loader.h
     pica/wide_screen.cpp
+    pica/texture_usage_policy.h
+    pica/viewport_cover_policy.h
     pica/wide_screen_policy.h
     rasterizer_cache/framebuffer_base.h
     rasterizer_cache/node_pool.h
@@ -91,6 +94,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     right_eye_disabler.cpp
     right_eye_disabler.h
     shader/debug_data.h
+    shader/generator/ravu_lite.h
+    shader/generator/ravu_lite_glsl.h
     shader/generator/glsl_fs_shader_gen.cpp
     shader/generator/glsl_fs_shader_gen.h
     shader/generator/glsl_shader_decompiler.cpp
@@ -134,12 +139,20 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     frame_liveness_explain.cpp
     heuristics/blur_target_policy.h
     heuristics/downscaled_target_policy.h
+    heuristics/front_buffer_pacing_policy.h
     heuristics/late_readback_policy.h
+    heuristics/low_latency_pacing_policy.h
     heuristics/pacing_policy.h
     heuristics/resolution_policy.h
     heuristics/presentation_policy.h
     heuristics/secondary_output_policy.h
     heuristics/font_atlas_policy.h
+    heuristics/sprite_content_policy.h
+    heuristics/enhancement_policy.h
+    heuristics/sprite_policy.h
+    heuristics/cnn_atlas_policy.h
+    heuristics/texture_upload_policy.h
+    heuristics/run_ahead_gpu_skip_policy.h
     heuristics/scale_policy.h
     heuristics/subpixel_cull_policy.h
     liveness/column_use.h
@@ -207,6 +220,13 @@ if (ENABLE_OPENGL)
 endif()
 option(GP_PERFLAB "Collect internal Vulkan benchmark windows (separate disk cache)" OFF)
 if (ENABLE_VULKAN)
+    if (ANDROID)
+        target_sources(video_core PRIVATE
+            texture_filters/gp_cnn.h
+            texture_filters/gp_cnn.cpp
+            texture_filters/gp_cnn_weights.inc
+        )
+    endif()
     if (GP_PERFLAB)
         target_compile_definitions(video_core PRIVATE GP_PERFLAB=1)
         target_compile_definitions(citra_common PRIVATE GP_PERFLAB=1)
@@ -234,6 +254,8 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_master_semaphore.h
         renderer_vulkan/vk_memory_util.cpp
         renderer_vulkan/vk_memory_util.h
+        renderer_vulkan/vk_cnn_atlas.cpp
+        renderer_vulkan/vk_cnn_atlas.h
         renderer_vulkan/vk_font_atlas.cpp
         renderer_vulkan/vk_font_atlas.h
         renderer_vulkan/vk_rasterizer.cpp
@@ -247,18 +269,26 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_scheduler.h
         renderer_vulkan/vk_resource_pool.cpp
         renderer_vulkan/vk_resource_pool.h
+        renderer_vulkan/vk_small_draw_policy.h
         renderer_vulkan/vk_resource_pool_policy.h
         renderer_vulkan/vk_image_memory.cpp
         renderer_vulkan/vk_image_memory.h
+        renderer_vulkan/image_pool_policy.h
+        renderer_vulkan/vk_display_policy.h
         renderer_vulkan/vk_image_reuse_policy.h
         renderer_vulkan/vk_output_policy.h
+        renderer_vulkan/vk_present_scale_policy.h
+        renderer_vulkan/vk_memory_budget_policy.h
         renderer_vulkan/vk_instance.cpp
         renderer_vulkan/vk_instance.h
+        renderer_vulkan/vk_cache_load_policy.h
         renderer_vulkan/vk_compiler_worker_policy.h
         renderer_vulkan/vk_pipeline_cache.cpp
         renderer_vulkan/vk_pipeline_cache.h
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_platform.cpp>
         renderer_vulkan/vk_platform.h
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_front_buffer.cpp>
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_front_buffer.h>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.cpp>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.h>
         renderer_vulkan/vk_render_manager.cpp

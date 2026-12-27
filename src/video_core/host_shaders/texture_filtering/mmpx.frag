@@ -22,13 +22,15 @@ layout(location = 0) out vec4 frag_color;
 layout(binding = 0) uniform sampler2D tex;
 
 #ifdef VULKAN
-#define src(x, y) textureLod(tex, clamp(coord + vec2(x, y) / source_size, lo, hi), 0.0)
+#define src(x, y) texelFetch(tex, clamp(center + ivec2(x, y), lo, hi), 0)
 #else
 #define src(x, y) texture(tex, coord + vec2(x, y) * 1.0 / source_size)
 #endif
 
 float luma(vec4 col){
-    return dot(col.rgb, vec3(0.2126, 0.7152, 0.0722)) * (1.0 - col.a);
+    // MMPX foreground ordering in normalized RGBA8. Retain the one-code
+    // bias on both factors so opaque colours still sort by brightness.
+    return (dot(col.rgb, vec3(1.0)) + 1.0 / 255.0) * (256.0 / 255.0 - col.a);
 }
 
 bool same(vec4 B, vec4 A0){
@@ -67,10 +69,12 @@ void main()
 {
     vec2 source_size = vec2(textureSize(tex, 0));
     vec2 pos = fract(tex_coord * source_size) - vec2(0.5, 0.5);
-    vec2 coord = tex_coord - pos / source_size;
 #ifdef VULKAN
-    vec2 lo = src_origin + 0.5 / source_size;
-    vec2 hi = max(lo, src_origin + src_span - 0.5 / source_size);
+    ivec2 center = ivec2(floor(tex_coord * source_size));
+    ivec2 lo = ivec2(round(src_origin * source_size));
+    ivec2 hi = lo + ivec2(round(src_span * source_size)) - 1;
+#else
+    vec2 coord = tex_coord - pos / source_size;
 #endif
 
     vec4 E = src(0.0,0.0);
@@ -95,7 +99,7 @@ void main()
 
     if(same(E,A) && same(E,B) && same(E,C) && same(E,D) && same(E,F) && same(E,G) && same(E,H) && same(E,I)) return;
 
-    vec4 P  = src(0.0,2.0);
+    vec4 P  = src(0.0,-2.0);
     vec4 Q  = src(-2.0,0.0);
     vec4 R  = src(2.0,0.0);
     vec4 S  = src(0.0,2.0);
@@ -106,46 +110,44 @@ void main()
     float Fl = luma(F);
     float Hl = luma(H);
 
-    if (((same(D,B) && notsame(D,H) && notsame(D,F))) && ((El>=Dl) || same(E,A)) && any_eq3(E,A,C,G) && ((El<Dl) || notsame(A,D) || notsame(E,P) || notsame(E,Q))) J=mix(D, J, 0.5);
-    if (((same(B,F) && notsame(B,D) && notsame(B,H))) && ((El>=Bl) || same(E,C)) && any_eq3(E,A,C,I) && ((El<Bl) || notsame(C,B) || notsame(E,P) || notsame(E,R))) K=mix(B, K, 0.5);
-    if (((same(H,D) && notsame(H,F) && notsame(H,B))) && ((El>=Hl) || same(E,G)) && any_eq3(E,A,G,I) && ((El<Hl) || notsame(G,H) || notsame(E,S) || notsame(E,Q))) L=mix(H, L, 0.5);
-    if (((same(F,H) && notsame(F,B) && notsame(F,D))) && ((El>=Fl) || same(E,I)) && any_eq3(E,C,G,I) && ((El<Fl) || notsame(I,H) || notsame(E,R) || notsame(E,S))) M=mix(F, M, 0.5);
+    if (((same(D,B) && notsame(D,H) && notsame(D,F))) && ((El>=Dl) || same(E,A)) && any_eq3(E,A,C,G) && ((El<Dl) || notsame(A,D) || notsame(E,P) || notsame(E,Q))) J = D;
+    if (((same(B,F) && notsame(B,D) && notsame(B,H))) && ((El>=Bl) || same(E,C)) && any_eq3(E,A,C,I) && ((El<Bl) || notsame(C,B) || notsame(E,P) || notsame(E,R))) K = B;
+    if (((same(H,D) && notsame(H,F) && notsame(H,B))) && ((El>=Hl) || same(E,G)) && any_eq3(E,A,G,I) && ((El<Hl) || notsame(G,H) || notsame(E,S) || notsame(E,Q))) L = H;
+    if (((same(F,H) && notsame(F,B) && notsame(F,D))) && ((El>=Fl) || same(E,I)) && any_eq3(E,C,G,I) && ((El<Fl) || notsame(I,H) || notsame(E,R) || notsame(E,S))) M = F;
 
-    if ((notsame(E,F) && all_eq4(E,C,I,D,Q) && all_eq2(F,B,H)) && notsame(F,src(3.0,0.0))) {M=mix(M, F, 0.5); K=mix(K, M, 0.5);};
-    if ((notsame(E,D) && all_eq4(E,A,G,F,R) && all_eq2(D,B,H)) && notsame(D,src(-3.0,0.0))) {L=mix(L, D, 0.5); J=mix(J, L, 0.5);};
-    if ((notsame(E,H) && all_eq4(E,G,I,B,P) && all_eq2(H,D,F)) && notsame(H,src(0.0,3.0))) {M=mix(M, H, 0.5); L=mix(L, M, 0.5);};
-    if ((notsame(E,B) && all_eq4(E,A,C,H,S) && all_eq2(B,D,F)) && notsame(B,src(0.0,-3.0))) {K=mix(K, B, 0.5); J=mix(J, K, 0.5);};
+    if ((notsame(E,F) && all_eq4(E,C,I,D,Q) && all_eq2(F,B,H)) && notsame(F,src(3.0,0.0))) M = K = F;
+    if ((notsame(E,D) && all_eq4(E,A,G,F,R) && all_eq2(D,B,H)) && notsame(D,src(-3.0,0.0))) L = J = D;
+    if ((notsame(E,H) && all_eq4(E,G,I,B,P) && all_eq2(H,D,F)) && notsame(H,src(0.0,3.0))) M = L = H;
+    if ((notsame(E,B) && all_eq4(E,A,C,H,S) && all_eq2(B,D,F)) && notsame(B,src(0.0,-3.0))) K = J = B;
 
-    if ((Bl<El) && all_eq4(E,G,H,I,S) && none_eq4(E,A,D,C,F)) {K=mix(K, B, 0.5); J=mix(J, K, 0.5);}
-    if ((Hl<El) && all_eq4(E,A,B,C,P) && none_eq4(E,D,G,I,F)) {M=mix(M, H, 0.5); L=mix(L, M, 0.5);}
-    if ((Fl<El) && all_eq4(E,A,D,G,Q) && none_eq4(E,B,C,I,H)) {M=mix(M, F, 0.5); K=mix(K, M, 0.5);}
-    if ((Dl<El) && all_eq4(E,C,F,I,R) && none_eq4(E,B,A,G,H)) {L=mix(L, D, 0.5); J=mix(J, L, 0.5);}
+    if ((Bl<El) && all_eq4(E,G,H,I,S) && none_eq4(E,A,D,C,F)) K = J = B;
+    if ((Hl<El) && all_eq4(E,A,B,C,P) && none_eq4(E,D,G,I,F)) M = L = H;
+    if ((Fl<El) && all_eq4(E,A,D,G,Q) && none_eq4(E,B,C,I,H)) M = K = F;
+    if ((Dl<El) && all_eq4(E,C,F,I,R) && none_eq4(E,B,A,G,H)) L = J = D;
 
     if (notsame(H,B)) {
         if (notsame(H,A) && notsame(H,E) && notsame(H,C)) {
-            if (all_eq3(H,G,F,R) && none_eq2(H,D,src(2.0,-1.0))) L=mix(M, L, 0.5);
-            if (all_eq3(H,I,D,Q) && none_eq2(H,F,src(-2.0,-1.0))) M=mix(L, M, 0.5);
+            if (all_eq3(H,G,F,R) && none_eq2(H,D,src(2.0,-1.0))) L = M;
+            if (all_eq3(H,I,D,Q) && none_eq2(H,F,src(-2.0,-1.0))) M = L;
         }
 
         if (notsame(B,I) && notsame(B,G) && notsame(B,E)) {
-            if (all_eq3(B,A,F,R) && none_eq2(B,D,src(2.0,1.0))) J=mix(K, L, 0.5);
-            if (all_eq3(B,C,D,Q) && none_eq2(B,F,src(-2.0,1.0))) K=mix(J, K, 0.5);
+            if (all_eq3(B,A,F,R) && none_eq2(B,D,src(2.0,1.0))) J = K;
+            if (all_eq3(B,C,D,Q) && none_eq2(B,F,src(-2.0,1.0))) K = J;
         }
     }
 
     if (notsame(F,D)) {
         if (notsame(D,I) && notsame(D,E) && notsame(D,C)) {
-            if (all_eq3(D,A,H,S) && none_eq2(D,B,src(1.0,2.0))) J=mix(L, J, 0.5);
-            if (all_eq3(D,G,B,P) && none_eq2(D,H,src(1.0,2.0))) L=mix(J, L, 0.5);
+            if (all_eq3(D,A,H,S) && none_eq2(D,B,src(1.0,2.0))) J = L;
+            if (all_eq3(D,G,B,P) && none_eq2(D,H,src(1.0,-2.0))) L = J;
         }
 
         if (notsame(F,E) && notsame(F,A) && notsame(F,G)) {
-            if (all_eq3(F,C,H,S) && none_eq2(F,B,src(-1.0,2.0))) K=mix(M, K, 0.5);
-            if (all_eq3(F,I,B,P) && none_eq2(F,H,src(-1.0,-2.0))) M=mix(K, M, 0.5);
+            if (all_eq3(F,C,H,S) && none_eq2(F,B,src(-1.0,2.0))) K = M;
+            if (all_eq3(F,I,B,P) && none_eq2(F,H,src(-1.0,-2.0))) M = K;
         }
     }
 
-    vec2 a = fract(tex_coord * source_size);
-    vec4 colour = (a.x < 0.5) ? (a.y < 0.5 ? J : L) : (a.y < 0.5 ? K : M);
-    frag_color = colour;
+    frag_color = pos.x < 0.0 ? (pos.y < 0.0 ? J : L) : (pos.y < 0.0 ? K : M);
 }

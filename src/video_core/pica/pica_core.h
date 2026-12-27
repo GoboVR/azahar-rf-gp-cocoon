@@ -13,13 +13,16 @@
 #include "common/common_types.h"
 #include "common/trace_markers.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
+#include "core/run_ahead_archive.h"
 #include "video_core/heuristics/blur_target_policy.h"
 #include "video_core/heuristics/subpixel_cull_policy.h"
 #include "video_core/pica/cover_cache.h"
 #include "video_core/pica/dirty_regs.h"
+#include "video_core/pica/draw_vertex_policy.h"
 #include "video_core/pica/geometry_pipeline.h"
 #include "video_core/pica/list_handover.h"
 #include "video_core/pica/list_repeat_policy.h"
+#include "video_core/pica/output_vertex.h"
 #include "video_core/pica/packed_attribute.h"
 #include "video_core/pica/primitive_assembly.h"
 #include "video_core/pica/program_analysis.h"
@@ -119,6 +122,15 @@ public:
         return static_cast<u64>(result);
     }
 
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(triangle_count);
+        w.WritePod(command_count);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return r.ReadPod(triangle_count) && r.ReadPod(command_count);
+    }
+
 private:
     size_t triangle_count{};
     size_t command_count{};
@@ -199,6 +211,11 @@ public:
     /// cannot be told; a box without area for a draw that is outside of the viewport.
     bool SmallDrawBox(bool is_indexed, DrawBox& box, bool apply_wide = true);
 
+    /// True when the draw about to be carried out is a multi-quad full-screen flat overlay
+    /// (every 6-vertex quad is flat with w == 1 and spans the full viewport, e.g. multi-tap
+    /// background blurs). Aborts after quad 0 for non-matching draws.
+    bool IsMultiQuadFullScreenFlat(bool is_indexed);
+
 private:
     void InitializeRegs();
 
@@ -275,7 +292,7 @@ private:
     /// Geometry cover & texture/colour/depth probes (draw_facts.cpp).
     bool CoversViewport(bool is_indexed, bool* exactly = nullptr);
     bool MeshCoversViewport(bool is_indexed, bool* exactly);
-    bool LargeMeshCoversPixels(bool is_indexed, u64 state);
+    bool LargeMeshCoversPixels(bool is_indexed, u64 state, bool* exact_edges = nullptr);
     template <typename Sink>
     bool ForDrawnTriangles(bool is_indexed, u32 most_vertices, f32& width, f32& height,
                            Sink&& sink);
@@ -285,12 +302,17 @@ private:
     bool PixelCopyOfDraw(bool is_indexed, VideoCore::DrawPixelCopy& copy);
     std::optional<std::array<u8, 4>> VertexColourOfDraw(bool is_indexed);
     std::optional<float> VertexDepthOfDraw(bool is_indexed);
-    u32 TexelStepUnitsOfDraw(bool is_indexed);
-    u32 MultiDrawTexelStepUnits(bool is_indexed);
-    VideoCore::SubpixelCullPolicy::Decision SubpixelCullFlatDraw(bool is_indexed);
+    using DrawVertices = DrawVertexPolicy<OutputVertex>;
+    template <typename Inspect>
+    bool VisitDrawVertices(bool is_indexed, DrawVertices& vertices, Inspect&& inspect);
+    u32 TexelStepUnitsOfDraw(bool is_indexed, DrawVertices& vertices);
+    u32 MultiDrawTexelStepUnits(bool is_indexed, DrawVertices& vertices);
+    VideoCore::SubpixelCullPolicy::Decision SubpixelCullFlatDraw(bool is_indexed,
+                                                                DrawVertices& vertices);
     u32 OwnPixelUnitsOfDraw(bool is_indexed);
     VideoCore::BlurTapDetector blur_tap_detector;
-    bool TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bounds);
+    bool TexelBoundsOfDraw(bool is_indexed, DrawVertices& vertices,
+                           VideoCore::DrawTexelBounds& bounds);
     bool SmallDrawOutputHash(bool is_indexed, u64& hash);
 
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -338,6 +360,14 @@ public:
             this->length = size / sizeof(u32);
             current_index = 0;
         }
+
+        void SaveRunAhead(Core::RunAheadWriter& w) const {
+            w.WritePod(addr);
+            w.WritePod(length);
+            w.WritePod(current_index);
+        }
+
+        bool LoadRunAhead(Core::RunAheadReader& r, Memory::MemorySystem& mem);
 
     private:
         friend class boost::serialization::access;
@@ -460,7 +490,7 @@ public:
             }
 
             f32 DiffToFloat() const {
-                const f32 diff = static_cast<f32>(difference) / 2047.f;
+                const f32 diff = static_cast<f32>(difference) / 2048.f;
                 return neg_difference ? -diff : diff;
             }
 
@@ -497,7 +527,7 @@ public:
             }
 
             f32 DiffToFloat() const {
-                return static_cast<f32>(difference) / 2047.0f;
+                return static_cast<f32>(difference) / 2048.0f;
             }
         };
 
@@ -528,6 +558,44 @@ public:
     ImmediateModeState immediate{};
 
     DelayGenerator delay_generator{};
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(regs_lcd);
+        w.WritePod(regs.reg_array);
+        gs_unit.SaveRunAhead(w);
+        vs_setup.SaveRunAhead(w);
+        gs_setup.SaveRunAhead(w);
+        w.WriteBytes(&proctex, sizeof(proctex));
+        w.WriteBytes(&lighting, sizeof(lighting));
+        w.WriteBytes(&fog, sizeof(fog));
+        w.WritePod(input_default_attributes);
+        w.WritePod(immediate.input_vertex);
+        w.WritePod(immediate.current_attribute);
+        w.WritePod(immediate.reset_geometry_pipeline);
+        w.WritePod(immediate.queue);
+        delay_generator.SaveRunAhead(w);
+        geometry_pipeline.SaveRunAhead(w);
+        primitive_assembler.SaveRunAhead(w);
+        cmd_list.SaveRunAhead(w);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        if (!r.ReadPod(regs_lcd) || !r.ReadPod(regs.reg_array) || !gs_unit.LoadRunAhead(r) ||
+            !vs_setup.LoadRunAhead(r) || !gs_setup.LoadRunAhead(r) ||
+            !r.ReadBytes(&proctex, sizeof(proctex)) || !r.ReadBytes(&lighting, sizeof(lighting)) ||
+            !r.ReadBytes(&fog, sizeof(fog)) || !r.ReadPod(input_default_attributes) ||
+            !r.ReadPod(immediate.input_vertex) || !r.ReadPod(immediate.current_attribute) ||
+            !r.ReadPod(immediate.reset_geometry_pipeline) || !r.ReadPod(immediate.queue) ||
+            !delay_generator.LoadRunAhead(r) || !geometry_pipeline.LoadRunAhead(r) ||
+            !primitive_assembler.LoadRunAhead(r) || !cmd_list.LoadRunAhead(r, memory)) {
+            return false;
+        }
+        proctex.table_dirty = ProcTex::TableAllDirty;
+        lighting.lut_dirty = Lighting::LutAllDirty;
+        fog.lut_dirty = true;
+        dirty_regs.SetAllDirty();
+        return true;
+    }
 
 private:
     friend class boost::serialization::access;
@@ -570,6 +638,11 @@ public:
         work_rules = rules;
     }
 
+    void SetRunAheadSuppressed(bool suppressed) noexcept {
+        run_ahead_suppressed = suppressed;
+        list_handover.SetRunAheadSuppressed(suppressed);
+    }
+
     /// Command lists sent again unchanged (see list_repeat_policy.h).
     using ListRepeatEnd = Pica::ListRepeatEnd;
     using enum Pica::ListRepeatEnd;
@@ -599,6 +672,7 @@ private:
     CommandList cmd_list;
     ListHandover list_handover;
     VideoCore::WorkRules* work_rules{};
+    bool run_ahead_suppressed{false};
     std::unique_ptr<ShaderEngine> shader_engine;
     /// Shades a few vertices while `shader_engine` does not have their shader ready
     std::unique_ptr<ShaderEngine> few_vertices_engine;

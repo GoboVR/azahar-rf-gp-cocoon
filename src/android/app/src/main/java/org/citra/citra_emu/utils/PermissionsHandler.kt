@@ -14,6 +14,7 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.documentfile.provider.DocumentFile
 import androidx.preference.PreferenceManager
 import org.citra.citra_emu.CitraApplication
+import org.citra.citra_emu.NativeLibrary
 
 object PermissionsHandler {
     const val CITRA_DIRECTORY = "CITRA_DIRECTORY"
@@ -52,8 +53,11 @@ object PermissionsHandler {
             return Uri.parse(directoryString)
         }
 
-    fun setCitraDirectory(uriString: String?) =
+    fun setCitraDirectory(uriString: String?) {
+        // The native timer resolves its final write against the current URI.
+        NativeLibrary.playTimeManagerInit(false)
         preferences.edit().putString(CITRA_DIRECTORY, uriString).apply()
+    }
 
     fun compatibleSelectDirectory(activityLauncher: ActivityResultLauncher<Uri?>) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

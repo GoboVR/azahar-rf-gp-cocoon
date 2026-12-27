@@ -13,6 +13,8 @@
 #include "common/thread.h"
 #include "common/trace_markers.h"
 #include "core/frontend/emu_window.h"
+#include "video_core/renderer_vulkan/vk_display_policy.h"
+#include "video_core/renderer_vulkan/vk_front_buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_present_window.h"
@@ -127,7 +129,11 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
       is_main_window{!emu_window.isSecondary()},
       last_render_surface{emu_window.GetWindowInfo().render_surface}, copy_meter{instance} {
 #ifdef ANDROID
-    draws_into_swapchain = use_present_thread;
+    const bool use_front_buffer = FrontBuffer::IsDisplayEligibleNow(
+        is_main_window, low_refresh_rate, vsync_enabled, Settings::GetFrameLimit());
+    draws_into_swapchain = use_present_thread && !use_front_buffer;
+#else
+    const bool use_front_buffer = false;
 #endif
     UpdateDisplay();
     if (draws_into_swapchain) {
@@ -141,10 +147,14 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
         return;
     }
 
-    // The synchronous path draws into independent offscreen frames. A lost
-    // surface can leave the first swapchain empty. Keep one frame so the copy
-    // path can wait for its replacement or cancel without a zero-count allocation.
-    const u32 num_images = std::max(1u, swapchain.GetImageCount());
+    if (use_front_buffer) {
+        front_buffer = std::make_unique<FrontBuffer>(instance, scheduler);
+    }
+
+    // Secondary front-buffer sleeps on CPU for the secondary panel's independent CRTC idle porch;
+    // giving it 4 offscreen frames avoids back-pressuring GetRenderFrame() on the primary display.
+    const u32 num_images =
+        use_front_buffer ? (is_main_window ? 2u : 4u) : std::max(1u, swapchain.GetImageCount());
     const vk::Device device = instance.GetDevice();
 
     const vk::CommandPoolCreateInfo pool_info = {
@@ -246,6 +256,7 @@ PresentWindow::~PresentWindow() {
     if (draws_into_swapchain) {
         return;
     }
+    front_buffer.reset();
     device.destroyCommandPool(command_pool);
     for (auto& frame : swap_chain) {
         device.destroyImageView(frame.image_view);
@@ -528,13 +539,14 @@ Frame* PresentWindow::GetRenderFrame() {
 
 void PresentWindow::BindLate(Frame* frame) {
     CITRA_TRACE_SCOPE("Vulkan::WaitDisplayImage");
-    const auto start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point start;
     Frame* image = nullptr;
     {
         std::unique_lock lock{queue_mutex};
         if (free_queue.empty()) {
             waits_for_image = true;
             frame_cv.notify_all();
+            start = std::chrono::steady_clock::now();
             late_waits = true;
             UpdateImageWait();
         }
@@ -542,6 +554,11 @@ void PresentWindow::BindLate(Frame* frame) {
             throw GpuFault::Cancelled{};
         }
         if (late_waits) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start);
+            ++image_waits.count;
+            image_waits.total += elapsed;
+            image_waits.longest = std::max(image_waits.longest, elapsed);
             late_waits = false;
             UpdateImageWait();
         }
@@ -566,11 +583,6 @@ void PresentWindow::BindLate(Frame* frame) {
     frame->image_acquired = image->image_acquired;
     frame->acquire_slot = image->acquire_slot;
     frame->bound = image;
-    late_count.fetch_add(1, std::memory_order_relaxed);
-    late_wait_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now() - start)
-                                                .count()),
-                           std::memory_order_relaxed);
 }
 
 void PresentWindow::UpdateImageWait() {
@@ -598,6 +610,9 @@ void PresentWindow::UpdateDisplay() {
     // A time for each image only works out when every image is shown, in order
     const bool paced = timed && swapchain.IsFifo();
     pacer.SetDisplay(swapchain.GetRefreshPeriod(), paced);
+    if (front_buffer) {
+        front_buffer->ResetPolicy();
+    }
     can_pace = paced;
     Common::Hitches::SetDisplayTiming(timed, swapchain.GetRefreshPeriod(),
                                       swapchain.GetPresentModeName());
@@ -616,6 +631,7 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
         frame->present_id = next_present_id;
 
         // At another speed than the normal one there is no pace to keep
+        pacer.SetLowLatency(Settings::IsLowLatencyPacingEnabled());
         if (can_pace && Settings::GetFrameLimit() == 100.0) {
             frame->desired_time = pacer.Schedule(frame->present_id, vblank, now);
         } else {
@@ -643,6 +659,9 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
     }
     if (!use_present_thread) {
         scheduler.WaitWorker();
+        if (front_buffer && is_main_window && frame->present_id != 0) {
+            pacer.NoteQueued(frame->present_id, std::chrono::steady_clock::now());
+        }
         CopyToSwapchain(frame);
         free_queue.push(frame);
         return;
@@ -670,6 +689,9 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
                     redraw_requested.store(true);
                 return;
             }
+        }
+        if (front_buffer && is_main_window && shown->present_id != 0) {
+            pacer.NoteQueued(shown->present_id, std::chrono::steady_clock::now());
         }
         present_queue.push(shown);
         if (draws_into_swapchain) {
@@ -808,14 +830,10 @@ void PresentWindow::DirectPresentThread(std::stop_token token) {
         frame_cv.notify_all();
         if (swapchain.NeedsRecreation()) {
             RemakeImages(true, token);
-        } else if (IsOutdated()) {
+        } else if (swapchain.IsOutputOutdated()) {
             RemakeImages(false, token);
         }
     }
-}
-
-bool PresentWindow::IsOutdated() {
-    return swapchain.IsOutputOutdated();
 }
 
 bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_token token) {
@@ -823,23 +841,38 @@ bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_to
     // (What waits for an image meanwhile waits for the GPU first, and for the display from when
     // the GPU is free for one until the display gives one: see UpdateImageWait)
     const auto set_display_has_none = [this](bool none) {
-        std::scoped_lock lock{queue_mutex};
+        // Called under queue_mutex. Only an actual change during a late bind can
+        // change the pacer's wait interval. Repeated empty polls need no pacer lock.
+        const bool changed = display_has_none != none;
         display_has_none = none;
-        UpdateImageWait();
+        if (changed && late_waits) {
+            UpdateImageWait();
+        }
     };
-    if (!gpu->IsFree(acquire_ticks[next_acquire_slot])) {
-        set_display_has_none(false);
-        if (patience.count() == 0) {
+    const u64 tick = acquire_ticks[next_acquire_slot];
+    const bool poll = patience.count() == 0;
+    if (!(poll ? AcquireSlotPolicy::Poll(*gpu, tick) : gpu->IsFree(tick))) {
+        {
+            std::scoped_lock lock{queue_mutex};
+            set_display_has_none(false);
+        }
+        if (poll) {
             return false;
         }
-        gpu->Wait(acquire_ticks[next_acquire_slot]);
+        gpu->Wait(tick);
     }
     const vk::Semaphore semaphore = acquire_semaphores[next_acquire_slot];
-    set_display_has_none(true);
+    {
+        std::scoped_lock lock{queue_mutex};
+        set_display_has_none(true);
+    }
     const std::optional<u32> image = swapchain.Acquire(semaphore, patience);
-    set_display_has_none(!image && !swapchain.NeedsRecreation());
     if (!image) {
         if (swapchain.NeedsRecreation()) {
+            {
+                std::scoped_lock lock{queue_mutex};
+                set_display_has_none(false);
+            }
             RemakeImages(true, token);
         }
         return false;
@@ -850,6 +883,7 @@ bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_to
     next_acquire_slot = (next_acquire_slot + 1) % static_cast<u32>(acquire_semaphores.size());
     {
         std::scoped_lock lock{queue_mutex};
+        set_display_has_none(false);
         free_queue.push(&frame);
         images_held++;
     }
@@ -959,6 +993,9 @@ void PresentWindow::NotifySurfaceChanged() {
         return;
     }
     last_render_surface = render_surface;
+    if (front_buffer) {
+        front_buffer->OnSurfaceLost();
+    }
 
     // If an earlier notification produced a surface that CopyToSwapchain() has not consumed yet,
     // release it rather than just overwritting its handle and causing a leak.
@@ -1005,11 +1042,35 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         UpdateDisplay();
     };
 
-#ifdef ANDROID
     if (swapchain.IsOutputOutdated()) [[unlikely]] {
         recreate_swapchain(false);
     }
-#endif
+
+    if (front_buffer) {
+        const vk::Extent2D front_extent = swapchain.GetExtent();
+        const FrontBuffer::FrameInput front_in{
+            .native_window = emu_window.GetWindowInfo().render_surface,
+            .src_image = frame->image,
+            .cmdbuf = frame->cmdbuf,
+            .render_ready = frame->render_ready,
+            .present_done = frame->present_done,
+            .src_width = frame->width,
+            .src_height = frame->height,
+            .dst_width = front_extent.width,
+            .dst_height = front_extent.height,
+            .pre_rotation = swapchain.GetPreRotation(),
+            .present_id = frame->present_id,
+            .game_frame = frame->game_frame,
+            .submitted = frame->submitted,
+            .desired_time = frame->desired_time,
+            .filter_linear = Settings::values.filter_mode.GetValue(),
+        };
+        if (front_buffer->Present(front_in, is_main_window, low_refresh_rate,
+                                  Settings::values.use_vsync.GetValue(), Settings::GetFrameLimit(),
+                                  pacer)) {
+            return;
+        }
+    }
 
 #ifndef ANDROID
     const bool use_vsync = Settings::values.use_vsync.GetValue();

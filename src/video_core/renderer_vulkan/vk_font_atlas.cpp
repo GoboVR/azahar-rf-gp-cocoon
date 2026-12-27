@@ -1,6 +1,7 @@
 // Licensed under GPLv3 or any later version
 #ifdef __ANDROID__
 
+#include <algorithm>
 #include <chrono>
 #include <new>
 #include <stdexcept>
@@ -271,22 +272,20 @@ std::vector<u8> Redraw(const Policy::Page& page, Bytes mask, u32 width, u32 heig
     std::vector<u8> result(pitch * height * T::SCALE);
     // Keep the vertical pass rounded to eight bits before filtering horizontally.
     // Only the current scanline is needed, even on a full 1024x1024 page.
-    const auto sample = [](const u8* src, u32 count, u32 step, u32 i, u32 k) -> u8 {
-        const bool left = k < T::SCALE / 2;
-        const u32 j = left ? (i == 0 ? 0 : i - 1) : std::min(i + 1, count - 1);
-        const u32 part = left ? T::SCALE - 1 - 2 * k : 2 * k + 1 - T::SCALE;
-        return (src[step * i] * (2 * T::SCALE - part) + src[step * j] * part + T::SCALE) /
-               (2 * T::SCALE);
-    };
     std::vector<u8> row(width);
-    for (u32 y = 0; y < height * T::SCALE; ++y) {
-        for (u32 x = 0; x < width; ++x)
-            row[x] = sample(mask.data() + x, height, width, y / T::SCALE, y % T::SCALE);
-        auto* dst = result.data() + (height * T::SCALE - 1 - y) * pitch;
-        for (u32 x = 0; x < width; ++x)
-            for (u32 k = 0; k < T::SCALE; ++k)
-                dst[x * T::SCALE + k] = sample(row.data(), width, 1, x, k);
-    }
+    const auto scale = [&](u32 left, u32 top, u32 w, u32 h) {
+        const auto* src = mask.data() + top * width + left;
+        for (u32 y = 0; y < h * T::SCALE; ++y) {
+            for (u32 x = 0; x < w; ++x)
+                row[x] = Policy::Sample(src + x, h, width, y / T::SCALE, y % T::SCALE);
+            auto* dst = result.data() + ((height - top) * T::SCALE - 1 - y) * pitch +
+                        left * T::SCALE;
+            for (u32 x = 0; x < w; ++x)
+                for (u32 k = 0; k < T::SCALE; ++k)
+                    dst[x * T::SCALE + k] = Policy::Sample(row.data(), w, 1, x, k);
+        }
+    };
+    scale(0, 0, width, height);
     u32 drawn{};
     for (std::size_t start = 0; start < cells.size();) {
         const u32 w = cells.front().w * T::SCALE, h = cells.front().h * T::SCALE;
@@ -320,6 +319,8 @@ std::vector<u8> Redraw(const Policy::Page& page, Bytes mask, u32 width, u32 heig
         // Preserve translucent decorations and empty fallback cells verbatim.
         if (!Measure(src, width, c.w, c.h, 192).w)
             continue;
+        // Recompute inside the actual cell before tightening its contour.
+        scale(c.x, c.y, c.w, c.h);
         for (u32 y = 0; y < c.h * T::SCALE; ++y) {
             auto* dst = result.data() + ((height - c.y) * T::SCALE - 1 - y) * pitch +
                         c.x * T::SCALE;
@@ -340,17 +341,25 @@ std::vector<u8> Redraw(const Policy::Page& page, Bytes mask, u32 width, u32 heig
 }
 } // namespace
 
-void Surface::NoteFontUpload(Bytes data, bool complete) {
+void Surface::NoteUiUpload(Bytes data, bool complete) {
     using Format = VideoCore::PixelFormat;
-    font_source_hash = 0;
-    if (complete && (pixel_format == Format::A4 || pixel_format == Format::A8) &&
-        UiHd::mode.load(std::memory_order_relaxed) == 7 && is_tiled && levels == 1 &&
-        width == stride && Policy::Eligible(width, height) && !IsScaled() && !IsCustom() &&
+    ui_source_hash = 0;
+    const auto mode = UiHd::mode.load(std::memory_order_relaxed);
+    if (!complete)
+        return;
+    const bool font = mode.font == 7 && (pixel_format == Format::A4 || pixel_format == Format::A8) &&
+                      Policy::Eligible(width, height);
+    const bool sprite = mode.UsesAtlas() &&
+                        (pixel_format == Format::IA4 || pixel_format == Format::IA8 ||
+                         pixel_format == Format::RGBA8 || pixel_format == Format::RGBA4 ||
+                         pixel_format == Format::RGB5A1 || pixel_format == Format::ETC1A4);
+    if ((font || sprite) && is_tiled && levels == 1 && width == stride &&
+        !IsScaled() && !IsCustom() &&
         data.size() == width * height * GetFormatBpp() / 8) {
-        font_source_hash = Hash(data);
+        ui_source_hash = Hash(data);
         // ValidateSurface follows this upload with one MarkValid. Any later
         // GPU write, partial update or invalidation must disqualify this hash.
-        font_source_tick = ModificationTick() + 1;
+        ui_source_tick = ModificationTick() + 1;
     }
 }
 
@@ -376,7 +385,7 @@ Surface* FontAtlasCache::Lookup(Surface& source, Memory::MemorySystem& memory, u
     last_request = frame;
     // A full upload already hashed the bytes. Recreated surfaces and identical
     // uploads can reuse the same mask, but never reinterpret its size or format.
-    const Key key{source.font_source_hash, source.width, source.height, source.GetFormatBpp()};
+    const Key key{source.ui_source_hash, source.width, source.height, source.GetFormatBpp()};
     const auto revision = policy.Revision();
     const auto slot = cache.Find(key, revision, frame);
     if (slot && *slot < images.size()) {
@@ -397,21 +406,13 @@ Surface* FontAtlasCache::Lookup(Surface& source, Memory::MemorySystem& memory, u
     const u32 size = key.width * key.height * key.bits / 8;
     if (memory.PhysicalBytesFrom(source.addr) < size)
         return nullptr;
-    std::vector<Policy::Page> candidates;
-    try {
-        for (const auto& page : policy.Pages()) {
-            if (key.Matches(page))
-                candidates.push_back(page);
-        }
-    } catch (const std::bad_alloc&) {
-        policy.Defer(frame);
-        return nullptr;
-    }
-    if (candidates.empty()) {
+    auto pages = policy.Snapshot();
+    if (!pages || std::none_of(pages->begin(), pages->end(),
+                               [&](const auto& page) { return key.Matches(page); })) {
         cache.Reject(key, revision);
         return nullptr;
     }
-    // The worker owns only a copy, never a guest memory pointer or a Vulkan resource.
+    // Share only immutable metadata. Copy guest bytes before starting the worker.
     const u8* src = memory.GpuRead(source.addr, size);
     if (!src)
         return nullptr;
@@ -419,13 +420,15 @@ Surface* FontAtlasCache::Lookup(Surface& source, Memory::MemorySystem& memory, u
         pending =
             std::async(std::launch::async,
                        [key, revision, raw = std::vector<u8>(src, src + size),
-                        pages = std::move(candidates)]() -> Result {
+                        pages = std::move(pages)]() -> Result {
                            Result result{key, revision, {}};
                            if (Hash(raw) != key.hash)
                                return result;
                            const auto mask = Decode(raw, key.width, key.height, key.bits);
                            const Policy::Page* selected{};
-                           for (const auto& page : pages) {
+                           for (const auto& page : *pages) {
+                               if (!key.Matches(page))
+                                   continue;
                                if (!page.hash && !Verify(page, mask, key.width))
                                    continue;
                                if (selected)
@@ -491,12 +494,12 @@ void FontAtlasCache::Poll(TextureRuntime& runtime, u64 frame) {
     params.UpdateParams();
     try {
         // Include both the new mask and any slot it might displace.
-        runtime.ReserveFontRetirement(images.size() + 1);
+        runtime.ReserveUiRetirement(images.size() + 1);
     } catch (const std::bad_alloc&) {
         policy.Defer(frame);
         return;
     }
-    auto image = Surface::TryCreateFontMask(runtime, params);
+    auto image = Surface::TryCreateUiAtlas(runtime, params);
     if (!image) {
         policy.Defer(frame);
         LOG_WARNING(Render_Vulkan, "[UIHD] Insufficient memory for font mask, keeping game texture");
@@ -518,7 +521,7 @@ void FontAtlasCache::Poll(TextureRuntime& runtime, u64 frame) {
 // surfaces have just the base handle and use the same deferred release as other images.
 void FontAtlasCache::Retire(std::unique_ptr<Surface>& image) {
     if (image) {
-        image->runtime.RetireFont(std::move(image->handles[Type::Base]));
+        image->runtime.RetireUiAtlas(std::move(image->handles[Type::Base]));
         image.reset();
     }
 }

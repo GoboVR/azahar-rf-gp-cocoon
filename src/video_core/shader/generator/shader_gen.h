@@ -38,6 +38,11 @@ enum Attributes {
     /// every output is, it is that depth at the fragment, which the fragment shader would
     /// otherwise work out from the rasterizer's depth with a division for every fragment.
     ATTRIBUTE_W_DEPTH,
+    /// An output of the vertex stage only (no vertex attribute): rotated tangent basis vector
+    /// rotate(normalize(normquat), (1, 0, 0)), paired with the rotated normal at
+    /// ATTRIBUTE_NORMQUAT when neither geometry shaders nor fragment_shader_barycentric are
+    /// available. Sign-invariant under q <-> -q so interpolation never flips hemispheres.
+    ATTRIBUTE_TANGENT,
 };
 
 enum class AttribLoadFlags : u32 {
@@ -82,7 +87,8 @@ struct PicaGSConfigState {
     std::array<SemanticMap, 24> GetSemanticMaps() const;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        // v1: PICA200 8-bit vertex color quantization min(floor(abs(c) * 256), 255) / 255.
+        constexpr u64 STRUCT_VERSION = 1;
 
         using T = PicaGSConfigState;
         return Common::HashCombine(STRUCT_VERSION,
@@ -134,7 +140,8 @@ struct PicaVSConfigState {
     PicaGSConfigState gs_state;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        // v1: PICA200 8-bit vertex color quantization min(floor(abs(c) * 256), 255) / 255.
+        constexpr u64 STRUCT_VERSION = 1;
 
         using T = PicaVSConfigState;
         return Common::HashCombine(STRUCT_VERSION,
@@ -172,6 +179,10 @@ struct ExtraVSConfig {
     u8 use_geometry_shader;
     u8 sanitize_mul;
     u8 separable_shader;
+    u8 precise_math{};
+    /// Convert normquat into sign-invariant (normal, tangent) basis vectors in the vertex stage
+    /// instead of passing raw normquat (used when neither GS nor barycentric is available).
+    u8 use_tangent_basis;
 
     // Load operations to apply to the input vertex data
     std::array<AttribLoadFlags, 16> load_flags;

@@ -54,46 +54,46 @@ CustomTexture::CustomTexture(Frontend::ImageInterface& image_interface_)
 
 CustomTexture::~CustomTexture() = default;
 
-void CustomTexture::LoadFromDisk(bool flip_png) {
+bool CustomTexture::LoadFromDisk(bool flip_png, u64& decoded_bytes) {
+    // Several materials can share a map. Check under the same lock as decoding,
+    // so a second worker cannot observe a resized but unfinished image.
     std::scoped_lock lock{decode_mutex};
-    if (IsLoaded()) {
-        return;
-    }
+    if (!data.empty())
+        return true;
 
     FileUtil::IOFile file{path, "rb"};
     std::vector<u8> input(file.GetSize());
     if (file.ReadBytes(input.data(), input.size()) != input.size()) {
         LOG_CRITICAL(Render, "Failed to open custom texture: {}", path);
-        return;
+        return false;
     }
+    LOG_DEBUG(Render, "Loading {} map {}", MapTypeName(type), path);
+    std::vector<u8> pixels;
     switch (file_format) {
     case CustomFileFormat::PNG:
-        LoadPNG(input, flip_png);
+        if (!image_interface.DecodePNG(pixels, width, height, input)) {
+            LOG_ERROR(Render, "Failed to decode png: {}", path);
+            return false;
+        }
+        if (flip_png)
+            Common::FlipRGBA8Texture(pixels, width, height);
+        format = CustomPixelFormat::RGBA8;
         break;
     case CustomFileFormat::DDS:
-    case CustomFileFormat::KTX:
-        LoadDDS(input);
+    case CustomFileFormat::KTX: {
+        ddsktx_format dds_format{};
+        if (!image_interface.DecodeDDS(pixels, width, height, dds_format, input))
+            return false;
+        format = ToCustomPixelFormat(dds_format);
         break;
+    }
     default:
         LOG_ERROR(Render, "Unknown file format {}", file_format);
+        return false;
     }
-}
-
-void CustomTexture::LoadPNG(std::span<const u8> input, bool flip_png) {
-    if (!image_interface.DecodePNG(data, width, height, input)) {
-        LOG_ERROR(Render, "Failed to decode png: {}", path);
-        return;
-    }
-    if (flip_png) {
-        Common::FlipRGBA8Texture(data, width, height);
-    }
-    format = CustomPixelFormat::RGBA8;
-}
-
-void CustomTexture::LoadDDS(std::span<const u8> input) {
-    ddsktx_format dds_format{};
-    image_interface.DecodeDDS(data, width, height, dds_format, input);
-    format = ToCustomPixelFormat(dds_format);
+    decoded_bytes += pixels.size();
+    data = std::move(pixels);
+    return !data.empty();
 }
 
 void Material::LoadFromDisk(bool flip_png) noexcept {
@@ -101,12 +101,10 @@ void Material::LoadFromDisk(bool flip_png) noexcept {
         return;
     }
     for (CustomTexture* const texture : textures) {
-        if (!texture || texture->IsLoaded()) {
-            continue;
+        if (texture && !texture->LoadFromDisk(flip_png, size)) {
+            state = DecodeState::Failed;
+            return;
         }
-        texture->LoadFromDisk(flip_png);
-        size += texture->data.size();
-        LOG_DEBUG(Render, "Loading {} map {}", MapTypeName(texture->type), texture->path);
     }
     if (!textures[0]) {
         LOG_ERROR(Render, "Unable to create material without color texture!");

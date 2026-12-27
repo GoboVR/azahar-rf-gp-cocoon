@@ -63,6 +63,9 @@
 #ifndef FAST_STAND_IN
 #define FAST_STAND_IN 0
 #endif
+#ifndef TANGENT_BASIS
+#define TANGENT_BASIS 0
+#endif
 #if HALF
 #define MED mediump
 #else
@@ -76,6 +79,9 @@ layout (location = 4) in vec2 texcoord2;
 layout (location = 5) in float texcoord0_w;
 #if BARYCENTRIC
 layout (location = 6) in pervertexEXT vec4 normquats[];
+#elif TANGENT_BASIS
+layout (location = 6) in vec3 basis_normal;
+layout (location = 9) in vec3 basis_tangent;
 #else
 layout (location = 6) in vec4 normquat;
 #endif
@@ -305,12 +311,27 @@ MED vec4 Sample2D(sampler2D tex, int unit, vec2 coord) {
     MED vec4 texel = vec4(0.0);
     BRANCH if (how.x != 0) {
         // Keep the atlas isolated even on the first draw while the final shader compiles.
-        if (unit == 0 && how.w >= 2) {
-            coord = clamp(coord, tex_size[1].xy, tex_size[1].zw);
-            if (how.w == 3 && (any(lessThan(coord, tex_size[2].xy)) ||
-                               any(greaterThan(coord, tex_size[2].zw)))) {
-                return textureLod(tex1, coord, 0.0);
+        if (unit == 0 && (how.w == 3 || how.w == 5)) {
+            vec4 cell = how.w == 5 ? round(vec4(texcoord1, texcoord2))
+                                   : round(tex_size[1] * tex_size[2].xyxy - 0.5);
+            vec2 p = coord * tex_size[2].xy - 0.5;
+            if (tex_size[2].w > 0.0) {
+                vec2 gain = clamp(2.25 - 1.25 * fwidth(p), 1.0, 2.0);
+                p = floor(p) + clamp((fract(p) - 0.5) * gain + 0.5, 0.0, 1.0);
             }
+            p = clamp(p, cell.xy, cell.zw);
+            coord = (p + 0.5) / tex_size[2].xy;
+            vec4 distanceToEdge = vec4(p - cell.xy, cell.zw - p);
+            vec4 innerEdge = sign(vec4(cell.xy, tex_size[2].xy - 1.0 - cell.zw));
+            if (any(lessThan(distanceToEdge, innerEdge * (tex_size[2].z - 0.5))))
+                return textureLod(tex1, coord, 0.0);
+            return textureLod(tex, coord, 0.0);
+        } else if (unit == 0 && how.w == 4) {
+            // A partially populated inferred sheet is only valid within this rectangle.
+            coord = clamp(coord, (round(texcoord1) + 0.5) / tex_size[0].xy,
+                                 (round(texcoord2) + 0.5) / tex_size[0].xy);
+        } else if (unit == 0 && how.w >= 2) {
+            coord = clamp(coord, tex_size[1].xy, tex_size[1].zw);
         }
 #if FAST_STAND_IN
         vec2 at = how.z != 0 ? vec2(coord.x, 1.0 - coord.y) : coord;
@@ -493,7 +514,7 @@ float ProcTexCombine(int combiner, float u, float v) {
     } else if (combiner == 8) {
         return max(u, v);
     } else if (combiner == 9) {
-        return min(((u + v) * 0.5 + sqrt(u * u + v * v)) * 0.5, 1.0);
+        return ((u + v) * 0.5 + min(sqrt(u * u + v * v), 1.0)) * 0.5;
     }
     return 0.0;
 }
@@ -648,7 +669,7 @@ float LightingLut(int table, float pos, bool from_zero) {
     float lowest = from_zero ? 0.0 : -128.0;
     float highest = from_zero ? 255.0 : 127.0;
     int index = int(clamp(floor(pos * steps), lowest, highest));
-    float delta = fma(pos, steps, -float(index));
+    float delta = floor(clamp(fma(pos, steps, -float(index)), 0.0, 1.0) * 16.0) * (1.0 / 16.0);
     index += index < 0 ? 256 : 0;
     vec2 entry =
         texelFetch(texture_buffer_lut_lf, lighting_lut_offset[table >> 2][table & 3] + index).rg;
@@ -694,7 +715,11 @@ void Lighting() {
     MED vec4 diffuse_sum = vec4(lighting_global_ambient, 1.0);
     int count = min(si_lighting.x, 3);
     BRANCH if (count > 0) {
+#if TANGENT_BASIS
+        vec3 normal = normalize(basis_normal);
+#else
         vec3 normal = quaternion_rotate(normalize(normquat), vec3(0.0, 0.0, 1.0));
+#endif
         for (int i = 0; i < count; i++) {
             int num = si_lights[i].x;
             int light = si_lights[i].y;
@@ -719,7 +744,7 @@ void Lighting() {
     } else
 #endif
     if (si_lighting.y != 0) {
-        vec3 perturbation = TexelOf(si_lighting.z).rgb * 2.0 - vec3(1.0);
+        vec3 perturbation = TexelOf(si_lighting.z).rgb * (255.0 / 128.0) - vec3(1.0);
         if (si_lighting.y == 1) {
             surface_normal = perturbation;
             if ((flags & LIGHTING_RENORM) != 0) {
@@ -731,6 +756,22 @@ void Lighting() {
         }
     }
 
+#if TANGENT_BASIS
+    vec3 base_normal = normalize(basis_normal);
+    vec3 normal = base_normal;
+    vec3 tangent = normalize(basis_tangent);
+    if (si_lighting.y != 0) {
+        vec3 ortho_tangent = basis_tangent - base_normal * dot(basis_tangent, base_normal);
+        float ot_len_sq = dot(ortho_tangent, ortho_tangent);
+        vec3 base_tangent =
+            ot_len_sq > 0.0 ? ortho_tangent * inversesqrt(ot_len_sq) : tangent;
+        vec3 base_bitangent = cross(base_normal, base_tangent);
+        normal = surface_normal.x * base_tangent + surface_normal.y * base_bitangent +
+                 surface_normal.z * base_normal;
+        tangent = surface_tangent.x * base_tangent + surface_tangent.y * base_bitangent +
+                  surface_tangent.z * base_normal;
+    }
+#else
 #if BARYCENTRIC
     vec4 normquat_0 = normquats[0];
     vec4 normquat_1 = normquats[1];
@@ -743,6 +784,7 @@ void Lighting() {
     vec4 normalized_normquat = normalize(normquat);
     vec3 normal = quaternion_rotate(normalized_normquat, surface_normal);
     vec3 tangent = quaternion_rotate(normalized_normquat, surface_tangent);
+#endif
 
     MED vec4 shadow = vec4(1.0);
     if ((flags & LIGHTING_SHADOW) != 0) {
@@ -897,7 +939,7 @@ MED vec3 CombineColor(int operation, MED vec3 c1, MED vec3 c2, MED vec3 c3) {
     } else BRANCH if (operation < 6) {
         result = operation == 4 ? mix(c2, c1, c3) : c1 - c2;
     } else BRANCH if (operation < 8) {
-        result = vec3(dot(c1 - vec3(0.5), c2 - vec3(0.5)) * 4.0);
+        result = vec3(dot(c1 - vec3(128.0 / 255.0), c2 - vec3(128.0 / 255.0)) * (255.0 / 64.0));
     } else BRANCH if (operation == 8) {
         result = fma(c1, c2, c3);
     } else BRANCH if (operation == 9) {
@@ -1007,7 +1049,7 @@ void main() {
     }
 #endif
     Put(VALUE_TEXTURE_3, value);
-    value = byteround(primary_color);
+    value = floor(primary_color * 255.0 + 1e-4) * (1.0 / 255.0);
     Put(VALUE_PRIMARY_COLOR, value);
     value = vec4(0.0);
     Put(VALUE_BUFFER, value);
@@ -1033,7 +1075,7 @@ void main() {
                           vec3(color_add.x);
             MED vec3 c2 = vec3(0.0);
             MED vec3 c3 = vec3(0.0);
-            BRANCH if (red.w != 0) {
+            BRANCH if (red.w != 0 || green.w == 6 || green.w == 7) {
                 c2 = vec3(values[red.y], values[green.y], values[blue.y]) * color_sign.y +
                      vec3(color_add.y);
                 BRANCH if (red.w == 4 || red.w >= 8) {
@@ -1045,14 +1087,20 @@ void main() {
                 byteround(clamp(CombineColor(red.w, c1, c2, c3), vec3(0.0), vec3(1.0)));
 
             MED float alpha_output = color_output.r;
-            // (The result of the dot product over all four channels is the alpha as well)
-            BRANCH if (red.w != 7) {
-                MED vec4 alpha_sign = si_stages[s].alpha_sign;
-                MED vec4 alpha_add = si_stages[s].alpha_add;
-                MED float a1 = values[alpha.x] * alpha_sign.x + alpha_add.x;
-                MED float a2 = values[alpha.y] * alpha_sign.y + alpha_add.y;
-                MED float a3 = values[alpha.z] * alpha_sign.z + alpha_add.z;
-                alpha_output = byteround(clamp(CombineAlpha(green.w, a1, a2, a3), 0.0, 1.0));
+            // (The result of Dot3_RGBA, or Dot3_RGB/Dot3_RGBA in alpha_op, writes RGB dot3 to alpha)
+            BRANCH if (red.w != 7 && !(red.w == 6 && (green.w == 6 || green.w == 7))) {
+                BRANCH if (green.w == 6 || green.w == 7) {
+                    alpha_output = byteround(clamp(
+                        dot(c1 - vec3(128.0 / 255.0), c2 - vec3(128.0 / 255.0)) * (255.0 / 64.0),
+                        0.0, 1.0));
+                } else {
+                    MED vec4 alpha_sign = si_stages[s].alpha_sign;
+                    MED vec4 alpha_add = si_stages[s].alpha_add;
+                    MED float a1 = values[alpha.x] * alpha_sign.x + alpha_add.x;
+                    MED float a2 = values[alpha.y] * alpha_sign.y + alpha_add.y;
+                    MED float a3 = values[alpha.z] * alpha_sign.z + alpha_add.z;
+                    alpha_output = byteround(clamp(CombineAlpha(green.w, a1, a2, a3), 0.0, 1.0));
+                }
             }
 
             combiner_output = vec4(clamp(color_output * color_sign.w, vec3(0.0), vec3(1.0)),
@@ -1086,7 +1134,10 @@ void main() {
         float fog_f = fog_index - fog_i;
         vec2 fog_lut_entry = texelFetch(texture_buffer_lut_lf, int(fog_i) + fog_lut_offset).rg;
         float fog_factor = clamp(fma(fog_f, fog_lut_entry.g, fog_lut_entry.r), 0.0, 1.0);
-        combiner_output.rgb = mix(fog_color.rgb, combiner_output.rgb, vec3(fog_factor));
+        combiner_output.rgb =
+            floor(mix(vec3(fog_color.rgb), vec3(combiner_output.rgb), vec3(fog_factor)) * 255.0 +
+                  1e-4) *
+            (1.0 / 255.0);
     }
 
 #if SHADOW_TARGET

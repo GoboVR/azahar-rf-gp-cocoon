@@ -32,8 +32,9 @@
 #include "core/hle/service/cecd/cecd_s.h"
 #include "core/hle/service/cecd/cecd_u.h"
 #include "core/hle/service/cfg/cfg.h"
+#include "core/hle/service/system_save.h"
 
-SERVICE_CONSTRUCT_IMPL(Service::CECD::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::CECD::Module)
 SERIALIZE_EXPORT_IMPL(Service::CECD::Module)
 SERIALIZE_EXPORT_IMPL(Service::CECD::Module::SessionData)
 
@@ -53,6 +54,19 @@ using CecDataPathType = Module::CecDataPathType;
 using CecOpenMode = Module::CecOpenMode;
 using CecSystemInfoType = Module::CecSystemInfoType;
 
+// Return the mapped buffers even on an aborted frame. The canonical IPC supplies the
+// real result after rollback.
+template <typename... Buffers>
+static bool DeferWrite(Core::System& system, IPC::RequestParser& rp, Buffers&... buffers) {
+    if (!DeferSystemSaveWrite(system)) {
+        return false;
+    }
+    auto rb = rp.MakeBuilder(1, 2 * sizeof...(buffers));
+    rb.Push(ResultSuccess);
+    (rb.PushMappedBuffer(buffers), ...);
+    return true;
+}
+
 void Module::Interface::Open(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const u32 ncch_program_id = rp.Pop<u32>();
@@ -65,7 +79,9 @@ void Module::Interface::Open(Kernel::HLERequestContext& ctx) {
     FileSys::Mode mode;
     mode.read_flag.Assign(1);
     mode.write_flag.Assign(1);
-    mode.create_flag.Assign(1);
+    // Open normally creates missing files even for a read request. Existing files
+    // can still be opened without committing anything during prediction.
+    mode.create_flag.Assign(!cecd->system.IsRunAheadSpeculating());
 
     SessionData* session_data = GetSessionData(ctx.Session());
     session_data->ncch_program_id = ncch_program_id;
@@ -82,7 +98,9 @@ void Module::Interface::Open(Kernel::HLERequestContext& ctx) {
         auto dir_result = cecd->cecd_system_save_data_archive->OpenDirectory(path);
         if (dir_result.Failed()) {
             if (open_mode.create) {
-                cecd->cecd_system_save_data_archive->CreateDirectory(path);
+                if (!DeferSystemSaveWrite(cecd->system)) {
+                    cecd->cecd_system_save_data_archive->CreateDirectory(path);
+                }
                 rb.Push(ResultSuccess);
             } else {
                 LOG_DEBUG(Service_CECD, "Failed to open directory: {}", path.AsString());
@@ -109,17 +127,21 @@ void Module::Interface::Open(Kernel::HLERequestContext& ctx) {
     default: { // If not directory, then it is a file
         auto file_result = cecd->cecd_system_save_data_archive->OpenFile(path, mode);
         if (file_result.Failed()) {
+            if (!mode.create_flag) {
+                cecd->system.NoteRunAheadSpeculationAbort();
+            }
             LOG_DEBUG(Service_CECD, "Failed to open file: {}", path.AsString());
             rb.Push(Result(ErrorDescription::NoData, ErrorModule::CEC, ErrorSummary::NotFound,
                            ErrorLevel::Status));
             rb.Push<u32>(0); // No file size
-        } else {
-            session_data->file = std::move(file_result).Unwrap();
-            rb.Push(ResultSuccess);
-            rb.Push<u32>(static_cast<u32>(session_data->file->GetSize())); // Return file size
+            break;
         }
 
-        if (path_type == CecDataPathType::MboxProgramId) {
+        session_data->file = std::move(file_result).Unwrap();
+        rb.Push(ResultSuccess);
+        rb.Push<u32>(static_cast<u32>(session_data->file->GetSize())); // Return file size
+
+        if (path_type == CecDataPathType::MboxProgramId && !DeferSystemSaveWrite(cecd->system)) {
             std::vector<u8> program_id(8);
             u64_le le_program_id = cecd->system.Kernel().GetCurrentProcess()->codeset->program_id;
             std::memcpy(program_id.data(), &le_program_id, sizeof(u64));
@@ -346,6 +368,9 @@ void Module::Interface::Write(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const u32 read_buffer_size = rp.Pop<u32>();
     auto& read_buffer = rp.PopMappedBuffer();
+    if (DeferWrite(cecd->system, rp, read_buffer)) {
+        return;
+    }
 
     SessionData* session_data = GetSessionData(ctx.Session());
     LOG_DEBUG(Service_CECD,
@@ -398,6 +423,9 @@ void Module::Interface::WriteMessage(Kernel::HLERequestContext& ctx) {
     const u32 buffer_size = rp.Pop<u32>();
     auto& read_buffer = rp.PopMappedBuffer();
     auto& message_id_buffer = rp.PopMappedBuffer();
+    if (DeferWrite(cecd->system, rp, read_buffer, message_id_buffer)) {
+        return;
+    }
 
     FileSys::Mode mode;
     mode.write_flag.Assign(1);
@@ -469,6 +497,9 @@ void Module::Interface::WriteMessageWithHMAC(Kernel::HLERequestContext& ctx) {
     auto& read_buffer = rp.PopMappedBuffer();
     auto& hmac_key_buffer = rp.PopMappedBuffer();
     auto& message_id_buffer = rp.PopMappedBuffer();
+    if (DeferWrite(cecd->system, rp, read_buffer, hmac_key_buffer, message_id_buffer)) {
+        return;
+    }
 
     FileSys::Mode mode;
     mode.write_flag.Assign(1);
@@ -555,6 +586,9 @@ void Module::Interface::Delete(Kernel::HLERequestContext& ctx) {
     const bool is_outbox = rp.Pop<bool>();
     const u32 message_id_size = rp.Pop<u32>();
     auto& message_id_buffer = rp.PopMappedBuffer();
+    if (DeferWrite(cecd->system, rp, message_id_buffer)) {
+        return;
+    }
 
     FileSys::Path path(cecd->GetCecDataPathTypeAsString(path_type, ncch_program_id).data());
     FileSys::Mode mode;
@@ -599,7 +633,13 @@ void Module::Interface::SetData(Kernel::HLERequestContext& ctx) {
     const u32 option = rp.Pop<u32>();
     auto& read_buffer = rp.PopMappedBuffer();
 
-    if (option == 2 && buffer_size > 0) { // update obindex?
+    const bool update = option == 2 && buffer_size > 0;
+    const bool rebuild = option == 0 && buffer_size == 0;
+    if ((update || rebuild) && DeferWrite(cecd->system, rp, read_buffer)) {
+        return;
+    }
+
+    if (update) {
         FileSys::Path path(
             cecd->GetCecDataPathTypeAsString(CecDataPathType::OutboxIndex, ncch_program_id).data());
         FileSys::Mode mode;
@@ -627,7 +667,7 @@ void Module::Interface::SetData(Kernel::HLERequestContext& ctx) {
     // StreetPass box: 570 rounds, each one deeper, until the main thread's 24 KiB of stack
     // were used up and the game went down with a fatal error.)
     Result result = ResultSuccess;
-    if (option == 0 && buffer_size == 0) {
+    if (rebuild) {
         result = cecd->RebuildOutboxIndex(ncch_program_id);
     }
 
@@ -753,6 +793,9 @@ void Module::Interface::OpenAndWrite(Kernel::HLERequestContext& ctx) {
     open_mode.raw = rp.Pop<u32>();
     rp.PopPID();
     auto& read_buffer = rp.PopMappedBuffer();
+    if (DeferWrite(cecd->system, rp, read_buffer)) {
+        return;
+    }
 
     FileSys::Path path(cecd->GetCecDataPathTypeAsString(path_type, ncch_program_id).data());
     FileSys::Mode mode;
@@ -1589,6 +1632,8 @@ Module::Module(Core::System& system) : system(system) {
         mboxlist->Close();
     }
 }
+
+Module::Module(Core::System& system, Service::DeserializeTag) : system(system) {}
 
 Module::~Module() = default;
 

@@ -8,6 +8,7 @@
 
     <com.google.android.material.slider.Slider
         android:id="@+id/slider"
+        android:foreground="?attr/gpMenuHighlight"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginLeft="@dimen/spacing_large"

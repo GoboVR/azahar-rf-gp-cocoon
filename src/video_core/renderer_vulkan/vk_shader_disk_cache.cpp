@@ -68,23 +68,42 @@ static VideoCore::DiskResourceLoadCallback MakeThrottledCallback(
 void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
                            const VideoCore::DiskResourceLoadCallback& callback) {
 
-    if (!Settings::values.use_disk_shader_cache)
+    if (!parent.disk_enabled)
         return;
 
     auto new_callback = MakeThrottledCallback(callback);
 
+    const auto start = std::chrono::steady_clock::now();
     if (!stop_loading && !InitVSCache(stop_loading, new_callback)) {
         RecreateCache(vs_cache, CacheFileType::VS_CACHE);
     }
-    if (!stop_loading && !InitFSCache(stop_loading, new_callback)) {
-        RecreateCache(fs_cache, CacheFileType::FS_CACHE);
+    const auto vs_end = std::chrono::steady_clock::now();
+    bool fs_layout_changed = false;
+    bool fs_complete = false;
+    if (!stop_loading && !InitFSCache(stop_loading, new_callback, fs_layout_changed, fs_complete)) {
+        if (stop_loading || !RecreateCache(fs_cache, CacheFileType::FS_CACHE)) {
+            fs_layout_changed = false;
+        }
     }
+    const auto fs_end = std::chrono::steady_clock::now();
     if (!stop_loading && !InitGSCache(stop_loading, new_callback)) {
         RecreateCache(gs_cache, CacheFileType::GS_CACHE);
     }
-    if (!stop_loading && !InitPLCache(stop_loading, new_callback)) {
+    const auto gs_end = std::chrono::steady_clock::now();
+    if (!stop_loading && !InitPLCache(stop_loading, new_callback, fs_layout_changed, fs_complete) &&
+        !stop_loading) {
         RecreateCache(pl_cache, CacheFileType::PL_CACHE);
     }
+    const auto ms = [](auto elapsed) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    };
+    LOG_INFO(Render_Vulkan,
+             "[GP-Cache] init_ms vs={} fs={} gs={} pl={} fs_layout_reset={} "
+             "fs_entries={} pipelines={} queued={} cancelled={}",
+             ms(vs_end - start), ms(fs_end - vs_end), ms(gs_end - fs_end),
+             ms(std::chrono::steady_clock::now() - gs_end), fs_layout_changed,
+             fragment_shaders.size(), graphics_pipelines.size(), loaded_cached_pipelines.size(),
+             stop_loading.load());
 }
 
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(
@@ -1696,7 +1715,8 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
 }
 
 bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
-                                  const VideoCore::DiskResourceLoadCallback& callback) {
+                                  const VideoCore::DiskResourceLoadCallback& callback,
+                                  bool& layout_changed, bool& complete) {
     std::vector<std::pair<u64, size_t>> pending_configs;
     std::unique_ptr<CacheFile> regenerate_file;
 
@@ -1735,6 +1755,7 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
     }
 
     if (file_info->config_struct_hash != FSConfig::StructHash()) {
+        layout_changed = true;
         LOG_ERROR(Render_Vulkan, "Cache was created for a different FSConfig, resetting...");
         cleanup_on_error();
         return false;
@@ -1921,7 +1942,14 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
     }
 
     // Switch to append mode to receive new entries.
-    return fs_cache.SwitchMode(CacheFile::CacheOpMode::APPEND);
+    if (!fs_cache.SwitchMode(CacheFile::CacheOpMode::APPEND)) {
+        return false;
+    }
+    // A failed compile or incomplete regeneration must not invalidate dependent pipelines.
+    complete = !pending_configs.empty() && std::all_of(
+        pending_configs.begin(), pending_configs.end(),
+        [&](const auto& config) { return fragment_shaders.contains(config.first); });
+    return true;
 }
 
 bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
@@ -2165,7 +2193,8 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
 }
 
 bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
-                                  const VideoCore::DiskResourceLoadCallback& callback) {
+                                  const VideoCore::DiskResourceLoadCallback& callback,
+                                  bool fs_layout_changed, bool fs_complete) {
 
     auto cleanup_on_error = [&]() {
         // Those read so far may be on the workers' lists already
@@ -2180,6 +2209,9 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
     recent_pipelines.fill(nullptr);
     LOG_INFO(Render_Vulkan, "Loading PL disk shader cache for title {:016X}", title_id);
 
+    if (!RecoverCache(GetPLFile(title_id, true), GetPLFile(title_id, false))) {
+        return true;
+    }
     pl_cache.SetFilePath(GetPLFile(title_id, false));
 
     if (!pl_cache.SwitchMode(CacheFile::CacheOpMode::READ)) {
@@ -2209,6 +2241,21 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
         return false;
     }
 
+    // Every stored pipeline needs a fragment shader ID. Following an incompatible
+    // FS layout reset none can resolve. Do not carry an orphan list into every boot.
+    // A missing file, I/O failure or source/profile regeneration is not a layout reset.
+    if (fs_layout_changed && fragment_shaders.empty() && tot_entries > 1) {
+        LOG_INFO(Render_Vulkan, "[GP-Cache] rebuilding {} PL entries after FS layout reset",
+                 tot_entries - 1);
+        cleanup_on_error();
+        return false;
+    }
+
+    // A prior build may already have replaced the FS file while retaining an older PL
+    // list. Only consider compaction after a complete FS load and a source change.
+    const bool check_orphans =
+        fs_complete && file_info->source_hash != GetSourceFileCacheVersionHash();
+    u32 orphans = 0;
     size_t current_callback_index = 0;
     size_t tot_callback_index = tot_entries - 1;
 
@@ -2256,6 +2303,12 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
                          tot_callback_index, "Pipeline");
             }
 
+            if (check_orphans &&
+                !fragment_shaders.contains(entry->pl_info.shader_ids[ProgramType::FS])) {
+                ++orphans;
+                ++without_fragment_shader;
+                continue;
+            }
             known_graphic_pipelines.emplace(curr.Id());
             auto pl_hash_opt = entry->pl_info.OptimizedHash(parent.instance);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -2378,7 +2431,51 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
                       by_blend.size());
 
     // Switch to append mode to receive new entries.
+    if (orphans && !CompactPLCache(stop_loading, tot_entries, orphans)) {
+        // Do not let Init recreate the original after a cancelled or failed replacement.
+        return true;
+    }
     return pl_cache.SwitchMode(CacheFile::CacheOpMode::APPEND);
+}
+
+bool ShaderDiskCache::CompactPLCache(const std::atomic_bool& stop_loading, u32 total, u32 missing) {
+    // Re-read only a proven stale list, streaming into a separate file. Retain every
+    // transferable variant, even those sharing a device-specific optimized hash.
+    if (stop_loading) {
+        return false;
+    }
+    const auto temp = GetPLFile(title_id, true);
+    auto replacement = std::make_unique<CacheFile>(temp);
+    if (!RecreateCache(*replacement, CacheFileType::PL_CACHE)) {
+        return false;
+    }
+    auto curr = pl_cache.ReadFirst();
+    u32 kept = 0;
+    u32 i = 1;
+    for (; i < total && !stop_loading; ++i) {
+        curr = pl_cache.ReadNext(curr);
+        if (!curr.Valid() || curr.Type() != CacheEntryType::PL_CONFIG) {
+            break;
+        }
+        const auto* entry = curr.Payload<PLConfigEntry>();
+        if (!entry || entry->version != PLConfigEntry::EXPECTED_VERSION) {
+            break;
+        }
+        if (fragment_shaders.contains(entry->pl_info.shader_ids[ProgramType::FS])) {
+            AppendPLConfig(*replacement, *entry, curr.Id());
+            ++kept;
+        }
+    }
+    if (stop_loading || i != total || kept + missing != total - 1 || !curr.Valid() ||
+        !pl_cache.CheckEnd(curr.Position(), curr.Header().entry_size)) {
+        replacement->SwitchMode(CacheFile::CacheOpMode::DELETE);
+        return false;
+    }
+    if (!ReplaceCache(pl_cache, replacement, temp, GetPLFile(title_id, false))) {
+        return false;
+    }
+    LOG_INFO(Render_Vulkan, "[GP-Cache] compacted PL list kept={} missing_fs={}", kept, missing);
+    return true;
 }
 
 void ShaderDiskCache::AppendVSConfigProgram(CacheFile& file,

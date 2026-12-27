@@ -23,8 +23,17 @@
 
 | 可选字段 | 允许的原因 | 示例（虚构） |
 | --- | --- | --- |
-| `guestFault` | `core`，未映射访问与核心异常方向一致 | `Read32 @ 0x00000004 PC 0x00123456` |
-| `gpuFault` | `driver`、`vk_lost`、`vk_capacity`，操作阶段在允许列表内 | `present_pipeline vk=-13`、`cursor_pipeline null_handle`、`shader_module missing_shader` |
+| `guestFault` | `core`，优先读取同一异常记录中的访问，旧归档按方向匹配 | `Read32 @ 0x00000004 PC 0x00123456` |
+| `gpuFault` | 与原生故障类型对应，也保留 `native`、`unknown`、`restore` 会话中明确记录的 GPU 故障 | `timeline_wait vk=-4`、`stream_map oversized`、`surface_format no_format` |
+| `displayFallback` | 图形故障或 `native`、`unknown`、`restore` 的已核实日志片段内首次识别的回退，0 上屏左眼、1 上屏右眼、2 下屏，仅作上下文 | `0 address`、`2 stride`、`1 surface` |
+| `restoreFault` | `restore`，阶段（保留旧 init，新增 init_memory、init_kernel、init_cpu、init_audio、init_services、init_gpu、init_finish）、异常类别、存档头修订号对比 | `services archive different` |
+| `guestSystem` | CFG 最近可用的模拟机型、选择模式、区域和语言 | `New3DS auto JPN ja` |
+| `updatedInstall` | Android 最近更新时间是否晚于首次安装时间 | `true` |
+| `nativeStatus` | `native`，系统返回的状态码 1 至 31 | `11` |
+| `guestException` | `core` 或 `native`，已识别的核心异常类型 | `Break` |
+| `lastGuestAccess` | `native` 或 `core` 的 `Break`，末次可识别的模拟访存，仅作上下文 | `Read32 @ 0x00000004 PC 0x00123456` |
+
+修订号相同不能保证 APK 或序列化布局相同。安装后更新过也不能证明问题由更新触发。CFG 在启动、自动区域解析和成功恢复后取样，记录模拟系统配置，个别游戏对特定服务请求的区域覆盖可能不同。配置尚未解析时使用 `unknown`，缺少 CFG 时省略。非 Vulkan 系统错误仅记录阶段和类别，不按 Vulkan 返回码解释。
 
 `config` 最多包含 22 个白名单设置。`launchMs` 记录最多 7 个启动里程碑到达时相对启动的毫秒数。`lastLoadMs` 保存最近一条完整的读档分段耗时，可能对应上一次成功读档。启动信息从已核对的日志开头提取，日志尾部轮换后仍可保留。
 

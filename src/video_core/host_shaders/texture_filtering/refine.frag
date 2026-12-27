@@ -67,7 +67,9 @@ float luminance(vec4 c) {
 float gradient(vec3 a, vec3 b, vec3 c) {
     vec3 weights = vec3(1.0, 2.0, 1.0);
     float dx = dot(vec3(a.z - a.x, b.z - b.x, c.z - c.x), weights);
-    return 1.0 - length(vec2(dx, dot(c - a, weights)));
+    // All remaining comparisons only use gradient ordering.
+    float dy = dot(c - a, weights);
+    return -(dx * dx + dy * dy);
 }
 #else
 #define GetRGBAL(x_offset, y_offset)                                                               \
@@ -98,7 +100,8 @@ vec4 Compute() {
     vec3 row1 = vec3(luminance(c01), luminance(c11), luminance(c21));
     vec3 row2 = vec3(luminance(c02), luminance(c12), luminance(c22));
     RGBAL cc = RGBAL(c11, gradient(row0, row1, row2));
-    if (cc.l > LINE_DETECT_THRESHOLD) {
+    const float edge = 1.0 - LINE_DETECT_THRESHOLD;
+    if (cc.l > -edge * edge) {
         return cc.c;
     }
     vec3 above = vec3(lum(-1, -2), lum(0, -2), lum(1, -2));

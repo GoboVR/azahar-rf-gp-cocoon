@@ -336,6 +336,7 @@
 
     <string-array name="screenUpscalingNames">
         <item>@string/screen_upscaling_filter</item>
+        <item>@string/gp_smooth_pixels</item>
         <item>@string/screen_upscaling_light</item>
         <item>@string/screen_upscaling_cubic</item>
         <item>@string/screen_upscaling_sgsr1</item>
@@ -344,11 +345,28 @@
 
     <integer-array name="screenUpscalingValues">
         <item>0</item>
+        <item>5</item>
         <item>3</item>
         <item>4</item>
         <item>1</item>
         <item>2</item>
     </integer-array>
+
+    <!-- Order matches PresentScalePolicy::Filter, independent of the stored setting values. -->
+    <string-array name="gp_active_filters">
+        <item>@string/gp_not_displayed</item>
+        <item>@string/gp_nearest</item>
+        <item>@string/gp_linear</item>
+        <item>@string/screen_upscaling_sgsr1</item>
+        <item>@string/screen_upscaling_sgsr1_edge</item>
+        <item>@string/screen_upscaling_light</item>
+        <item>@string/screen_upscaling_cubic</item>
+        <item>@string/screen_supersampling</item>
+        <item>@string/gp_post_filter</item>
+        <item>@string/gp_stereo_filter</item>
+        <item>@string/gp_mixed_filter</item>
+        <item>@string/gp_smooth_pixels</item>
+    </string-array>
 
     <string-array name="standInShadersNames">
         <item>@string/off</item>
@@ -361,14 +379,74 @@
         <item>2</item>
     </integer-array>
 
+    <string-array name="latencyModeNames">
+        <item>@string/latency_mode_standard</item>
+        <item>@string/latency_mode_low_latency</item>
+        <item>@string/latency_mode_direct_front_buffer</item>
+    </string-array>
+    <string-array name="latencyModeShortNames">
+        <item>@string/latency_mode_standard</item>
+        <item>@string/latency_mode_low_short</item>
+        <item>@string/latency_mode_ultra_short</item>
+    </string-array>
+    <integer-array name="latencyModeValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+
+    <string-array name="runAheadFramesNames">
+        <item>@string/run_ahead_frames_off</item>
+        <item>@string/run_ahead_frames_1</item>
+        <item>@string/run_ahead_frames_2</item>
+    </string-array>
+    <integer-array name="runAheadFramesValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+
     <string-array name="textureSamplingNames">
         <item>@string/gp_sampling_game_default</item>
         <item>@string/nearest_neighbor</item>
         <item>@string/linear</item>
         <item>@string/gp_sampling_smart</item>
         <item>@string/gp_sampling_sharp</item>
+        <item>@string/gp_enhanced</item>
     </string-array>
     <integer-array name="textureSamplingValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+    </integer-array>
+
+    <string-array name="gp_base_sampling_names">
+        <item>@string/gp_base_game</item>
+        <item>@string/linear</item>
+        <item>@string/gp_sampling_smart</item>
+        <item>@string/gp_sampling_sharp</item>
+    </string-array>
+    <integer-array name="gp_base_sampling_values">
+        <item>0</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+    </integer-array>
+    <integer-array name="gp_font_values">
+        <item>0</item>
+        <item>1</item>
+        <item>3</item>
+    </integer-array>
+    <integer-array name="gp_ai_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </integer-array>
+    <integer-array name="gp_sprite_values">
         <item>0</item>
         <item>1</item>
         <item>2</item>

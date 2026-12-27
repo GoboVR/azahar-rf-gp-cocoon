@@ -60,6 +60,7 @@ public:
     }
     Vote OnDraw(DrawFacts& facts) override;
     Vote OnFill(const FillFacts& facts) override;
+    void OnOtherWork(PAddr start, PAddr end) override;
     Vote OnTransfer(const TransferFacts& facts) override;
     void OnFrameEnd(const FrameFacts& facts) override;
     void Reset() override {
@@ -158,9 +159,7 @@ private:
     /// Colour buffers written without prior initialization in the first run (feedback risk)
     std::vector<Memory> uninitialized_written;
     bool uninitialized_blended{};
-    std::vector<PAddr> sampled;
-    /// Bits for the addresses in `sampled`, to find most draws' textures without searching it
-    std::array<u64, 16> sampled_bits{};
+    SampledTextures sampled;
     /// The targets of the draw noted last
     std::array<u32, 4> last_targets{};
     bool first_draw_recorded{};

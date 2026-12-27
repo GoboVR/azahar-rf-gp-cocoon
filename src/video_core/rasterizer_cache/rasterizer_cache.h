@@ -128,7 +128,10 @@ void RasterizerCache<T>::TickFrame() {
     late_frame++;
     scale_policy.TickFrame(screen_buffers, resolution_scale_factor, bottom_scale_factor);
     ServeLateReadbacks();
-    custom_tex_manager.TickFrame();
+    if (pending_uploads.Size()) {
+        pending_uploads.TickFrame(
+            [this](const CustomUpload& job) { return ApplyCustomUpload(job, true); });
+    }
     RunGarbageCollector();
     if (late_frame % 300 == 0) {
         LOG_INFO(HW_GPU,
@@ -141,38 +144,32 @@ void RasterizerCache<T>::TickFrame() {
     }
 
     const auto new_filter = Settings::values.texture_filter.GetValue();
-    if (filter != new_filter) [[unlikely]] {
-        filter = new_filter;
-        UnregisterAll();
-    }
-
+    const bool custom = Settings::values.custom_textures.GetValue();
     const Common::ResolutionScale scale_factor = renderer.GetResolutionScaleFactor();
     const Common::ResolutionScale bottom_factor = renderer.GetBottomResolutionScaleFactor();
     const u32 samples = renderer.GetSampleCount();
-    const bool resolution_scale_changed =
-        resolution_scale_factor != scale_factor || bottom_scale_factor != bottom_factor;
-    const bool sample_count_changed = sample_count != samples;
-    const bool use_custom_texture_changed =
-        Settings::values.custom_textures.GetValue() != use_custom_textures;
-
-    if (resolution_scale_changed || use_custom_texture_changed || sample_count_changed) {
+    const ScalePolicy::SettingsChange change{
+        .scale = resolution_scale_factor != scale_factor || bottom_scale_factor != bottom_factor,
+        .filter = filter != new_filter,
+        .samples = sample_count != samples,
+        .textures = custom != use_custom_textures,
+        .custom_or_filtered = custom || new_filter != Settings::TextureFilter::NoFilter,
+    };
+    const auto drop = change.Required();
+    if (drop != ScalePolicy::Invalidation::None) [[unlikely]] {
         LOG_INFO(HW_GPU,
-                 "Surfaces dropped for changed settings: resolution scale {}, texture pack {} "
-                 "(now {}), samples {}",
-                 resolution_scale_changed, use_custom_texture_changed,
-                 Settings::values.custom_textures.GetValue() ? "on" : "off", sample_count_changed);
+                 "Surfaces dropped for changed settings: resolution scale {}, filter {}, "
+                 "texture pack {} (now {}), samples {}",
+                 change.scale, change.filter, change.textures, custom ? "on" : "off", change.samples);
+        filter = new_filter;
         resolution_scale_factor = scale_factor;
         bottom_scale_factor = bottom_factor;
-        sample_count = renderer.GetSampleCount();
-        use_custom_textures = Settings::values.custom_textures.GetValue();
-        if (use_custom_textures) {
+        sample_count = samples;
+        use_custom_textures = custom;
+        if (custom && (change.scale || change.samples || change.textures)) {
             custom_tex_manager.FindCustomTextures();
         }
-        // Raw, unfiltered texture uploads have no dependency on the display
-        // scale. Render targets and mixed changes still require invalidation.
-        UnregisterAll(resolution_scale_changed && !sample_count_changed &&
-                      !use_custom_texture_changed && !use_custom_textures &&
-                      filter == Settings::TextureFilter::NoFilter);
+        UnregisterAll(drop == ScalePolicy::Invalidation::KeepNative);
     }
 }
 
@@ -371,16 +368,69 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     src_params.size = ((src_params.height - 1) * src_params.stride) + src_params.width;
     src_params.end = src_params.addr + src_params.size;
 
-    const auto [src_surface_id, src_subrect] = GetTexCopySurface(src_params);
+    std::optional<SurfaceParams::SplitTiledTexCopy> split_copy;
+    auto [src_surface_id, src_subrect] = GetTexCopySurface(src_params);
+    if (!src_surface_id && input_gap == 0 && output_gap == 0) {
+        const SurfaceInterval copy_interval{src_params.addr, src_params.end};
+        auto match_scale = Common::ResolutionScale::FromSteps(0);
+        u8 match_sample_count = 0;
+        bool match_valid = false;
+        SurfaceInterval match_interval{};
+        ForEachSurfaceInRegion(src_params.addr, src_params.size,
+                               [&](SurfaceId surface_id, Surface& surface) {
+                                   const auto candidate =
+                                       surface.TrySplitTiledTexCopy(src_params.addr, copy_size);
+                                   if (!candidate) {
+                                       return;
+                                   }
+                                   const bool is_valid = surface.IsRegionValid(copy_interval);
+                                   const SurfaceInterval interval = surface.GetInterval();
+                                   auto update = [&] {
+                                       src_surface_id = surface_id;
+                                       split_copy = candidate;
+                                       match_scale = surface.res_scale;
+                                       match_sample_count = surface.sample_count;
+                                       match_valid = is_valid;
+                                       match_interval = interval;
+                                   };
+                                   if (!src_surface_id || surface.res_scale > match_scale) {
+                                       update();
+                                       return;
+                                   }
+                                   if (surface.res_scale < match_scale) {
+                                       return;
+                                   }
+                                   if (surface.sample_count > match_sample_count) {
+                                       update();
+                                       return;
+                                   }
+                                   if (surface.sample_count < match_sample_count) {
+                                       return;
+                                   }
+                                   if (is_valid && !match_valid) {
+                                       update();
+                                       return;
+                                   }
+                                   if (is_valid != match_valid) {
+                                       return;
+                                   }
+                                   if (boost::icl::length(interval) >
+                                       boost::icl::length(match_interval)) {
+                                       update();
+                                   }
+                               });
+        if (src_surface_id) {
+            ValidateSurface(src_surface_id, src_params.addr, src_params.size);
+        }
+    }
     if (!src_surface_id) {
         return false;
     }
 
     const SurfaceParams src_info = slot_surfaces[src_surface_id];
-    const Common::Rectangle<u32> src_rect = src_info.Scaling().Rect(src_subrect);
     NoteFullSizeUse(src_info);
-    const u32 copy_width = src_subrect.GetWidth();
-    const u32 copy_height = src_subrect.GetHeight();
+    const u32 copy_width = split_copy ? split_copy->copy_width : src_subrect.GetWidth();
+    const u32 copy_height = split_copy ? split_copy->copy_height : src_subrect.GetHeight();
     if (output_gap != 0 &&
         (output_width != src_info.BytesInPixels(copy_width) * (src_info.is_tiled ? 8 : 1) ||
          output_gap % src_info.BytesInPixels(src_info.is_tiled ? 64 : 1) != 0)) {
@@ -393,7 +443,20 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     dst_params.stride =
         dst_params.width + src_info.PixelsInBytes(src_info.is_tiled ? output_gap / 8 : output_gap);
     dst_params.height = copy_height;
-    dst_params.res_scale = src_info.res_scale;
+    if (split_copy) {
+        dst_params.levels = 1;
+    }
+    const bool stepped_downscale = texel_stepped_policy.ShouldDownscaleTextureCopy({
+        .dst_addr = dst_params.addr,
+        .dst_width = dst_params.width,
+        .dst_height = dst_params.height,
+        .src_is_native = src_info.res_scale.IsNative(),
+        .dst_is_tiled = dst_params.is_tiled,
+        .dst_levels = dst_params.levels,
+        .output_gap = output_gap,
+        .frame = late_frame,
+    });
+    dst_params.res_scale = stepped_downscale ? Common::ResolutionScale{} : src_info.res_scale;
     dst_params.UpdateParams();
 
     // A game copies its finished picture of 240x400 into a texture of 256x512 and draws it
@@ -405,7 +468,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     // with the most rows its buffer was sampled with of late, at the scale of what is copied,
     // and the texture is that surface.
     SurfaceId tall_id{};
-    if (dst_params.is_tiled && dst_params.levels == 1) {
+    if (!stepped_downscale && dst_params.is_tiled && dst_params.levels == 1) {
         SurfaceParams whole = dst_params;
         whole.width = whole.stride;
         whole.UpdateParams();
@@ -432,7 +495,8 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     const int screen = ScreenOfBuffer(dst_params.GetInterval());
     NoteCopiedOut(SurfaceInterval{src_params.addr, src_params.end}, screen);
     const ScaleMatch dst_match =
-        screen == 1 && ScreensDiffer() ? ScaleMatch::Exact : ScaleMatch::Upscale;
+        (stepped_downscale || (screen == 1 && ScreensDiffer())) ? ScaleMatch::Exact
+                                                                : ScaleMatch::Upscale;
     auto [dst_surface_id, dst_rect] =
         tall_id ? std::make_pair(tall_id, slot_surfaces[tall_id].GetScaledSubRect(dst_params))
                 : GetSurfaceSubRect(dst_params, dst_match, false);
@@ -499,45 +563,89 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
         return false;
     }
 
-    // Both rectangles describe the same guest pixels. A cached destination can have
-    // a different host scale on either axis. A raw copy would write the wrong extent.
-    if (!src_rect.GetWidth() || !src_rect.GetHeight() || !dst_rect.GetWidth() ||
-        !dst_rect.GetHeight()) {
-        return false;
-    }
-    if (!HasSameSize(src_rect, dst_rect)) {
-        if (src_surface_id == dst_surface_id) {
+    const u32 src_level = split_copy ? split_copy->level : src_surface.LevelOf(src_params.addr);
+    const u32 dst_level = dst_surface.LevelOf(dst_params.addr);
+    const auto emit_rect = [&](const Common::Rectangle<u32>& src_r,
+                               const Common::Rectangle<u32>& dst_r, u32 detail_w,
+                               u32 detail_h) -> bool {
+        if (!src_r.GetWidth() || !src_r.GetHeight() || !dst_r.GetWidth() || !dst_r.GetHeight()) {
             return false;
         }
-        if (src_surface.Scaling() != dst_surface.Scaling() &&
-            (src_surface.type != SurfaceType::Color || dst_surface.type != SurfaceType::Color ||
-             src_surface.pixel_format != dst_surface.pixel_format || src_surface.IsCustom() ||
-             dst_surface.IsCustom() || src_surface.sample_count != 1 ||
-             dst_surface.sample_count != 1 ||
-             (src_params.addr < dst_params.end && dst_params.addr < src_params.end))) {
-            CITRA_FRAME_DUMP("  texcopy: software fallback for {}x{} to {}x{}",
-                             src_rect.GetWidth(), src_rect.GetHeight(), dst_rect.GetWidth(),
-                             dst_rect.GetHeight());
-            return false;
+        if (stepped_downscale && dst_surface.res_scale.IsNative() &&
+            !src_surface.res_scale.IsNative()) {
+            const TextureBlit texture_blit = {
+                .src_level = src_level,
+                .dst_level = dst_level,
+                .src_rect = src_r,
+                .dst_rect = dst_r,
+                .averages = true,
+                .detail_width = detail_w,
+                .detail_height = detail_h,
+            };
+            return runtime.BlitTextures(src_surface, dst_surface, texture_blit);
         }
-        const TextureBlit texture_blit = {
-            .src_level = src_surface.LevelOf(src_params.addr),
-            .dst_level = dst_surface.LevelOf(dst_params.addr),
-            .src_rect = src_rect,
-            .dst_rect = dst_rect,
+        if (!HasSameSize(src_r, dst_r)) {
+            if (src_surface_id == dst_surface_id) {
+                return false;
+            }
+            if (src_surface.Scaling() != dst_surface.Scaling() &&
+                (src_surface.type != SurfaceType::Color || dst_surface.type != SurfaceType::Color ||
+                 src_surface.pixel_format != dst_surface.pixel_format || src_surface.IsCustom() ||
+                 dst_surface.IsCustom() || src_surface.sample_count != 1 ||
+                 dst_surface.sample_count != 1 ||
+                 (src_params.addr < dst_params.end && dst_params.addr < src_params.end))) {
+                CITRA_FRAME_DUMP("  texcopy: software fallback for {}x{} to {}x{}",
+                                 src_r.GetWidth(), src_r.GetHeight(), dst_r.GetWidth(),
+                                 dst_r.GetHeight());
+                return false;
+            }
+            const TextureBlit texture_blit = {
+                .src_level = src_level,
+                .dst_level = dst_level,
+                .src_rect = src_r,
+                .dst_rect = dst_r,
+            };
+            return runtime.BlitTextures(src_surface, dst_surface, texture_blit);
+        }
+        const TextureCopy texture_copy = {
+            .src_level = src_level,
+            .dst_level = dst_level,
+            .src_offset = {src_r.left, src_r.bottom},
+            .dst_offset = {dst_r.left, dst_r.bottom},
+            .extent = {src_r.GetWidth(), src_r.GetHeight()},
         };
-        if (!runtime.BlitTextures(src_surface, dst_surface, texture_blit)) {
+        return runtime.CopyTextures(src_surface, dst_surface, texture_copy);
+    };
+
+    if (split_copy) {
+        const Common::Rectangle<u32> dst_unscaled = dst_surface.GetSubRect(dst_params);
+        const u32 left_w = split_copy->dst_left_width;
+        const u32 right_w = split_copy->copy_width - left_w;
+        const Common::Rectangle<u32> src_left =
+            src_surface.Scaling().Rect(split_copy->src_left_strip);
+        const Common::Rectangle<u32> src_right =
+            src_surface.Scaling().Rect(split_copy->src_right_strip);
+        const Common::Rectangle<u32> dst_left = dst_surface.Scaling().Rect(
+            {dst_unscaled.left, dst_unscaled.top, dst_unscaled.left + left_w, dst_unscaled.bottom});
+        const Common::Rectangle<u32> dst_right = dst_surface.Scaling().Rect(
+            {dst_unscaled.left + left_w, dst_unscaled.top, dst_unscaled.right,
+             dst_unscaled.bottom});
+        const bool downscale_blit = stepped_downscale && dst_surface.res_scale.IsNative() &&
+                                    !src_surface.res_scale.IsNative();
+        const bool same_scale = src_surface.Scaling() == dst_surface.Scaling();
+        const bool ok_left = downscale_blit || same_scale || HasSameSize(src_left, dst_left);
+        const bool ok_right = downscale_blit || same_scale || HasSameSize(src_right, dst_right);
+        if (!ok_left || !ok_right ||
+            (!downscale_blit && src_surface.sample_count != dst_surface.sample_count)) {
+            return false;
+        }
+        if (!emit_rect(src_left, dst_left, left_w, split_copy->copy_height) ||
+            !emit_rect(src_right, dst_right, right_w, split_copy->copy_height)) {
             return false;
         }
     } else {
-        const TextureCopy texture_copy = {
-            .src_level = src_surface.LevelOf(src_params.addr),
-            .dst_level = dst_surface.LevelOf(dst_params.addr),
-            .src_offset = {src_rect.left, src_rect.bottom},
-            .dst_offset = {dst_rect.left, dst_rect.bottom},
-            .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
-        };
-        if (!runtime.CopyTextures(src_surface, dst_surface, texture_copy)) {
+        const Common::Rectangle<u32> src_rect = src_info.Scaling().Rect(src_subrect);
+        if (!emit_rect(src_rect, dst_rect, dst_params.width, dst_params.height)) {
             return false;
         }
     }
@@ -557,6 +665,12 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
     const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
                            "RasterizerCache::AccelerateDisplayTransfer ({})", config.DebugName()};
 
+    // Software can address sparse Morton pixels directly. For hardware-only modes
+    // retain the complete destination tiles and blit only the requested rectangle.
+    const auto output = config.GetTransferOutput();
+    if (!output.extent || (output.partial_tiles && config.SupportsSoftwareTransfer()))
+        return false;
+
     SurfaceParams src_params;
     src_params.addr = config.GetPhysicalInputAddress();
     src_params.width = config.output_width;
@@ -570,22 +684,13 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
                               config.scaling == config.ScaleXY);
 
     SurfaceParams dst_params;
-    dst_params.addr = config.GetPhysicalOutputAddress();
-    dst_params.width = config.scaling != config.NoScale ? config.output_width.Value() / 2
-                                                        : config.output_width.Value();
-    dst_params.height = config.scaling == config.ScaleXY ? config.output_height.Value() / 2
-                                                         : config.output_height.Value();
+    dst_params.addr = output.addr;
+    dst_params.width = output.partial_tiles ? Common::AlignUp(output.width, 8) : output.width;
+    dst_params.height = output.partial_tiles ? Common::AlignUp(output.height, 8) : output.height;
     dst_params.is_tiled = config.input_linear != config.dont_swizzle;
     dst_params.pixel_format = PixelFormatFromGPUPixelFormat(config.output_format);
     dst_params.sample_count = sample_count;
     dst_params.UpdateParams();
-
-    // Using flip_vertically alongside crop_input_lines produces skewed output on hardware.
-    // We have to emulate this because some games rely on this behaviour to render correctly.
-    if (config.flip_vertically && config.crop_input_lines) {
-        dst_params.addr += (config.input_width - config.output_width) * (config.output_height - 1) *
-                           Pica::BytesPerPixel(config.output_format);
-    }
 
     auto [src_surface_id, src_rect] = GetSurfaceSubRect(src_params, ScaleMatch::Ignore, true);
     if (!src_surface_id) {
@@ -605,13 +710,20 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
     const ScaleMatch dst_match =
         screen == 1 && ScreensDiffer() ? ScaleMatch::Exact : ScaleMatch::Upscale;
 
-    const auto [dst_surface_id, dst_rect] = GetSurfaceSubRect(dst_params, dst_match, false);
+    auto [dst_surface_id, dst_rect] = GetSurfaceSubRect(dst_params, dst_match, output.partial_tiles);
     if (!dst_surface_id) {
         return false;
     }
 
     Surface& src_surface = slot_surfaces[src_surface_id];
     Surface& dst_surface = slot_surfaces[dst_surface_id];
+
+    if (output.partial_tiles) {
+        auto written = dst_params;
+        written.width = output.width;
+        written.height = output.height;
+        dst_rect = dst_surface.GetScaledSubRect(written);
+    }
 
     if (src_surface.is_tiled != dst_surface.is_tiled) {
         std::swap(src_rect.top, src_rect.bottom);
@@ -661,7 +773,9 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
         .detail_width = console_detail ? dst_params.width : 0,
         .detail_height = console_detail ? dst_params.height : 0,
     };
-    runtime.BlitTextures(src_surface, dst_surface, texture_blit);
+    if (!runtime.BlitTextures(src_surface, dst_surface, texture_blit)) {
+        return false;
+    }
 
     InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
     return true;
@@ -745,7 +859,7 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
 }
 
 template <class T>
-void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
+bool RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
                                      SurfaceInterval copy_interval) {
     MICROPROFILE_SCOPE(RasterizerCache_CopySurface);
     CITRA_TRACE_SCOPE_DETAIL("Surface::Copy");
@@ -768,7 +882,7 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
             .value = src_surface.MakeClearValue(copy_addr, dst_surface.pixel_format),
         };
         runtime.ClearTexture(dst_surface, clear);
-        return;
+        return true;
     }
 
     // Another surface takes its contents from this one. Unless that is the same guest surface
@@ -815,7 +929,7 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
             .dst_offset = {dst_rect.left, dst_rect.bottom},
             .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
         };
-        runtime.CopyTextures(src_surface, dst_surface, copy);
+        return runtime.CopyTextures(src_surface, dst_surface, copy);
     } else {
         const TextureBlit blit = {
             .src_level = src_surface.LevelOf(copy_addr),
@@ -823,7 +937,7 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
             .src_rect = src_rect,
             .dst_rect = dst_rect,
         };
-        runtime.BlitTextures(src_surface, dst_surface, blit);
+        return runtime.BlitTextures(src_surface, dst_surface, blit);
     }
 }
 
@@ -971,8 +1085,14 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
     params.levels = max_level + 1;
     params.is_tiled = true;
     params.pixel_format = PixelFormatFromTextureFormat(info.format);
-    params.res_scale = filter != Settings::TextureFilter::NoFilter ? resolution_scale_factor
-                                                                   : Common::ResolutionScale{};
+    if (filter != Settings::TextureFilter::NoFilter) {
+        params.res_scale = resolution_scale_factor;
+        if constexpr (requires { runtime.GetInstance().MaxImageDimension2D(); }) {
+            const u32 limit = runtime.GetInstance().MaxImageDimension2D();
+            params.res_scale = ScalePolicy::TextureScale(resolution_scale_factor, info.width,
+                                                        info.height, limit);
+        }
+    }
     SurfaceFlagBits initial_flags{};
     if (info.is_shadow_source) {
         initial_flags |= SurfaceFlagBits::ShadowSource;
@@ -1013,8 +1133,8 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
             .src_rect = rect,
             .dst_rect = tmp_surface.GetScaledRect(),
         };
-        runtime.BlitTextures(src_surface, tmp_surface, blit);
-        return tmp_surface_id;
+        return runtime.BlitTextures(src_surface, tmp_surface, blit) ? tmp_surface_id
+                                                                   : NULL_SURFACE_ID;
     }
     if (info.width != (min_width << max_level) || info.height != (min_height << max_level)) {
         LOG_CRITICAL(HW_GPU, "Texture size ({}x{}) does not support required mipmap level ({})",
@@ -1249,6 +1369,10 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
                                                    late_frame)) {
             color_params.res_scale = Common::ResolutionScale{};
         }
+        if (using_depth_fb) {
+            texel_stepped_policy.NoteDepthUse(color_params.addr, color_params.width,
+                                              color_params.height, late_frame);
+        }
     }
     color_params.UpdateParams();
 
@@ -1382,9 +1506,27 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
         // (Monster Hunter 4 Ultimate with the top screen at 7x and the bottom screen at 1x: the
         // bottom screen's picture made seven times as large each way for the top screen's
         // clear, 4 million pixels a frame, more than drawing the bottom screen at 7x costs.)
-        // A scale change inside the same composition does not start another screen.
-        // Keep the existing full-overwrite optimization, but preserve partial draws.
-        const bool brings_color = !(color_overwritten && ScreensDiffer());
+        bool mismatched_stride_only = false;
+        if (color_overwritten && !ScreensDiffer() && !boost::icl::is_empty(color_vp_interval)) {
+            bool saw_mismatched = false;
+            bool saw_fill_or_matching = false;
+            ForEachSurfaceInRegion(
+                boost::icl::first(color_vp_interval), boost::icl::length(color_vp_interval),
+                [&](SurfaceId sid, Surface& other) {
+                    const SurfaceInterval overlap = other.GetInterval() & color_vp_interval;
+                    if (sid == color_id || boost::icl::is_empty(overlap) ||
+                        boost::icl::contains(other.invalid_regions, overlap)) {
+                        return;
+                    }
+                    if (other.type == SurfaceType::Fill || other.stride == color_params.stride) {
+                        saw_fill_or_matching = true;
+                    } else {
+                        saw_mismatched = true;
+                    }
+                });
+            mismatched_stride_only = saw_mismatched && !saw_fill_or_matching;
+        }
+        const bool brings_color = !(color_overwritten && (ScreensDiffer() || mismatched_stride_only));
         ValidateSurface(color_id, boost::icl::first(color_vp_interval),
                         boost::icl::length(color_vp_interval), true, brings_color,
                         ScreensDiffer() && !shadow_rendering && !mixed_color);
@@ -1721,7 +1863,7 @@ SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch 
     SurfaceInterval match_interval{};
     const bool valid_first =
         match_scale_type == ScaleMatch::Ignore &&
-        (ScreensDiffer() || IsNativeScaleBlurTarget(params));
+        (ScreensDiffer() || IsNativeScaleBlurTarget(params) || IsTexelStepped(params));
 
     ForEachSurfaceInRegion(params.addr, params.size, [&](SurfaceId surface_id, Surface& surface) {
         // A surface with half the scale along an axis only stands in for a request that asks
@@ -1989,9 +2131,11 @@ bool RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
                 notify_validated(copy_interval);
                 continue;
             }
-            CopySurface(copy_surface, surface, copy_interval);
-            notify_validated(copy_interval);
-            continue;
+            if (CopySurface(copy_surface, surface, copy_interval)) {
+                notify_validated(copy_interval);
+                continue;
+            }
+            // Unsupported blit: keep the interval invalid for the fallback paths below.
         }
 
         // Try to find surface in cache with different format
@@ -2112,9 +2256,9 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
         .texture_level = surface.LevelOf(load_info.addr),
     };
 #ifdef __ANDROID__
-    if constexpr (requires { surface.NoteFontUpload(upload_data, true); }) {
-        surface.NoteFontUpload(upload_data, load_info.addr == surface.addr &&
-                                           load_info.end == surface.end);
+    if constexpr (requires { surface.NoteUiUpload(upload_data, true); }) {
+        surface.NoteUiUpload(upload_data, load_info.addr == surface.addr &&
+                                         load_info.end == surface.end);
     }
 #endif
     surface.Upload(upload, staging);
@@ -2168,91 +2312,74 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
     // Dump skips a surface that already has this flag, so set it before that upload
     surface.flags |= SurfaceFlagBits::Custom;
 
-    // Decode finishes on a later frame, so the callback checks the slot again before uploading
-    const SurfaceParams expected_surface = surface;
+    if (!custom_tex_manager.Decode(material, pending_uploads, surface_id.index, level, interval))
+        return false;
 
-    const auto upload = [this, level, surface_id, material, expected_surface, load_info,
-                         hash]() -> bool {
-        if (!slot_surfaces.contains(surface_id)) {
+    CustomUpload job{surface_id.index};
+    job.levels[level] = {material, interval};
+    return ApplyCustomUpload(job, false);
+}
+
+template <class T>
+bool RasterizerCache<T>::ApplyCustomUpload(const CustomUpload& job, bool deferred) {
+    // UnregisterSurface cancels the job before a slot can be reused. Revalidate every
+    // guest range before swapping the image as its bytes can change within a live slot.
+    const SurfaceId surface_id{job.slot};
+    Surface& target = slot_surfaces[surface_id];
+    const auto* base = job.levels[0].material ? job.levels[0].material : target.material;
+    if (!base || !runtime.SupportsCustomFormat(base->format))
+        return false;
+
+    bool missing_mip = false;
+    for (u32 level = 0; level < target.levels; ++level) {
+        const auto& [material, interval] = job.levels[level];
+        if (!material) {
+            missing_mip = true;
+            continue;
+        }
+        if (level && (material->format != base->format ||
+                      material->width != std::max(1u, base->width >> level) ||
+                      material->height != std::max(1u, base->height >> level) ||
+                      bool(material->Map(MapType::Normal)) != bool(base->Map(MapType::Normal))))
             return false;
-        }
 
-        // A live slot may now hold another texture, or this one may have been unregistered.
-        // custom_format is left out of the compare because this upload is what sets it
-        Surface& target = slot_surfaces[surface_id];
-        const bool same_guest =
-            target.addr == expected_surface.addr && target.end == expected_surface.end &&
-            target.width == expected_surface.width && target.height == expected_surface.height &&
-            target.stride == expected_surface.stride && target.levels == expected_surface.levels &&
-            target.is_tiled == expected_surface.is_tiled &&
-            target.texture_type == expected_surface.texture_type &&
-            target.pixel_format == expected_surface.pixel_format;
-        if (False(target.flags & SurfaceFlagBits::Registered) || !same_guest ||
-            !runtime.SupportsCustomFormat(material->format)) {
+        if (!deferred)
+            continue;
+        const auto load_info = target.FromInterval(interval);
+        auto source = memory.GetPhysicalRef(load_info.addr);
+        if (!source || ComputeHash(load_info, source.GetWriteBytes(load_info.size)) != material->hash)
             return false;
-        }
+    }
 
-        // Guest pixels can change without a new surface. Drop the material when they no longer
-        // match the hash captured at queue time
-        MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
-        if (!source_ptr) {
-            return false;
-        }
-        const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
-        if (ComputeHash(load_info, upload_data) != hash) {
-            return false;
-        }
+    const bool replace = target.material != base;
+    // Partial uncompressed packs can use generated levels until explicit ones overwrite them.
+    // Compressed images cannot be filtered into, so keep the old image if the chain is incomplete.
+    const bool generate = deferred && replace && missing_mip;
+    if (generate && IsCustomFormatCompressed(base->format))
+        return false;
+    if (replace) {
+        const SurfaceBase old_surface{target};
+        const SurfaceId old_id = slot_surfaces.swap_and_insert(surface_id, runtime, old_surface, base);
+        Surface& replaced = slot_surfaces[old_id];
+        replaced.flags &= ~SurfaceFlagBits::Registered;
+        if (!replaced.IsCustom())
+            replaced.flags &= ~SurfaceFlagBits::Custom;
+        Sentence(old_id);
+        slot_surfaces[surface_id].image_generation++;
+    }
 
-        // Each mip is its own material and only the base material may allocate the image. A mip
-        // that arrives first would size that image to the mip
-        if (level != 0) {
-            if (!target.IsCustom()) {
-                return false;
-            }
-            u32 mip_width = target.material->width >> level;
-            u32 mip_height = target.material->height >> level;
-            if (mip_width == 0) {
-                mip_width = 1;
-            }
-            if (mip_height == 0) {
-                mip_height = 1;
-            }
-            if (target.material != material &&
-                (material->format != target.custom_format || material->width != mip_width ||
-                 material->height != mip_height)) {
-                return false;
-            }
-        }
-
-        // Queuing set this flag on the old surface. Set it again for a surface that was
-        // recreated with the same guest parameters before the image is replaced.
-        target.flags |= SurfaceFlagBits::Custom;
-        // A new base material replaces the image in this slot. The previous image is sentenced
-        // and the page table keeps surface_id
-        if (!target.IsCustom() || (level == 0 && target.material != material)) {
-            const SurfaceBase old_surface{target};
-            const SurfaceId old_id =
-                slot_surfaces.swap_and_insert(surface_id, runtime, old_surface, material);
-            Surface& replaced = slot_surfaces[old_id];
-            replaced.flags &= ~SurfaceFlagBits::Registered;
-            // The sentenced copy inherited the flag set above. A guest image is not custom
-            if (!replaced.IsCustom()) {
-                replaced.flags &= ~SurfaceFlagBits::Custom;
-            }
-            Sentence(old_id);
-            // What was made for the image that goes is found under the id that stays
-            slot_surfaces[surface_id].image_generation++;
-        }
-
-        // swap_and_insert can grow slot_surfaces, so the reference above may be dangling
-        Surface& custom_surface = slot_surfaces[surface_id];
-        custom_surface.UploadCustom(material, level);
-        if (custom_tex_manager.SkipMipmaps()) {
-            runtime.GenerateMipmaps(custom_surface);
-        }
-        return true;
-    };
-    return custom_tex_manager.Decode(material, std::move(upload));
+    // swap_and_insert can grow slot_surfaces and invalidate target.
+    Surface& surface = slot_surfaces[surface_id];
+    if (job.levels[0].material) {
+        surface.UploadCustom(base, 0);
+        if (generate || custom_tex_manager.SkipMipmaps())
+            runtime.GenerateMipmaps(surface);
+    }
+    for (u32 level = 1; level < surface.levels; ++level) {
+        if (const auto* mip = job.levels[level].material)
+            surface.UploadCustom(mip, level);
+    }
+    return true;
 }
 
 template <class T>
@@ -2322,6 +2449,7 @@ template <class T>
 void RasterizerCache<T>::DecodeDownload(const DownloadJob& job) {
     MemoryRef dest = memory.GetPhysicalRef(job.start);
     if (dest) {
+        memory.RecordRunAheadWritePAddr(job.start, job.end - job.start);
         const auto bytes = dest.GetWriteBytes(job.end - job.start);
         EncodeTexture(job.info, job.start, job.end, job.staging.mapped, bytes, job.convert);
     }
@@ -2357,6 +2485,7 @@ void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval i
     const u32 start_offset = flush_start - surface.addr;
     const u32 end_offset =
         std::clamp(flush_end - surface.addr, 0u, static_cast<u32>(dest_ptr.GetSize()));
+    memory.RecordRunAheadWritePAddr(flush_start, flush_end - flush_start);
     const u32 coarse_start_offset = start_offset - (start_offset % surface.fill_size);
     const u32 backup_bytes = start_offset % surface.fill_size;
 
@@ -2449,37 +2578,20 @@ bool RasterizerCache<T>::ValidateByRelayout(SurfaceId surface_id, const SurfaceI
 
 template <class T>
 void RasterizerCache<T>::NoteTexelStepped(PAddr addr, u32 width, u32 height) {
-    if (width * height > MAX_TEXEL_STEPPED_PIXELS || resolution_scale_factor.IsNative()) {
+    if (resolution_scale_factor.IsNative()) {
         return;
     }
-    const auto known = std::ranges::find_if(texel_stepped_buffers, [&](const auto& buffer) {
-        return buffer.addr == addr && buffer.width == width && buffer.height == height;
-    });
-    if (known != texel_stepped_buffers.end()) {
-        known->seen = late_frame;
-        return;
+    if (texel_stepped_policy.NoteBuffer(addr, width, height, late_frame)) {
+        LOG_INFO(HW_GPU,
+                 "A filter steps through the {}x{} picture at {:08X} by its texels: what a "
+                 "transfer that halves puts there is given the detail the console has there",
+                 width, height, addr);
     }
-    // (In place of the one not seen for the longest, once there are this many)
-    static constexpr std::size_t MAX_BUFFERS = 16;
-    const TexelSteppedBuffer buffer{addr, width, height, late_frame};
-    if (texel_stepped_buffers.size() < MAX_BUFFERS) {
-        texel_stepped_buffers.push_back(buffer);
-    } else {
-        *std::ranges::min_element(texel_stepped_buffers, {}, &TexelSteppedBuffer::seen) = buffer;
-    }
-    LOG_INFO(HW_GPU,
-             "A filter steps through the {}x{} picture at {:08X} by its texels: what a transfer "
-             "that halves puts there is given the detail the console has there",
-             width, height, addr);
 }
 
 template <class T>
 bool RasterizerCache<T>::IsTexelStepped(const SurfaceParams& params) const {
-    return std::ranges::any_of(texel_stepped_buffers, [&](const auto& buffer) {
-        return buffer.addr == params.addr && buffer.width == params.width &&
-               buffer.height == params.height &&
-               late_frame - buffer.seen <= BUFFER_MEMORY_VBLANKS;
-    });
+    return texel_stepped_policy.IsTracked(params.addr, params.width, params.height, late_frame);
 }
 
 template <class T>
@@ -2617,6 +2729,7 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
 
 template <class T>
 void RasterizerCache<T>::ClearAll(bool flush) {
+    pending_uploads.Reset();
     const auto flush_interval = PageMap::interval_type::right_open(0x0, 0xFFFFFFFF);
     // Late copies never removed dirty ownership. Return their CPU reservations
     // before the full writeback, which still reads all dirty data from the GPU.
@@ -2660,6 +2773,7 @@ void RasterizerCache<T>::ClearAll(bool flush) {
     if (!flush) {
         downscaled_target_policy.Reset();
         blur_target_policy.Reset();
+        texel_stepped_policy.Reset();
         scale_policy.Reset();
         runtime.Finish();
         RunGarbageCollector(true);
@@ -3178,6 +3292,8 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
         if (late_readback_states[i].source == surface_id)
             CancelLateReadback(i);
     }
+    if (pending_uploads.Size())
+        pending_uploads.Cancel(surface_id.index);
     surface.flags &= ~SurfaceFlagBits::Registered;
     UpdatePagesCachedCount(surface.addr, surface.size, -1);
     ForEachPage(surface.addr, surface.size, [this, surface_id](u64 page) {
@@ -3214,6 +3330,8 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
 
 template <class T>
 void RasterizerCache<T>::UnregisterAll(bool keep_native_textures) {
+    if (!keep_native_textures)
+        pending_uploads.Reset();
     FlushAll();
     renderer.NotifyScreenChanged();
     for (auto& [page, surfaces] : page_table) {
@@ -3319,10 +3437,12 @@ void RasterizerCache<T>::TrackLateGpuWrite(PAddr addr, u32 size, SurfaceId owner
         const bool clear = whole && next.type == SurfaceType::Fill;
         const bool redraw = whole && draw && next.type == SurfaceType::Color && next == layout &&
                             *draw == next.GetRect() && next.IsRegionValid(layout.GetInterval());
-        if ((clear || redraw) && memory.SuspendLateWrite(addr, size, state.ticket, clear))
+        if ((clear || redraw) && memory.SuspendLateWrite(addr, size, state.ticket, clear)) {
             state.source = owner;
-        else
+            state.download.Reset();
+        } else {
             CancelLateReadback(i);
+        }
     }
 }
 
@@ -3353,6 +3473,11 @@ void RasterizerCache<T>::ServeLateReadbacks() {
                 surface.size != state.layout.size || surface.type != SurfaceType::Color ||
                 !surface.IsRegionValid(whole)) {
                 continue;
+            }
+            if (!state.download.Begin(surface.modification_tick))
+                break;
+            if (frame_liveness) {
+                frame_liveness->NoteGuestRead(state.layout.addr, state.layout.size);
             }
             const SurfaceParams info = surface.FromInterval(whole);
             const auto staging = runtime.FindStaging(

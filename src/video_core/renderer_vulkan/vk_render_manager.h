@@ -14,6 +14,7 @@
 
 #include "common/math_util.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_depth_first_policy.h"
 #include "video_core/renderer_vulkan/vk_render_pass_policy.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
@@ -78,6 +79,10 @@ public:
     /// How long the GPU took for the passes that were finished since this was last called
     [[nodiscard]] std::vector<GpuPassMeter::Sum> TakePassTimes() {
         return pass_meter.Take();
+    }
+
+    DepthFirstPolicy& DepthTrials() {
+        return depth_trials;
     }
 
     /// Has `hook` called before a render pass is ended, while commands can still be recorded
@@ -211,6 +216,7 @@ private:
     RenderPass pass{};
     u32 num_draws{};
     GpuPassMeter pass_meter;
+    DepthFirstPolicy depth_trials;
     GpuPassMeter::Target pass_target, next_target;
     u32 pass_draws{};
     std::function<void()> before_pass_ends;

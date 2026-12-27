@@ -51,39 +51,80 @@ internal object CrashReport {
         timestamp + """HW\.Memory <Error> core/memory\.cpp:UnmappedAccess:\d{1,6}: unmapped (Read|Write)(8|16|32|64)""" +
             """(?: 0x[0-9A-F]{8,16})? @ (0x[0-9A-F]{8}) at PC (0x[0-9A-F]{8})"""
     )
-    private val exceptionSite = Regex(timestamp + """Core <Critical> core/arm/exception_handler\.cpp:LogException:\d{1,6}: *""")
+    private val exceptionSite = Regex(
+        timestamp + """Core <Critical> core/arm/exception_handler\.cpp:LogException:\d{1,6}: *""" +
+            """(?:\[GP-Access] (Read|Write)(8|16|32|64) @ (0x[0-9A-F]{8}) PC (0x[0-9A-F]{8}))?"""
+    )
+    private val displaySite = Regex(
+        timestamp + """Render\.Vulkan <Warning> video_core/renderer_vulkan/renderer_vulkan\.cpp:LoadFBToScreenInfo:\d{1,6}: """ +
+            """Display fallback screen=([012]) cause=(address|format|stride|extent|surface)"""
+    )
+    private val restoreSite = Regex(
+        timestamp + """Core <Error> core/core\.cpp:RunLoop:\d{1,6}: \[GP-Restore] """ +
+            """phase=(prefix|shutdown|init|init_memory|init_kernel|init_cpu|init_audio|init_services|init_gpu|init_finish|clear|timing|cores|services|archives|dsp|memory|kernel|gpu|movie|rebind|cache|post|trailer) """ +
+            """cause=(archive|stream|allocation|system|gpu|other) revision=(same|different)"""
+    )
     private val gpuSite = Regex(
-        timestamp + """Render\.Vulkan <Critical> common/gpu_fault\.h:Report:\d{1,6}: \[Compat1] fault=(100[123]) """ +
-            """stage=([A-Za-z ]{1,40}) result=(-?\d{1,10}) .{0,512}"""
+        timestamp + """Render\.Vulkan <Critical> common/gpu_fault\.h:Report:\d{1,6}: \[Compat1] fault=(100[1-7]) """ +
+            """stage=([A-Za-z -]{1,40}) result=(-?\d{1,10}) .{0,512}"""
     )
     private val gpuStages = setOf(
         "present pipeline", "optional pipeline", "cursor pipeline", "graphics pipeline",
-        "Compute pipeline", "Depth stencil blit pipeline", "Filter pipeline", "shader module",
-        "present", "acquire", "direct acquire", "presentation submit", "presentation image",
-        "presentation fence", "texture image", "buffer allocation", "command buffer allocation",
-        "descriptor set allocation", "command worker", "game launch or execution"
+        "Compute pipeline", "Depth stencil blit pipeline", "Filter pipeline", "shader module", "present",
+        "acquire", "direct acquire", "presentation submit", "presentation image", "presentation fence",
+        "texture image", "buffer allocation", "command buffer allocation", "descriptor set allocation",
+        "command worker", "game launch or execution", "timeline refresh", "timeline wait",
+        "timeline submit", "fence submit", "fence wait", "memory type", "stream map", "download",
+        "stream commit", "readback", "allocation", "surface format", "swapchain images", "core loop",
+        "GPU decoder", "renderer drain", "renderer idle", "display texture", "screenshot staging",
+        "urgent pipeline", "pipeline build", "pipeline optimizer", "pipeline cache worker",
+        "pipeline cache read", "driver cache writer", "fence worker", "presentation", "window drain",
+        "window idle", "Android surface recreation", "shader worker", "shader cache append",
+        "stand-in shader", "stand-in cache"
     )
-    private val gpuReasons = mapOf("vk_lost" to "1001", "vk_capacity" to "1002", "driver" to "1003")
+    private val gpuReasons = mapOf(
+        "1001" to "vk_lost", "1002" to "vk_capacity", "1003" to "driver", "1004" to "vk_init",
+        "1005" to "allocation", "1006" to "host", "1007" to "runtime"
+    )
+    private val zeroResults = mapOf(
+        "1002 memory type No compatible host-visible heap" to "no_heap",
+        "1002 stream map Oversized reservation" to "oversized",
+        "1002 download Oversized reservation" to "oversized",
+        "1002 stream commit Reservation exceeded" to "exceeded",
+        "1002 readback Unknown mapping" to "unmapped",
+        "1002 allocation No usable stream buffer" to "no_buffer",
+        "1003 surface format No usable swapchain format" to "no_format",
+        "1003 swapchain images No presentation images" to "no_images"
+    )
+
+    private val gpuContextReasons = setOf("native", "unknown", "restore")
 
     private fun gpuDetail(body: String, reason: String): String? {
         val match = gpuSite.matchEntire(body) ?: return null
         val (fault, stage, code) = match.destructured
-        if (gpuReasons[reason] != fault || stage !in gpuStages) return null
+        val kind = gpuReasons[fault] ?: return null
+        if (stage !in gpuStages || (reason != kind && reason !in gpuContextReasons)) return null
         val result = code.toIntOrNull() ?: return null
-        val expected = when (result) {
-            -4 -> "vk_lost"
-            -1, -2 -> "vk_capacity"
-            else -> "driver"
-        }
-        if (expected != reason) return null
         val detail = when {
-            result != 0 -> "vk=$result"
-            body.endsWith(" result=0 Driver returned a null pipeline") -> "null_handle"
-            body.endsWith(" result=0 Missing shader module") ||
-                body.endsWith(" result=0 Required shader unavailable") -> "missing_shader"
-            else -> return null
+            // Guard can report non-Vulkan failures. Never interpret errno as VkResult.
+            kind == "host" -> kind
+            kind == "allocation" || kind == "runtime" || kind == "vk_init" ->
+                if (result == 0) kind else return null
+            result != 0 -> {
+                val expected = when (result) {
+                    -4 -> "vk_lost"
+                    -1, -2 -> "vk_capacity"
+                    else -> "driver"
+                }
+                if (kind != expected) return null
+                "vk=$result"
+            }
+            kind == "driver" && body.endsWith(" result=0 Driver returned a null pipeline") -> "null_handle"
+            kind == "driver" && (body.endsWith(" result=0 Missing shader module") ||
+                body.endsWith(" result=0 Required shader unavailable")) -> "missing_shader"
+            else -> zeroResults["$fault $stage " + body.substringAfter(" result=0 ")] ?: return null
         }
-        return stage.lowercase().replace(' ', '_') + " " + detail
+        return stage.lowercase().replace(' ', '_').replace('-', '_') + " " + detail
     }
 
     private val eventCode = Regex("""[A-Za-z0-9_.]{1,32}\.(?:Error|Critical)\.[0-9]{1,6}""")
@@ -107,38 +148,69 @@ internal object CrashReport {
         }
     }
 
-    // A core fault needs both the access and a matching exception in this launch.
-    // Skip unrelated exceptions, stack dumps and any addresses from the host process.
-    private fun diagnostic(reason: String, tail: String): Pair<String, String>? {
-        if (reason != "core" && reason !in gpuReasons) return null
+    // Last logged access is context only. Only a matching exception establishes guestFault.
+    private fun diagnostics(reason: String, tail: String): JsonObject = buildJsonObject {
+        val guest = reason == "core" || reason == "native"
+        val gpu = reason in gpuReasons.values || reason in gpuContextReasons
+        if (!guest && !gpu) return@buildJsonObject
         var access: MatchResult? = null
         var remaining = 0
+        var exceptionSeen = false
+        var displaySeen = false
         for (line in tail.lineSequence()) {
-            if (remaining > 0) {
-                remaining--
-                if (line.startsWith("Exception Type: ")) {
-                    val (op, bits, address, pc) = (access ?: return null).destructured
-                    if (line != "Exception Type: Unmapped $op") return null
-                    return "guestFault" to "$op$bits @ $address PC $pc"
-                }
-                if (line.startsWith('[')) return null
+            if (line.length > 800) {
+                remaining = 0
                 continue
             }
-            if (line.length > 800) continue
-            if (reason == "core") {
-                if (line.contains("] HW.Memory <Error> ")) {
-                    access = memorySite.matchEntire(line)?.takeIf {
-                        (it.groupValues[1] == "Write") == line.substringBefore(" @ ").contains(" 0x")
-                    }
-                } else if (access != null && line.contains("] Core <Critical> ") &&
-                    exceptionSite.matches(line)) {
-                    remaining = 3 // optional thread and process lines, then exception type
+            if (gpu && !displaySeen && line.contains("Display fallback screen=")) {
+                displaySite.matchEntire(line)?.destructured?.let { (screen, cause) ->
+                    displaySeen = true
+                    put("displayFallback", "$screen $cause")
                 }
-            } else if (line.contains("] Render.Vulkan <Critical> ")) {
-                gpuDetail(line, reason)?.let { return "gpuFault" to it }
+            }
+            if (gpu && line.contains("] Render.Vulkan <Critical> ")) {
+                gpuDetail(line, reason)?.let { put("gpuFault", it) }
+            }
+            if (reason == "restore" && line.contains("[GP-Restore]")) {
+                val (phase, cause, revision) = restoreSite.matchEntire(line)?.destructured ?: continue
+                put("restoreFault", "$phase $cause $revision")
+            }
+            if (!guest || exceptionSeen) continue
+            if (line.startsWith('[')) remaining = 0
+            if (line.contains("] HW.Memory <Error> ")) {
+                access = memorySite.matchEntire(line)?.takeIf {
+                    (it.groupValues[1] == "Write") == line.substringBefore(" @ ").contains(" 0x")
+                }
+            } else if (line.contains("] Core <Critical> ")) {
+                val site = exceptionSite.matchEntire(line) ?: continue
+                // New reports carry the exact access in the accepted exception record.
+                // Only legacy reports need the preceding HW.Memory line.
+                if (site.groupValues[1].isNotEmpty()) access = site
+                remaining = 3 // optional thread and process lines, then exception type
+            } else if (remaining > 0) {
+                remaining--
+                if (!line.startsWith("Exception Type: ")) continue
+                val type = line.removePrefix("Exception Type: ")
+                if (type in listOf("Break", "Data Abort", "Prefetch Abort", "Undefined Instruction",
+                        "Unmapped Read", "Unmapped Write")) put("guestException", type)
+                if (reason == "core" && type == "Break" && access != null) {
+                    put("lastGuestAccess", access.summary())
+                }
+                if (reason == "core" && access != null && type == "Unmapped " + access.groupValues[1]) {
+                    put("guestFault", access.summary())
+                }
+                exceptionSeen = true
+                if (!gpu) break
             }
         }
-        return null
+        if (access != null && reason == "native") {
+            put("lastGuestAccess", access.summary())
+        }
+    }
+
+    private fun MatchResult.summary(): String {
+        val (op, bits, address, pc) = destructured
+        return "$op$bits @ $address PC $pc"
     }
 
     fun prepare(file: File, model: String, sdk: Int, ram: Long, variant: String): Draft? {
@@ -163,7 +235,11 @@ internal object CrashReport {
         }
         val details = buildJsonObject {
             if (verified && sessionTail.isNotEmpty()) {
-                diagnostic(reason, sessionTail)?.let { (name, value) -> put(name, value) }
+                diagnostics(reason, sessionTail).forEach { (name, value) -> put(name, value) }
+                field("updatedInstall")?.toBooleanStrictOrNull()?.let { put("updatedInstall", it) }
+                if (reason == "native") {
+                    field("nativeStatus")?.toIntOrNull()?.takeIf { it in 1..31 }?.let { put("nativeStatus", it) }
+                }
                 CrashContext.details(header, sessionTail).forEach { (name, value) -> put(name, value) }
             }
         }

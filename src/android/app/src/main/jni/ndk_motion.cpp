@@ -26,9 +26,8 @@ class NDKMotion final : public Input::MotionDevice {
     ALooper* looper = nullptr;
     ASensorEventQueue* event_queue;
 
-    // EnableSensors()/DisableSensors() can be invoked from the UI thread
-    // (pauseEmulation/unPauseEmulation) or from the emulation thread (the
-    // RunLoop error handling path), while Update() is invoked from inside the core.
+    // The emulation worker changes sensor registration on pause and resume.
+    // Update() can also run on the polling thread.
     // The underlying ASensorEventQueue is not safe for concurrent
     // use from multiple threads, so without this lock, concurrent access can
     // cause queue corruption and crashes.

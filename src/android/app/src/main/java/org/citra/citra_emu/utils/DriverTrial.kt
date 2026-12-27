@@ -4,6 +4,8 @@ package org.citra.citra_emu.utils
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -24,6 +26,7 @@ internal object DriverTrial {
         key: String,
         retry: Boolean,
         system: () -> Int,
+        coldStart: Boolean = false,
         candidate: (probe: Boolean) -> Int
     ): Result {
         val previous = try {
@@ -33,15 +36,15 @@ internal object DriverTrial {
         }
         when (previous) {
             "running $key" -> return Result(system(), Issue.INTERRUPTED)
-            "fails $key" -> return Result(system(), Issue.FAILED)
+            "blocked $key" -> return Result(system(), Issue.FAILED)
+            // Includes records from 1.1.2. Only a loader that returned normally gets
+            // one automatic retry, at the next process start, never in a crash loop.
+            "fails $key" -> if (!coldStart) return Result(system(), Issue.FAILED)
         }
         val probe = previous != "works $key"
         if (probe) {
             try {
-                record.outputStream().use {
-                    it.write("running $key".toByteArray())
-                    it.fd.sync()
-                }
+                publish(record, "running $key")
             } catch (_: IOException) {
                 return Result(system(), Issue.STORAGE)
             }
@@ -50,12 +53,30 @@ internal object DriverTrial {
         val works = loader == REQUESTED
         if (probe || !works) {
             try {
-                record.writeText((if (works) "works " else "fails ") + key)
+                val status = when {
+                    works -> "works"
+                    retry || previous == "fails $key" -> "blocked"
+                    else -> "fails"
+                }
+                publish(record, "$status $key")
             } catch (_: IOException) {
                 return Result(loader, Issue.STORAGE)
             }
         }
         return Result(loader, if (works) Issue.NONE else Issue.FAILED)
+    }
+
+    // Preserve the last complete record, especially "running", on a short write or exit.
+    private fun publish(record: File, value: String) {
+        val next = File(record.parentFile, record.name + ".new")
+        next.outputStream().use {
+            it.write(value.toByteArray())
+            it.fd.sync()
+        }
+        Files.move(
+            next.toPath(), record.toPath(),
+            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING
+        )
     }
 }
 

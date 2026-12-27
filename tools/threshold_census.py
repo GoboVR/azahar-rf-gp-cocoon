@@ -7,7 +7,10 @@ import re
 import sys
 
 DEFAULT_PATHS = [
+    "src/core/heuristics/auto_frame_delay_policy.h",
     "src/core/heuristics/clock_governor_policy.h",
+    "src/core/heuristics/run_ahead_policy.h",
+    "src/core/heuristics/savestate_compatibility_policy.h",
     "src/core/memory/guard_policy.h",
     "src/core/memory/gpu_guard.h",
     "src/core/memory/late_writes.h",
@@ -17,12 +20,20 @@ DEFAULT_PATHS = [
     "src/video_core/work_rules/twin_pass_rule.h",
     "src/video_core/heuristics/blur_target_policy.h",
     "src/video_core/heuristics/downscaled_target_policy.h",
+    "src/video_core/heuristics/front_buffer_pacing_policy.h",
     "src/video_core/heuristics/late_readback_policy.h",
+    "src/video_core/heuristics/low_latency_pacing_policy.h",
     "src/video_core/heuristics/pacing_policy.h",
     "src/video_core/heuristics/resolution_policy.h",
     "src/video_core/heuristics/presentation_policy.h",
     "src/video_core/heuristics/secondary_output_policy.h",
     "src/video_core/heuristics/font_atlas_policy.h",
+    "src/video_core/heuristics/sprite_content_policy.h",
+    "src/video_core/heuristics/enhancement_policy.h",
+    "src/video_core/heuristics/sprite_policy.h",
+    "src/video_core/heuristics/cnn_atlas_policy.h",
+    "src/video_core/heuristics/texture_upload_policy.h",
+    "src/video_core/heuristics/run_ahead_gpu_skip_policy.h",
     "src/video_core/heuristics/scale_policy.h",
     "src/video_core/heuristics/subpixel_cull_policy.h",
     "src/video_core/liveness/column_use.h",
@@ -32,16 +43,25 @@ DEFAULT_PATHS = [
     "src/video_core/frame_liveness.h",
     "src/video_core/frame_liveness.cpp",
     "src/video_core/pica/pica_core_internal.h",
+    "src/video_core/pica/draw_vertex_policy.h",
     "src/video_core/pica/list_repeat_policy.h",
     "src/video_core/pica/list_repeat.cpp",
+    "src/video_core/pica/texture_usage_policy.h",
+    "src/video_core/pica/viewport_cover_policy.h",
     "src/video_core/pica/wide_screen_policy.h",
     "src/video_core/pica/program_analysis.h",
     "src/video_core/pica/list_handover.h",
+    "src/video_core/renderer_vulkan/vk_cache_load_policy.h",
     "src/video_core/renderer_vulkan/vk_compiler_worker_policy.h",
+    "src/video_core/renderer_vulkan/vk_small_draw_policy.h",
     "src/video_core/renderer_vulkan/vk_depth_first_policy.h",
     "src/video_core/renderer_vulkan/vk_draw_reuse_policy.h",
+    "src/video_core/renderer_vulkan/image_pool_policy.h",
+    "src/video_core/renderer_vulkan/vk_display_policy.h",
     "src/video_core/renderer_vulkan/vk_image_reuse_policy.h",
     "src/video_core/renderer_vulkan/vk_output_policy.h",
+    "src/video_core/renderer_vulkan/vk_present_scale_policy.h",
+    "src/video_core/renderer_vulkan/vk_memory_budget_policy.h",
     "src/video_core/renderer_vulkan/vk_render_pass_policy.h",
     "src/video_core/renderer_vulkan/vk_resource_pool_policy.h",
     "src/video_core/renderer_vulkan/vk_rasterizer_stand_in.cpp",
@@ -91,7 +111,17 @@ def main() -> int:
     args = parser.parse_args()
 
     root = pathlib.Path(__file__).resolve().parent.parent
+    # Keep explicit entries for non-policy files. Discover new policy headers even
+    # when a change forgot to add one to the list.
     files = collect_files(root, DEFAULT_PATHS)
+    for tree in ("core", "video_core"):
+        for header in sorted((root / "src" / tree).rglob("*_policy.h")):
+            if header not in files:
+                files.append(header)
+    missing = [path for path in DEFAULT_PATHS if not (root / path).exists()]
+    if missing:
+        print("Missing census paths: " + ", ".join(missing), file=sys.stderr)
+        return 1
     total = 0
     commented = 0
     for f in files:

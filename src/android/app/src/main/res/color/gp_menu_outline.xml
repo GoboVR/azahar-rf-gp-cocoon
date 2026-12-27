@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Checked values keep their tint. Only the active window owns the cursor. -->
+    <item android:state_enabled="false" android:color="@android:color/transparent" />
+    <item android:state_window_focused="false" android:color="@android:color/transparent" />
+    <item android:state_pressed="true" android:color="?attr/colorPrimary" />
+    <item android:state_focused="true" android:color="?attr/colorPrimary" />
+    <item android:state_selected="true" android:color="?attr/colorPrimary" />
+    <item android:state_hovered="true" android:color="?attr/colorPrimary" />
+    <item android:color="@android:color/transparent" />
+</selector>

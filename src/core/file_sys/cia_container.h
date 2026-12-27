@@ -78,7 +78,7 @@ public:
     Loader::ResultStatus LoadMetadata(std::span<const u8> meta_data, std::size_t offset = 0);
     Loader::ResultStatus LoadSMDH(std::span<const u8> smdh_data, std::size_t offset = 0);
 
-    const CIAHeader* GetHeader();
+    const CIAHeader* GetHeader() const;
     Ticket& GetTicket();
     const Ticket& GetTicket() const;
     const TitleMetadata& GetTitleMetadata() const;
@@ -99,6 +99,10 @@ public:
     u64 GetTotalContentSize() const;
     u64 GetContentSize(std::size_t index = 0) const;
 
+    /// Retain the same stream after validating its layout with Load(IOFileBase*).
+    void AttachFile(std::unique_ptr<FileUtil::IOFileBase> file) {
+        cia_io_file = std::move(file);
+    }
     std::unique_ptr<FileUtil::IOFileBase> GetContentFile(std::size_t index = 0) const;
 
     void Print() const;
@@ -121,5 +125,9 @@ private:
     TitleMetadata cia_tmd;
     std::unique_ptr<FileUtil::IOFileBase> cia_io_file;
 };
+
+/// Open one present TMD entry of a validated local CIA, bounded to its payload.
+std::unique_ptr<FileUtil::IOFileBase> OpenCIAContent(std::unique_ptr<FileUtil::IOFileBase> file,
+                                                     const CIAContainer& cia, std::size_t position);
 
 } // namespace FileSys

@@ -4,22 +4,17 @@
 
 package org.citra.citra_emu.viewmodel
 
-import android.net.Uri
-import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.preference.PreferenceManager
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
-import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.utils.GameHelper
+import org.citra.citra_emu.utils.GameMetadataCache
 
 class GamesViewModel : ViewModel() {
     val games get() = _games.asStateFlow()
@@ -41,48 +36,20 @@ class GamesViewModel : ViewModel() {
     private val _searchFocused = MutableStateFlow(false)
 
     init {
-        // Retrieve list of cached games
-        val storedGames = PreferenceManager.getDefaultSharedPreferences(CitraApplication.appContext)
-            .getStringSet(GameHelper.KEY_GAMES, emptySet())
-        if (storedGames!!.isNotEmpty()) {
-            val deserializedGames = mutableSetOf<Game>()
-            storedGames.forEach {
-                val game: Game
-                try {
-                    game = Json.decodeFromString(it)
-                } catch (ignored: Exception) {
-                    return@forEach
-                }
-
-                // Older lists may contain executable .app.gp-*.bak files.
-                if (game.isInstalled) {
-                    if (game.path.endsWith(".app", ignoreCase = true)) deserializedGames.add(game)
-                } else {
-                    val doc = DocumentFile.fromSingleUri(CitraApplication.appContext, Uri.parse(game.path))
-                    if (doc?.exists() == true) deserializedGames.add(game)
-                }
-            }
-            setGames(deserializedGames.toList())
+        _isReloading.value = true
+        viewModelScope.launch {
+            runReloadLoop(directoryChanged = false, loadCache = true)
         }
-        reloadGames(false)
     }
 
-    fun setGames(games: List<Game>) {
-        val sortedList = games.sortedWith(
-            compareBy(
-                { it.title.lowercase(Locale.getDefault()) },
-                { it.path }
-            )
-        )
-        val filteredList = sortedList.filter {
-            if (it.isSystemTitle) {
-                it.isVisibleSystemTitle
-            } else {
-                true
-            }
+    private fun setGames(games: List<Game>) {
+        GameHelper.cachedGameList = games
+        val locale = Locale.getDefault()
+        val visible = games.filterTo(ArrayList(games.size)) {
+            !it.isSystemTitle || it.isVisibleSystemTitle
         }
-
-        _games.value = filteredList
+        visible.sortWith(compareBy({ it.title.lowercase(locale) }, { it.path }))
+        _games.value = visible
     }
 
     fun setSearchedGames(games: List<Game>) {
@@ -101,30 +68,47 @@ class GamesViewModel : ViewModel() {
         _searchFocused.value = searchFocused
     }
 
-    // What to search has changed while it was being searched
-    private var reloadAgain = false
+    // Null means no pending scan. A regular refresh must not clear a directory change.
+    private var pendingReload: Boolean? = null
 
     fun reloadGames(directoryChanged: Boolean) {
         if (isReloading.value) {
-            reloadAgain = reloadAgain || directoryChanged
+            pendingReload = directoryChanged || pendingReload == true
             return
         }
         _isReloading.value = true
 
         viewModelScope.launch {
-            var swapData = directoryChanged
-            do {
-                reloadAgain = false
-                withContext(Dispatchers.IO) {
-                    setGames(GameHelper.getGames())
-                }
-                swapData = swapData || reloadAgain
-            } while (reloadAgain)
-            _isReloading.value = false
+            runReloadLoop(directoryChanged)
+        }
+    }
 
-            if (swapData) {
-                setShouldSwapData(true)
-            }
+    private suspend fun runReloadLoop(directoryChanged: Boolean, loadCache: Boolean = false) {
+        var swapData = directoryChanged
+        var preload = loadCache
+        try {
+            do {
+                pendingReload = null
+                withContext(Dispatchers.IO) {
+                    val cached = if (preload) GameMetadataCache.loadInitialGames() else emptyList()
+                    if (cached.isNotEmpty()) setGames(cached)
+                    val scanned = GameHelper.getGames()
+                    // Cache hits reuse the same instances. Avoid sorting the same snapshot twice.
+                    if (cached.isEmpty() || scanned.size != cached.size ||
+                        scanned.indices.any { scanned[it] !== cached[it] }
+                    ) {
+                        setGames(scanned)
+                    }
+                }
+                preload = false
+                swapData = swapData || pendingReload == true
+            } while (pendingReload != null)
+        } finally {
+            _isReloading.value = false
+        }
+
+        if (swapData) {
+            setShouldSwapData(true)
         }
     }
 }

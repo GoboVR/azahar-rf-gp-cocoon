@@ -27,7 +27,10 @@
         <item>按键锁定</item>
     </string-array>
     <string name="gp_quick_empty">未绑定</string>
-    <string name="gp_quick_capture">按一个键，或在同一手柄、键盘上同时按住多个键（最多 %1$d 个），松开后确认。直接操作快速存档槽，无需额外按住热键启用键。</string>
+    <string name="gp_quick_capture">触屏用户请点「虚拟按键」。使用手柄或键盘时，按住同一设备上的 1 至 %1$d 个键，松开后确认。快捷键直接操作快速存档槽。</string>
+    <string name="gp_quick_touch">虚拟按键</string>
+    <string name="gp_quick_touch_pick">选择 2 至 %1$d 个虚拟按键，十字键限选一个方向</string>
+    <string name="gp_quick_touch_hint">游戏中同时按住这些虚拟按键即可触发。先按下的键仍会传给游戏，建议先按不常用的键。隐藏的按键可在「虚拟按键选项」中开启。</string>
     <string name="gp_quick_retry">请松开全部按键后重新录入。</string>
     <string name="gp_quick_conflict">按键已被占用</string>
     <string name="gp_quick_confirm">确认快捷键</string>

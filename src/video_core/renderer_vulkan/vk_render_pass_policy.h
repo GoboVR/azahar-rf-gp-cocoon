@@ -87,10 +87,10 @@ struct PassRect {
  */
 class DepthStorePolicy {
 public:
-    // Preserve a known shared target even when the next viewport might only
-    // overwrite part of it. Unknown targets follow the usual read history.
+    // External work can read depth after closing the pass, before its source is known.
+    // A switch to another known draw target can still use the unread history.
     static constexpr bool PreserveAtBreak(u32 previous, u32 upcoming) {
-        return previous != 0 && previous == upcoming;
+        return previous != 0 && (upcoming == 0 || previous == upcoming);
     }
 
     struct Thresholds {

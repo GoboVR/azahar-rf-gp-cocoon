@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <algorithm>
+#include "audio_core/codec.h"
 #include "audio_core/interpolate.h"
 #include "common/assert.h"
 
@@ -12,6 +13,28 @@ namespace AudioCore::AudioInterp {
 // (This is not verified. This was chosen for minimal error.)
 constexpr u64 scale_factor = 1 << 24;
 constexpr u64 scale_mask = scale_factor - 1;
+
+static u64 StepSize(float rate) {
+    return static_cast<u64>(rate * scale_factor);
+}
+
+void RefreshPCM16(const State& state, float rate, StereoBuffer16& input, unsigned channels,
+                  const u8* data, u32 remaining) {
+    std::size_t count = remaining;
+    if (input.size() != remaining) {
+        // Reconcile a restored playback position with the whole queue.
+        input.resize(remaining);
+    } else if (rate > 0 && rate < static_cast<float>(remaining) &&
+               state.fposition < remaining * scale_factor) {
+        // StepOverSamples prepends two history samples. Its final input[i + 2] thus
+        // reads index i of the original queue. Include the fractional starting phase.
+        // Both phase and step are below 2^56 (32-bit length, 24 fractional bits).
+        static_assert(samples_per_frame <= 256);
+        const u64 last = state.fposition + (samples_per_frame - 1) * StepSize(rate);
+        count = std::min<u64>(remaining, last / scale_factor + 1);
+    }
+    Codec::DecodePCM16Into(input, channels, data, count);
+}
 
 /// Here we step over the input in steps of rate, until we consume all of the input.
 /// Three adjacent samples are passed to fn each step.
@@ -25,7 +48,7 @@ static void StepOverSamples(State& state, StereoBuffer16& input, float rate, Ste
 
     input.insert(input.begin(), {state.xn2, state.xn1});
 
-    const u64 step_size = static_cast<u64>(rate * scale_factor);
+    const u64 step_size = StepSize(rate);
     u64 fposition = state.fposition;
     std::size_t inputi = 0;
 

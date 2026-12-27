@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <boost/container/small_vector.hpp>
 #include "common/trace_markers.h"
+#include "video_core/heuristics/sprite_policy.h"
 #include "video_core/shader/generator/pica_fs_config.h"
 #include "video_core/shader/generator/shader_gen.h"
 #include "video_core/shader/generator/spv_fs_shader_gen.h"
@@ -25,6 +26,7 @@ FragmentModule::FragmentModule(const FSConfig& config_, const Profile& profile_,
     : Sirit::Module{SPIRV_VERSION_1_3}, config{config_}, profile{profile_},
       use_fragment_shader_barycentric{profile.has_fragment_shader_barycentric &&
                                       config.lighting.enable},
+      use_tangent_basis{!profile.has_geometry_shader && !profile.has_fragment_shader_barycentric},
       half_combiners{half_combiners_}, light_blocks{light_blocks_} {
     config.ApplyProfile(profile_);
     DefineArithmeticTypes();
@@ -42,9 +44,15 @@ void FragmentModule::Generate() {
     AddLabel(OpLabel());
 
     legacy_rounding = false;
-    relaxed = half_combiners;
-    rounded_primary_color = Byteround(OpLoad(vec_ids.Get(4), primary_color_id), 4);
-    relaxed = false;
+    // Real PICA200 truncates interpolated primary_color to 8-bit in FP32 before TEV stages.
+    const Id raw_primary_color{OpLoad(vec_ids.Get(4), primary_color_id)};
+    const Id primary_u8{OpFloor(
+        vec_ids.Get(4),
+        OpFAdd(vec_ids.Get(4),
+               OpVectorTimesScalar(vec_ids.Get(4), raw_primary_color, ConstF32(255.f)),
+               ConstF32(1e-4f, 1e-4f, 1e-4f, 1e-4f)))};
+    rounded_primary_color =
+        Snapped(OpVectorTimesScalar(vec_ids.Get(4), primary_u8, ConstF32(1.f / 255.f)));
     // Without lighting both of its colours stay this zero, which the combiner stages that
     // take them then know
     primary_fragment_color = Note(ConstF32(0.f, 0.f, 0.f, 0.f), KnownZero | KnownRounded);
@@ -156,7 +164,14 @@ void FragmentModule::WriteDepth() {
     const Id z_over_w{OpFNegate(f32_id, gl_frag_coord_z)};
     const Id depth_scale{GetShaderDataMember(f32_id, ConstS32(2))};
     const Id depth_offset{GetShaderDataMember(f32_id, ConstS32(3))};
-    depth = OpFma(f32_id, z_over_w, depth_scale, depth_offset);
+    if (profile.vk_precise_math) {
+        const Id scaled = OpFMul(f32_id, z_over_w, depth_scale);
+        depth = OpFAdd(f32_id, scaled, depth_offset);
+        Decorate(scaled, spv::Decoration::NoContraction);
+        Decorate(depth, spv::Decoration::NoContraction);
+    } else {
+        depth = OpFma(f32_id, z_over_w, depth_scale, depth_offset);
+    }
     OpStore(gl_frag_depth_id, depth);
 }
 
@@ -220,16 +235,20 @@ void FragmentModule::WriteFog() {
     Id fog_factor{OpFma(f32_id, fog_f, fog_lut_g, fog_lut_r)};
     fog_factor = OpFClamp(f32_id, fog_factor, ConstF32(0.f), ConstF32(1.f));
 
-    // Blend the fog
-    relaxed = half_combiners;
+    // Blend the fog and truncate to 8-bit (matching PICA200 hardware and SW rasterizer).
     const Id tex_env_rgb{
         OpVectorShuffle(vec_ids.Get(3), combiner_output, combiner_output, 0, 1, 2)};
     const Id fog_color{GetShaderDataMember(vec_ids.Get(3), ConstS32(19))};
     const Id fog_factor_rgb{
         OpCompositeConstruct(vec_ids.Get(3), fog_factor, fog_factor, fog_factor)};
-    const Id fog_result{OpFMix(vec_ids.Get(3), fog_color, tex_env_rgb, fog_factor_rgb)};
-    combiner_output = OpVectorShuffle(vec_ids.Get(4), fog_result, combiner_output, 0, 1, 2, 6);
-    relaxed = false;
+    const Id fog_mixed{OpFMix(vec_ids.Get(3), fog_color, tex_env_rgb, fog_factor_rgb)};
+    const Id fog_u8{OpFloor(
+        vec_ids.Get(3),
+        OpFAdd(vec_ids.Get(3), OpVectorTimesScalar(vec_ids.Get(3), fog_mixed, ConstF32(255.f)),
+               ConstF32(1e-4f, 1e-4f, 1e-4f)))};
+    const Id fog_result{OpVectorTimesScalar(vec_ids.Get(3), fog_u8, ConstF32(1.f / 255.f))};
+    combiner_output =
+        Snapped(OpVectorShuffle(vec_ids.Get(4), fog_result, combiner_output, 0, 1, 2, 6));
 }
 
 void FragmentModule::WriteGas() {
@@ -283,8 +302,11 @@ void FragmentModule::WriteLighting() {
         const Id texel{
             OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.bump_selector])};
         const Id texel_rgb{OpVectorShuffle(vec_ids.Get(3), texel, texel, 0, 1, 2)};
-        const Id rgb_mul_two{OpVectorTimesScalar(vec_ids.Get(3), texel_rgb, ConstF32(2.f))};
-        return OpFSub(vec_ids.Get(3), rgb_mul_two, ConstF32(1.f, 1.f, 1.f));
+        // Real PICA200 decodes 8-bit bump texels as (tex_u8 - 128) / 128 = tex * (255/128) - 1,
+        // so neutral 0x80 maps to exact 0.0 (verified on N3DS hardware).
+        const Id rgb_scaled{
+            OpVectorTimesScalar(vec_ids.Get(3), texel_rgb, ConstF32(255.f / 128.f))};
+        return OpFSub(vec_ids.Get(3), rgb_scaled, ConstF32(1.f, 1.f, 1.f));
     };
 
     if (lighting.bump_mode == LightingRegs::LightingBumpMode::NormalMap) {
@@ -320,62 +342,105 @@ void FragmentModule::WriteLighting() {
         surface_tangent = ConstF32(1.f, 0.f, 0.f);
     }
 
-    // Rotate the vector v by the quaternion q
-    const auto quaternion_rotate = [this](Id q, Id v) -> Id {
-        const Id q_xyz{OpVectorShuffle(vec_ids.Get(3), q, q, 0, 1, 2)};
-        const Id q_xyz_cross_v{OpCross(vec_ids.Get(3), q_xyz, v)};
-        const Id q_w{OpCompositeExtract(f32_id, q, 3)};
-        const Id val1{
-            OpFAdd(vec_ids.Get(3), q_xyz_cross_v, OpVectorTimesScalar(vec_ids.Get(3), v, q_w))};
-        const Id val2{OpVectorTimesScalar(vec_ids.Get(3), OpCross(vec_ids.Get(3), q_xyz, val1),
-                                          ConstF32(2.f))};
-        return OpFAdd(vec_ids.Get(3), v, val2);
-    };
+    Id normal{};
+    Id tangent{};
+    if (use_tangent_basis) {
+        const Id v_normal{OpLoad(vec_ids.Get(3), normquat_id)};
+        const Id base_normal{OpNormalize(vec_ids.Get(3), v_normal)};
+        if (lighting.bump_mode == LightingRegs::LightingBumpMode::NormalMap ||
+            lighting.bump_mode == LightingRegs::LightingBumpMode::TangentMap) {
+            const Id v_tangent{OpLoad(vec_ids.Get(3), tangent_id)};
+            const Id proj{OpVectorTimesScalar(vec_ids.Get(3), base_normal,
+                                              OpDot(f32_id, v_tangent, base_normal))};
+            const Id ortho_t{OpFSub(vec_ids.Get(3), v_tangent, proj)};
+            const Id ot_len_sq{OpDot(f32_id, ortho_t, ortho_t)};
+            const Id ot_valid{OpFOrdGreaterThan(bool_id, ot_len_sq, ConstF32(0.f))};
+            const Id safe_ot_len_sq{OpSelect(f32_id, ot_valid, ot_len_sq, ConstF32(1.f))};
+            const Id ot_norm{
+                OpVectorTimesScalar(vec_ids.Get(3), ortho_t, OpInverseSqrt(f32_id, safe_ot_len_sq))};
+            const Id fallback_t{OpNormalize(vec_ids.Get(3), v_tangent)};
+            const Id ot_valid3{OpCompositeConstruct(bvec_ids.Get(3), ot_valid, ot_valid, ot_valid)};
+            const Id base_tangent{OpSelect(vec_ids.Get(3), ot_valid3, ot_norm, fallback_t)};
+            const Id base_bitangent{OpCross(vec_ids.Get(3), base_normal, base_tangent)};
 
-    // Perform quaternion correction in the fragment shader if fragment_shader_barycentric is
-    // supported.
-    Id normquat{};
-    if (use_fragment_shader_barycentric) {
-        const auto are_quaternions_opposite = [&](Id qa, Id qb) {
-            const Id dot_q{OpDot(f32_id, qa, qb)};
-            const Id dot_le_zero{OpFOrdLessThan(bool_id, dot_q, ConstF32(0.f))};
-            return OpCompositeConstruct(bvec_ids.Get(4), dot_le_zero, dot_le_zero, dot_le_zero,
-                                        dot_le_zero);
+            const auto apply_tbn = [&](Id local_vec) -> Id {
+                const Id lx{OpCompositeExtract(f32_id, local_vec, 0)};
+                const Id ly{OpCompositeExtract(f32_id, local_vec, 1)};
+                const Id lz{OpCompositeExtract(f32_id, local_vec, 2)};
+                const Id term_t{OpVectorTimesScalar(vec_ids.Get(3), base_tangent, lx)};
+                const Id term_b{OpVectorTimesScalar(vec_ids.Get(3), base_bitangent, ly)};
+                const Id term_n{OpVectorTimesScalar(vec_ids.Get(3), base_normal, lz)};
+                return OpFAdd(vec_ids.Get(3), OpFAdd(vec_ids.Get(3), term_t, term_b), term_n);
+            };
+            if (lighting.bump_mode == LightingRegs::LightingBumpMode::NormalMap) {
+                normal = apply_tbn(surface_normal);
+                tangent = base_tangent;
+            } else {
+                normal = base_normal;
+                tangent = apply_tbn(surface_tangent);
+            }
+        } else {
+            normal = base_normal;
+            tangent = OpNormalize(vec_ids.Get(3), OpLoad(vec_ids.Get(3), tangent_id));
+        }
+    } else {
+        // Rotate the vector v by the quaternion q
+        const auto quaternion_rotate = [this](Id q, Id v) -> Id {
+            const Id q_xyz{OpVectorShuffle(vec_ids.Get(3), q, q, 0, 1, 2)};
+            const Id q_xyz_cross_v{OpCross(vec_ids.Get(3), q_xyz, v)};
+            const Id q_w{OpCompositeExtract(f32_id, q, 3)};
+            const Id val1{
+                OpFAdd(vec_ids.Get(3), q_xyz_cross_v, OpVectorTimesScalar(vec_ids.Get(3), v, q_w))};
+            const Id val2{OpVectorTimesScalar(vec_ids.Get(3), OpCross(vec_ids.Get(3), q_xyz, val1),
+                                              ConstF32(2.f))};
+            return OpFAdd(vec_ids.Get(3), v, val2);
         };
 
-        const Id input_pointer_id{TypePointer(spv::StorageClass::Input, vec_ids.Get(4))};
-        const Id normquat_0{
-            OpLoad(vec_ids.Get(4), OpAccessChain(input_pointer_id, normquat_id, ConstS32(0)))};
-        const Id normquat_1{
-            OpLoad(vec_ids.Get(4), OpAccessChain(input_pointer_id, normquat_id, ConstS32(1)))};
-        const Id normquat_1_correct{OpSelect(vec_ids.Get(4),
-                                             are_quaternions_opposite(normquat_0, normquat_1),
-                                             OpFNegate(vec_ids.Get(4), normquat_1), normquat_1)};
-        const Id normquat_2{
-            OpLoad(vec_ids.Get(4), OpAccessChain(input_pointer_id, normquat_id, ConstS32(2)))};
-        const Id normquat_2_correct{OpSelect(vec_ids.Get(4),
-                                             are_quaternions_opposite(normquat_0, normquat_2),
-                                             OpFNegate(vec_ids.Get(4), normquat_2), normquat_2)};
-        const Id bary_coord{OpLoad(vec_ids.Get(3), gl_bary_coord_id)};
-        const Id bary_coord_x{OpCompositeExtract(f32_id, bary_coord, 0)};
-        const Id bary_coord_y{OpCompositeExtract(f32_id, bary_coord, 1)};
-        const Id bary_coord_z{OpCompositeExtract(f32_id, bary_coord, 2)};
-        const Id normquat_0_final{OpVectorTimesScalar(vec_ids.Get(4), normquat_0, bary_coord_x)};
-        const Id normquat_1_final{
-            OpVectorTimesScalar(vec_ids.Get(4), normquat_1_correct, bary_coord_y)};
-        const Id normquat_2_final{
-            OpVectorTimesScalar(vec_ids.Get(4), normquat_2_correct, bary_coord_z)};
-        normquat = OpFAdd(vec_ids.Get(4), normquat_0_final,
-                          OpFAdd(vec_ids.Get(4), normquat_1_final, normquat_2_final));
-    } else {
-        normquat = OpLoad(vec_ids.Get(4), normquat_id);
-    }
+        // Perform quaternion correction in the fragment shader if fragment_shader_barycentric is
+        // supported.
+        Id normquat{};
+        if (use_fragment_shader_barycentric) {
+            const auto are_quaternions_opposite = [&](Id qa, Id qb) {
+                const Id dot_q{OpDot(f32_id, qa, qb)};
+                const Id dot_le_zero{OpFOrdLessThan(bool_id, dot_q, ConstF32(0.f))};
+                return OpCompositeConstruct(bvec_ids.Get(4), dot_le_zero, dot_le_zero, dot_le_zero,
+                                            dot_le_zero);
+            };
 
-    // Rotate the surface-local normal by the interpolated normal quaternion to convert it to
-    // eyespace.
-    const Id normalized_normquat{OpNormalize(vec_ids.Get(4), normquat)};
-    const Id normal{quaternion_rotate(normalized_normquat, surface_normal)};
-    const Id tangent{quaternion_rotate(normalized_normquat, surface_tangent)};
+            const Id input_pointer_id{TypePointer(spv::StorageClass::Input, vec_ids.Get(4))};
+            const Id normquat_0{
+                OpLoad(vec_ids.Get(4), OpAccessChain(input_pointer_id, normquat_id, ConstS32(0)))};
+            const Id normquat_1{
+                OpLoad(vec_ids.Get(4), OpAccessChain(input_pointer_id, normquat_id, ConstS32(1)))};
+            const Id normquat_1_correct{OpSelect(vec_ids.Get(4),
+                                                 are_quaternions_opposite(normquat_0, normquat_1),
+                                                 OpFNegate(vec_ids.Get(4), normquat_1), normquat_1)};
+            const Id normquat_2{
+                OpLoad(vec_ids.Get(4), OpAccessChain(input_pointer_id, normquat_id, ConstS32(2)))};
+            const Id normquat_2_correct{OpSelect(vec_ids.Get(4),
+                                                 are_quaternions_opposite(normquat_0, normquat_2),
+                                                 OpFNegate(vec_ids.Get(4), normquat_2), normquat_2)};
+            const Id bary_coord{OpLoad(vec_ids.Get(3), gl_bary_coord_id)};
+            const Id bary_coord_x{OpCompositeExtract(f32_id, bary_coord, 0)};
+            const Id bary_coord_y{OpCompositeExtract(f32_id, bary_coord, 1)};
+            const Id bary_coord_z{OpCompositeExtract(f32_id, bary_coord, 2)};
+            const Id normquat_0_final{OpVectorTimesScalar(vec_ids.Get(4), normquat_0, bary_coord_x)};
+            const Id normquat_1_final{
+                OpVectorTimesScalar(vec_ids.Get(4), normquat_1_correct, bary_coord_y)};
+            const Id normquat_2_final{
+                OpVectorTimesScalar(vec_ids.Get(4), normquat_2_correct, bary_coord_z)};
+            normquat = OpFAdd(vec_ids.Get(4), normquat_0_final,
+                              OpFAdd(vec_ids.Get(4), normquat_1_final, normquat_2_final));
+        } else {
+            normquat = OpLoad(vec_ids.Get(4), normquat_id);
+        }
+
+        // Rotate the surface-local normal by the interpolated normal quaternion to convert it to
+        // eyespace.
+        const Id normalized_normquat{OpNormalize(vec_ids.Get(4), normquat)};
+        normal = quaternion_rotate(normalized_normquat, surface_normal);
+        tangent = quaternion_rotate(normalized_normquat, surface_tangent);
+    }
 
     Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
     if (lighting.enable_shadow) {
@@ -813,8 +878,12 @@ void FragmentModule::WriteTevStage(s32 index) {
         Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};
         Id alpha_output{};
 
-        if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
-            // result of Dot3_RGBA operation is also placed to the alpha component
+        if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA ||
+            (stage.color_op == TevStageConfig::Operation::Dot3_RGB &&
+             (stage.alpha_op == TevStageConfig::Operation::Dot3_RGB ||
+              stage.alpha_op == TevStageConfig::Operation::Dot3_RGBA))) {
+            // Real PICA200 hardware outputs the RGB dot3 result to alpha both when color_op is
+            // Dot3_RGBA and when alpha_op itself is set to Dot3_RGB/Dot3_RGBA.
             alpha_output = Snapped(OpCompositeExtract(f32_id, color_output, 0));
         } else {
             alpha_results_1 =
@@ -1073,8 +1142,10 @@ Id FragmentModule::AppendProcTexCombineAndMap(ProcTexCombiner combiner, Id u, Id
         case TexturingRegs::ProcTexCombiner::Max:
             return OpFMax(f32_id, u, v);
         case TexturingRegs::ProcTexCombiner::RMax: {
-            const Id r{OpFma(f32_id, OpFAdd(f32_id, u, v), ConstF32(0.5f), OpSqrt(f32_id, u2v2))};
-            return OpFMin(f32_id, OpFMul(f32_id, r, ConstF32(0.5f)), ConstF32(1.f));
+            // Real PICA200 clamps sqrt(u^2 + v^2) to 1.0 before averaging with (u + v) * 0.5.
+            const Id clamped_sqrt{OpFMin(f32_id, OpSqrt(f32_id, u2v2), ConstF32(1.f))};
+            const Id r{OpFma(f32_id, OpFAdd(f32_id, u, v), ConstF32(0.5f), clamped_sqrt)};
+            return OpFMul(f32_id, r, ConstF32(0.5f));
         }
         default:
             LOG_CRITICAL(Render, "Unknown combiner {}", combiner);
@@ -1190,30 +1261,62 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
             return result;
         };
         if (texture_unit == 0 && config.texture.ui_hd) {
+            const Id v2 = vec_ids.Get(2);
+            const Id v4 = vec_ids.Get(4);
+            const Id mid = ConstF32(0.5f, 0.5f);
+            const Id one = ConstF32(1.f, 1.f);
+            const auto sharp_gain = [&](Id footprint) {
+                const Id scaled = OpFMul(v2, footprint, ConstF32(1.25f, 1.25f));
+                return OpFClamp(v2, OpFSub(v2, ConstF32(2.25f, 2.25f), scaled),
+                                one, ConstF32(2.f, 2.f));
+            };
             const auto sample_ui = [&](Id uv) {
-                if (config.texture.IsBoundedSprite()) {
-                    const Id bounds = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(1u));
-                    const Id v2 = vec_ids.Get(2);
-                    uv = OpFClamp(v2, uv, OpVectorShuffle(v2, bounds, bounds, 0, 1),
-                                  OpVectorShuffle(v2, bounds, bounds, 2, 3));
-                }
                 const auto lookup = [&](Id image) {
                     return sampled([&] {
                         return OpImageSampleExplicitLod(vec_ids.Get(4), image, uv,
                                                         spv::ImageOperandsMask::Lod, ConstF32(0.f));
                     });
                 };
+                if (!config.texture.IsBoundedSprite())
+                    return lookup(sampled_image);
+                const Id bounds = GetShaderDataMember(v4, ConstS32(30), ConstU32(1u));
                 if (config.texture.ui_hd != TextureConfig::FilteredSprite) {
+                    uv = OpFClamp(v2, uv, OpVectorShuffle(v2, bounds, bounds, 0, 1),
+                                  OpVectorShuffle(v2, bounds, bounds, 2, 3));
                     return lookup(sampled_image);
                 }
-                // Only the narrow rim needs the unfiltered upload. Take one
-                // explicit-LOD sample on either side of the branch.
-                const Id inset = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(2u));
-                const Id lo = OpVectorShuffle(vec_ids.Get(2), inset, inset, 0, 1);
-                const Id hi = OpVectorShuffle(vec_ids.Get(2), inset, inset, 2, 3);
-                const Id low = OpFOrdLessThan(bvec_ids.Get(2), uv, lo);
-                const Id high = OpFOrdGreaterThan(bvec_ids.Get(2), uv, hi);
-                const Id edge = OpAny(bool_id, OpCompositeConstruct(bvec_ids.Get(4), low, high));
+                // Match SpriteLookup in native texels, even though tex0 is scaled.
+                const Id info = GetShaderDataMember(v4, ConstS32(30), ConstU32(2u));
+                const Id size = OpVectorShuffle(v2, info, info, 0, 1);
+                const Id p = OpFSub(v2, OpFMul(v2, uv, size), mid);
+                const Id sharp = OpFOrdGreaterThan(bool_id, OpCompositeExtract(f32_id, info, 3),
+                                                   ConstF32(0.f));
+                const Id adjust = OpLabel(), plain = OpLabel(), join = OpLabel();
+                OpSelectionMerge(join, spv::SelectionControlMask::MaskNone);
+                OpBranchConditional(sharp, adjust, plain);
+                AddLabel(adjust);
+                const Id phase = OpFSub(v2, OpFract(v2, p), mid);
+                const Id shifted = OpFAdd(v2, OpFMul(v2, phase, sharp_gain(OpFwidth(v2, p))), mid);
+                const Id adjusted = OpFAdd(v2, OpFloor(v2, p),
+                                           OpFClamp(v2, shifted, ConstF32(0.f, 0.f), one));
+                OpBranch(join);
+                AddLabel(plain);
+                OpBranch(join);
+                AddLabel(join);
+                const Id pos = OpPhi(v2, adjusted, adjust, p, plain);
+                const Id extent = OpVectorShuffle(v4, info, info, 0, 1, 0, 1);
+                const Id cell = OpRound(v4, OpFSub(v4, OpFMul(v4, bounds, extent),
+                                                   ConstF32(.5f, .5f, .5f, .5f)));
+                const Id lo = OpVectorShuffle(v2, cell, cell, 0, 1);
+                const Id hi = OpVectorShuffle(v2, cell, cell, 2, 3);
+                const Id at = OpFClamp(v2, pos, lo, hi);
+                uv = OpFDiv(v2, OpFAdd(v2, at, mid), size);
+                const Id distances = OpCompositeConstruct(v4, OpFSub(v2, at, lo), OpFSub(v2, hi, at));
+                const Id internal = OpFSign(v4, OpCompositeConstruct(
+                    v4, lo, OpFSub(v2, OpFSub(v2, size, one), hi)));
+                const Id radius = OpFSub(f32_id, OpCompositeExtract(f32_id, info, 2), ConstF32(.5f));
+                const Id edge = OpAny(bool_id, OpFOrdLessThan(
+                    bvec_ids.Get(4), distances, OpVectorTimesScalar(v4, internal, radius)));
                 const Id rim = OpLabel(), inner = OpLabel(), merge = OpLabel();
                 OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
                 OpBranchConditional(edge, rim, inner);
@@ -1232,15 +1335,31 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
             }
             // Footprint-adaptive bilinear interpolation, matching glsl_fs_shader_gen.cpp.
             // Full precision until the final sample, including on large font sheets.
-            const Id v2 = vec_ids.Get(2);
             const Id size4 = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(0u));
             const Id size = OpVectorShuffle(v2, size4, size4, 0, 1);
-            const Id mid = ConstF32(0.5f, 0.5f);
             const Id p = OpFSub(v2, OpFMul(v2, texcoord, size), mid);
-            const Id one = ConstF32(1.f, 1.f);
-            const Id footprint = OpFMul(v2, OpFwidth(v2, p), ConstF32(1.25f, 1.25f));
-            Id gain = OpFClamp(v2, OpFSub(v2, ConstF32(2.25f, 2.25f), footprint),
-                               one, ConstF32(2.f, 2.f));
+            const Id footprint = OpFwidth(v2, p);
+            Id gain;
+            if (config.texture.ui_hd == TextureConfig::PixelCoverage) {
+                constexpr auto min_width = VideoCore::SpritePolicy::Thresholds::MIN_FOOTPRINT;
+                const Id width = OpFClamp(v2, footprint, ConstF32(min_width, min_width), one);
+                gain = OpFDiv(v2, one, width);
+            } else {
+                gain = sharp_gain(footprint);
+            }
+            if (config.texture.SharpensText()) {
+                const Id text = sample_ui(texcoord);
+                const Id a = OpCompositeExtract(f32_id, text, 3);
+                const Id limit = OpFMul(f32_id, OpFwidth(f32_id, a),
+                    ConstF32(VideoCore::SpritePolicy::Thresholds::TEXT_EDGE_LIMIT));
+                const Id scale = OpFMin(f32_id, OpCompositeExtract(f32_id, gain, 0),
+                                        OpCompositeExtract(f32_id, gain, 1));
+                const Id delta = OpFMul(f32_id, OpFSub(f32_id, a, ConstF32(0.5f)),
+                                        OpFSub(f32_id, scale, ConstF32(1.f)));
+                const Id bounded = OpFClamp(f32_id, delta, OpFNegate(f32_id, limit), limit);
+                const Id ink = OpFClamp(f32_id, OpFAdd(f32_id, a, bounded), ConstF32(0.f), ConstF32(1.f));
+                return OpCompositeInsert(v4, ink, text, 3);
+            }
             const Id f = OpFract(v2, p);
             const float strength = config.texture.UiEdgeStrength();
             const bool contour = config.texture.ReconstructUiContour();
@@ -1654,7 +1773,13 @@ Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
     const Id entry{OpImageFetch(vec_ids.Get(4), texture_buffer_lut_lf, coord)};
     const Id entry_r{OpCompositeExtract(f32_id, entry, 0)};
     const Id entry_g{OpCompositeExtract(f32_id, entry, 1)};
-    return OpFma(f32_id, entry_g, delta, entry_r);
+    // PICA200 lighting LUTs interpolate with a 4-bit fractional delta (8.4 fixed-point input,
+    // verified on real N3DS spotlight cone edge in pica200_tests 12_normalquat/03).
+    const Id clamped_delta{OpFClamp(f32_id, delta, ConstF32(0.f), ConstF32(1.f))};
+    const Id quant_delta{OpFMul(
+        f32_id, OpFloor(f32_id, OpFMul(f32_id, clamped_delta, ConstF32(16.f))),
+        ConstF32(1.f / 16.f))};
+    return OpFma(f32_id, entry_g, quant_delta, entry_r);
 }
 
 Id FragmentModule::GetSource(TevStageConfig::Source source, s32 index) {
@@ -1885,12 +2010,16 @@ Id FragmentModule::AppendColorCombiner(Pica::TexturingRegs::TevStageConfig::Oper
         }
         break;
     case Operation::Dot3_RGB:
-    case Operation::Dot3_RGBA:
-        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, half_vec),
-                      OpFSub(vec_ids.Get(3), color_results_2, half_vec));
-        color = OpFMul(f32_id, color, ConstF32(4.f));
+    case Operation::Dot3_RGBA: {
+        // Real PICA200 centers 8-bit DOT3 operands at 128 (0x80) and divides by 64:
+        // ((a - 128) * (b - 128)) / 64 in [0, 255] == dot(a - 128/255, b - 128/255) * (255/64).
+        const Id dot3_bias{ConstF32(128.f / 255.f, 128.f / 255.f, 128.f / 255.f)};
+        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, dot3_bias),
+                      OpFSub(vec_ids.Get(3), color_results_2, dot3_bias));
+        color = OpFMul(f32_id, color, ConstF32(255.f / 64.f));
         color = OpCompositeConstruct(vec_ids.Get(3), color, color, color);
         break;
+    }
     default:
         color = zero_vec;
         LOG_CRITICAL(Render, "Unknown color combiner operation: {}", operation);
@@ -1976,6 +2105,14 @@ Id FragmentModule::AppendAlphaCombiner(TevStageConfig::Operation operation) {
             color = OpFMul(f32_id, color, alpha_results_3);
         }
         break;
+    case Operation::Dot3_RGB:
+    case Operation::Dot3_RGBA: {
+        const Id dot3_bias{ConstF32(128.f / 255.f, 128.f / 255.f, 128.f / 255.f)};
+        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, dot3_bias),
+                      OpFSub(vec_ids.Get(3), color_results_2, dot3_bias));
+        color = OpFMul(f32_id, color, ConstF32(255.f / 64.f));
+        break;
+    }
     default:
         color = ConstF32(0.f);
         LOG_CRITICAL(Render, "Unknown alpha combiner operation: {}", operation);
@@ -2015,10 +2152,13 @@ void FragmentModule::DefineEntryPoint() {
     const Id main_type{TypeFunction(TypeVoid())};
     const Id main_func{OpFunction(TypeVoid(), spv::FunctionControlMask::MaskNone, main_type)};
 
-    boost::container::small_vector<Id, 11> interface_ids{
+    boost::container::small_vector<Id, 12> interface_ids{
         primary_color_id, texcoord_id[0], texcoord_id[1], texcoord_id[2],   texcoord0_w_id,
         normquat_id,      view_id,        color_id,       gl_frag_coord_id,
     };
+    if (use_tangent_basis) {
+        interface_ids.push_back(tangent_id);
+    }
     if (!config.framebuffer.depth_from_viewport) {
         interface_ids.push_back(gl_frag_depth_id);
     }
@@ -2088,10 +2228,13 @@ void FragmentModule::DefineInterface() {
     texcoord_id[2] = DefineInput(vec_ids.Get(2), 4);
     texcoord0_w_id = DefineInput(f32_id, 5);
     if (use_fragment_shader_barycentric) {
-        normquat_id = DefineInput(TypeArray(vec_ids.Get(4), ConstU32(3U)), 6);
+        normquat_id = DefineInput(TypeArray(vec_ids.Get(4), ConstU32(3U)), ATTRIBUTE_NORMQUAT);
         Decorate(normquat_id, spv::Decoration::PerVertexKHR);
+    } else if (use_tangent_basis) {
+        normquat_id = DefineInput(vec_ids.Get(3), ATTRIBUTE_NORMQUAT);
+        tangent_id = DefineInput(vec_ids.Get(3), ATTRIBUTE_TANGENT);
     } else {
-        normquat_id = DefineInput(vec_ids.Get(4), 6);
+        normquat_id = DefineInput(vec_ids.Get(4), ATTRIBUTE_NORMQUAT);
     }
     view_id = DefineInput(vec_ids.Get(3), 7);
     if (config.framebuffer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering &&

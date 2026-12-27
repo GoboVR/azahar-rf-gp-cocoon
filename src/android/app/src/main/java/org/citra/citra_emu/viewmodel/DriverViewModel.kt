@@ -96,12 +96,25 @@ class DriverViewModel : ViewModel() {
         _driverList.value = _driverList.value - driverData
     }
 
+    fun retryInstalledDriver() {
+        if (!isInteractionAllowed || !GpuDriverHelper.canRetryInstalled) return
+        if (selectionChanged || driversToDelete.isNotEmpty()) {
+            Toast.makeText(CitraApplication.appContext, R.string.gp_driver_pending_changes,
+                Toast.LENGTH_LONG).show()
+            return
+        }
+        applyChanges(retryInstalled = true)
+    }
+
     fun onCloseDriverManager() {
-        if (!isInteractionAllowed) return
+        if (isInteractionAllowed) applyChanges(retryInstalled = false)
+    }
+
+    private fun applyChanges(retryInstalled: Boolean) {
         val deleting = driversToDelete.toList()
         driversToDelete.clear()
         val driver = driverList.value.getOrNull(selectedDriver)
-        val change = selectionChanged && driver != null &&
+        val change = retryInstalled || selectionChanged && driver != null &&
             (!GpuDriverHelper.isCurrentDriver(driver) || GpuDriverHelper.needsSourceRecord(driver) ||
                 GpuDriverHelper.isFallback)
         selectionChanged = false
@@ -114,7 +127,11 @@ class DriverViewModel : ViewModel() {
                 val result = withContext(Dispatchers.IO) {
                     DriverChanges.apply(deleting, activate = {
                         try {
-                            !change || activateDriver(driver, deleting.isNotEmpty())
+                            when {
+                                retryInstalled -> GpuDriverHelper.retryInstalled()
+                                !change -> true
+                                else -> activateDriver(checkNotNull(driver), deleting.isNotEmpty())
+                            }
                         } finally {
                             // The loader has been published. Don't delay launch for SAF cleanup.
                             switching?.close()

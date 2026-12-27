@@ -8,6 +8,7 @@
 
 #include "video_core/pica/regs_pipeline.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
+#include "video_core/renderer_vulkan/vk_memory_budget_policy.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 namespace Frontend {
@@ -330,6 +331,10 @@ public:
         return properties.limits.nonCoherentAtomSize;
     }
 
+    u32 MaxImageDimension2D() const {
+        return properties.limits.maxImageDimension2D;
+    }
+
     /// Returns the maximum supported elements in a texel buffer
     u64 MaxTexelBufferElements() const {
         return properties.limits.maxTexelBufferElements;
@@ -370,6 +375,11 @@ public:
     /// Returns the minimum imported host pointer alignment
     u64 GetMinImportedHostPointerAlignment() const {
         return min_imported_host_pointer_alignment;
+    }
+
+    /// Returns the memory-budget sizing decision for upfront Vulkan buffers and pools
+    const VulkanMemoryBudgetPolicy::Decision& GetMemoryBudget() const {
+        return memory_budget;
     }
 
     /// Returns true if commands should be flushed at the end of each major renderpass
@@ -416,6 +426,7 @@ protected:
     std::string vendor_name;
     std::string driver_info;
     VmaAllocator allocator{};
+    VulkanMemoryBudgetPolicy::Decision memory_budget{};
     /// (Owned; a plain pointer for the constructor in this header)
     ImageMemory* image_memory{};
     vk::Queue present_queue;

@@ -466,7 +466,7 @@ handle_Stm: {
     u32 end_addr = current + inst->lsm.count * 4 - 4;
 
     // Fast path: if all accesses are on the same mapped page, use direct pointer
-    u8* base_page = local_page_ptrs[current >> FASTINTERP_PAGE_BITS];
+    u8* base_page = store_page_ptrs[current >> FASTINTERP_PAGE_BITS];
     bool same_page = (current >> FASTINTERP_PAGE_BITS) == (end_addr >> FASTINTERP_PAGE_BITS);
 
     if (__builtin_expect(base_page != nullptr && same_page, 1)) {

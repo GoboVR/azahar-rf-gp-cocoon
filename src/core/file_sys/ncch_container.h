@@ -242,6 +242,8 @@ public:
 
     NCCHContainer(const std::string& filepath, u32 partition = 0);
     NCCHContainer(FileUtil::IOFileBase* file, u32 partition = 0);
+    explicit NCCHContainer(std::unique_ptr<FileUtil::IOFileBase> program)
+        : filepath(program->Filename()), file(std::move(program)) {}
     NCCHContainer() {}
 
     Loader::ResultStatus OpenFile(const std::string& filepath, u32 ncch_offset = 0,

@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <boost/iostreams/device/file_descriptor.hpp>
 #include <boost/iostreams/stream.hpp>
@@ -23,6 +24,7 @@
 #include "common/common_funcs.h"
 #include "common/common_paths.h"
 #include "common/error.h"
+#include "common/external_content.h"
 #include "common/file_util.h"
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
@@ -1080,9 +1082,28 @@ void SetUserPath(const std::string& path) {
 }
 
 std::string g_currentRomPath{};
+static std::array<ExternalContent, 2> external_content;
+
+void SetExternalContent(ContentRole role, const std::string& path, u64 identity) {
+    external_content[static_cast<std::size_t>(role)] = {path, identity};
+}
+
+ContentIds GetExternalContentIds() {
+    return {external_content[0].identity, external_content[1].identity};
+}
+
+bool MatchesExternalContent(const ContentIds& saved) {
+    for (std::size_t i = 0; i < saved.size(); ++i) {
+        if (saved[i] && saved[i] != external_content[i].identity) {
+            return false;
+        }
+    }
+    return true;
+}
 
 void SetCurrentRomPath(const std::string& path) {
     g_currentRomPath = path;
+    external_content = {};
 }
 
 std::string GetCurrentRomPath() {
@@ -1104,6 +1125,27 @@ bool StringReplace(std::string& haystack, const std::string& a, const std::strin
 }
 
 std::string SerializePath(const std::string& input, bool is_saving) {
+    static constexpr std::array<std::string_view, 2> tokens{"%CITRA_UPDATE%", "%CITRA_DLC%"};
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const auto& path = external_content[i].path;
+        if (is_saving && !path.empty() && input == path) {
+            return std::string{tokens[i]};
+        }
+        if (!is_saving && input == tokens[i]) {
+            if (path.empty()) {
+                throw std::runtime_error("Missing external CIA for savestate");
+            }
+            return path;
+        }
+    }
+    // A raw descriptor in an older archive has no stable identity. Never dup
+    // a number which may now belong to another document.
+    if (input.starts_with("fd://")) {
+        if (is_saving && input == g_currentRomPath) {
+            return "%CITRA_ROM_FILE%";
+        }
+        throw std::runtime_error("Unresolved savestate file descriptor");
+    }
     auto result = input;
     StringReplace(result, "%CITRA_ROM_FILE%", g_currentRomPath, is_saving);
     StringReplace(result, "%CITRA_USER_DIR%", GetUserPath(UserPath::UserDir), is_saving);

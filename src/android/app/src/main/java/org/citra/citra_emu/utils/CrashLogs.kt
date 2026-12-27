@@ -4,26 +4,22 @@ package org.citra.citra_emu.utils
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.os.Build
-import androidx.documentfile.provider.DocumentFile
 import java.io.File
 import java.io.InputStream
 import org.citra.citra_emu.BuildConfig
 import org.citra.citra_emu.CitraApplication
-import org.citra.citra_emu.NativeLibrary
 
 internal object CrashLogs {
     private val context get() = CitraApplication.appContext
     private val archive by lazy { CrashArchive(File(context.noBackupFilesDir, "compat1")) }
 
-    private fun openLog(): InputStream? {
-        if (!BuildUtil.isGooglePlayBuild) {
-            val root = NativeLibrary.getUserDirectory()
-            if (root.isBlank()) return null
-            return File(root, "log/azahar_log.txt").inputStream()
-        }
-        val file = DocumentFile.fromTreeUri(context, PermissionsHandler.citraDirectory)
-            ?.findFile("log")?.findFile("azahar_log.txt") ?: return null
-        return context.contentResolver.openInputStream(file.uri)
+    // Snapshot only the comparison once per process, never the package timestamps.
+    private val updatedInstall by lazy {
+        runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            if (info.firstInstallTime > 0 && info.lastUpdateTime >= info.firstInstallTime)
+                info.lastUpdateTime > info.firstInstallTime else null
+        }.getOrNull()
     }
 
     private fun warn(error: Throwable) {
@@ -48,28 +44,35 @@ internal object CrashLogs {
                 "user stop"
             else -> return null
         }
-        return CrashArchive.Exit(reason, exit.timestamp)
+        return CrashArchive.Exit(reason, exit.timestamp,
+            if (exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) exit.status else null)
     }
 
-    fun recover() {
-        runCatching { archive.recover(::exitReason, ::openLog) }.onFailure(::warn)
+    fun recover(open: () -> InputStream?) {
+        runCatching { archive.recover(::exitReason, open) }.onFailure(::warn)
     }
 
     fun begin(title: Long): String? = runCatching {
         val memory = ActivityManager.MemoryInfo()
         runCatching { context.getSystemService(ActivityManager::class.java)?.getMemoryInfo(memory) }
         val device = CrashArchive.Device(BuildConfig.VERSION_CODE, Build.VERSION.SDK_INT,
-            memory.totalMem / 1048576, Build.MODEL)
+            memory.totalMem / 1048576, Build.MODEL, updatedInstall)
         val offset = runCatching {
-            openLog()?.use { (it as? java.io.FileInputStream)?.channel?.size() }
+            Log.openCurrent()?.use { (it as? java.io.FileInputStream)?.channel?.size() }
         }.getOrNull() ?: 0L
         val id = archive.begin(title, BuildConfig.VERSION_NAME, android.os.Process.myPid(), device, offset)
-        runCatching { Log.info("[GP-Session] $id") }.onFailure(::warn)
+        runCatching {
+            Log.info("[GP-Session] $id")
+            Log.info(
+                "[GP-Install] app=${BuildConfig.VERSION_NAME} code=${BuildConfig.VERSION_CODE} " +
+                    "updatedInstall=${updatedInstall ?: "unknown"}"
+            )
+        }.onFailure(::warn)
         id
     }.onFailure(::warn).getOrNull()
 
     fun finish(id: String?, error: Int) {
-        if (id != null) runCatching { archive.finish(id, error, ::openLog) }.onFailure(::warn)
+        if (id != null) runCatching { archive.finish(id, error, Log::openCurrent) }.onFailure(::warn)
     }
 
     fun reports(): List<File> = runCatching { archive.reports() }.getOrDefault(emptyList())

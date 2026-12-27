@@ -447,6 +447,10 @@ object GamepadHelper {
             Log.debug("[Migration] Skipping input migration, already completed")
             return
         }
+        if (preferences.all.keys.none { it.startsWith("InputMapping_ReverseMapping_") }) {
+            preferences.edit { putBoolean("InputMapping_Migrated", true) }
+            return
+        }
         Log.info(
             "[GamepadHelper] Migrating old shared preference input settings to config.ini. This is a one-time action."
         )

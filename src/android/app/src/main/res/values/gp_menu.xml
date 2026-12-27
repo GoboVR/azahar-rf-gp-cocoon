@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shared controls opt in only when hosted by EmulationActivity. -->
+    <attr name="gpMenuHighlight" format="reference" />
+    <attr name="gpMenuButtonStroke" format="reference" />
+    <attr name="gpMenuFilledStroke" format="reference" />
+
+    <style name="GpGameMenu" parent="">
+        <item name="gpMenuHighlight">@drawable/gp_menu_highlight</item>
+        <item name="gpMenuButtonStroke">@color/gp_menu_outline</item>
+        <item name="gpMenuFilledStroke">@color/gp_menu_on_primary</item>
+        <item name="materialAlertDialogTheme">@style/GpGameMenuDialog</item>
+    </style>
+
+    <style name="GpGameMenuDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="alertDialogStyle">@style/GpGameMenuList</item>
+        <item name="buttonBarPositiveButtonStyle">@style/GpGameMenuButton</item>
+        <item name="buttonBarNegativeButtonStyle">@style/GpGameMenuButton</item>
+        <item name="buttonBarNeutralButtonStyle">@style/GpGameMenuNeutral</item>
+    </style>
+
+    <style name="GpGameMenuList" parent="MaterialAlertDialog.Material3">
+        <item name="listItemLayout">@layout/gp_menu_action</item>
+        <item name="singleChoiceItemLayout">@layout/gp_menu_choice</item>
+        <item name="multiChoiceItemLayout">@layout/gp_menu_check</item>
+    </style>
+
+    <style name="GpGameMenuButton" parent="Widget.Material3.Button.TextButton.Dialog">
+        <item name="strokeWidth">3dp</item>
+        <item name="strokeColor">@color/gp_menu_outline</item>
+    </style>
+
+    <style name="GpGameMenuNeutral" parent="Widget.Material3.Button.TextButton.Dialog.Flush">
+        <item name="strokeWidth">3dp</item>
+        <item name="strokeColor">@color/gp_menu_outline</item>
+    </style>
+
+    <style name="GpGameMenuRow" parent="">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:paddingHorizontal">24dp</item>
+        <item name="android:paddingVertical">8dp</item>
+        <item name="android:gravity">start|center_vertical</item>
+        <item name="android:textAppearance">@style/TextAppearance.Material3.BodyLarge</item>
+        <item name="android:textColor">?android:attr/textColorPrimary</item>
+        <item name="android:foreground">?attr/gpMenuHighlight</item>
+    </style>
+</resources>

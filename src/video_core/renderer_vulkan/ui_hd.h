@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "video_core/heuristics/enhancement_policy.h"
+#include "video_core/heuristics/sprite_policy.h"
 
 namespace Vulkan::UiHd {
 
@@ -13,19 +15,10 @@ std::vector<std::uint8_t> DrawGlyphs(const std::u16string& text, int width, int 
                                      bool fitted);
 #endif
 
-// The Android config loader resolves per-title overrides before rendering starts.
-// Keep the four menu levels independent of the fragment shader cache keys.
+using Mode = VideoCore::EnhancementPolicy::Mode;
+using Sprite = VideoCore::EnhancementPolicy::Sprite;
 constexpr std::uint8_t Adaptive = 2;
-inline std::atomic<std::uint8_t> mode{0};
-
-constexpr std::uint8_t Resolve(int level) {
-    switch (level) {
-    case 1: return Adaptive; // Light
-    case 2: return 6;        // Balanced
-    case 3: return 7;        // HD
-    default: return 0;       // Off, including invalid values
-    }
-}
+inline std::atomic<Mode> mode{Mode{}};
 
 // Decide per draw, never by texture address. A menu and a 3D object may share an atlas.
 struct Draw {
@@ -41,31 +34,23 @@ struct Draw {
     bool flat;
     bool original;
     bool alpha_only{};
+    bool overlay_candidate{};
 };
 
-constexpr bool Eligible(const Draw& d) {
-    if (!d.single_plain_texture || !d.clamped || !d.source_over || !d.flat || !d.original ||
-        d.scale_x_eighths < 12 || d.scale_y_eighths < 12 || d.width < 8 || d.height < 8) {
-        return false;
-    }
-    // Large single-channel font sheets are common. Be stricter for colour sprites,
-    // which are more easily confused with scene textures and full-screen effects.
-    const auto limit = d.alpha_mask ? 1024u : 512u;
-    return (d.alpha_mask || d.color_with_alpha) && d.width <= limit && d.height <= limit;
+constexpr bool Eligible(const Draw& d, bool verified = false) {
+    return VideoCore::SpritePolicy::Eligible(d, verified);
 }
 
-constexpr std::uint8_t Select(std::uint8_t requested, const Draw& d) {
-    if (!requested || !Eligible(d))
+constexpr std::uint8_t Select(std::uint8_t requested, const Draw& d, bool verified = false) {
+    if (!requested || !Eligible(d, verified))
         return 0;
+    // A redraw that has no replacement yet uses the same edge sampler as Sharpen.
+    if (!d.clamped || requested == 7)
+        return Adaptive;
     // Alpha masks are common font sheets. Large colour textures are also used
     // for background art, so keep the cheaper Beta 5 path for those.
     if (!d.alpha_mask && (d.width > 256 || d.height > 256))
         return Adaptive;
-    // Treat only atlas-sized pure alpha masks as candidate glyphs. Preserve
-    // the 4.0 selection for small icons, intensity maps and colour art.
-    if (requested == 7 && (!d.alpha_mask || !d.alpha_only || d.width < 256 || d.height < 256 ||
-                           d.scale_x_eighths < 16 || d.scale_y_eighths < 16))
-        return 6;
     return requested;
 }
 

@@ -26,6 +26,11 @@ public:
         this->file.reset();
     }
 
+    AppLoader_NCCH(Core::System& system_, std::unique_ptr<FileUtil::IOFileBase> cia_program,
+                   const std::string& filepath)
+        : AppLoader(system_), base_ncch(std::move(cia_program)), overlay_ncch(&base_ncch),
+          filepath(filepath), filetype(FileType::CIA) {}
+
     ~AppLoader_NCCH();
 
     /**

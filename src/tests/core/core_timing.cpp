@@ -6,10 +6,89 @@
 
 #include <array>
 #include <bitset>
+#include <sstream>
 #include <string>
+#include <boost/archive/binary_iarchive.hpp>
+#include <boost/archive/binary_oarchive.hpp>
 #include "common/file_util.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
+#include "common/thread_queue_list.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/perf_stats.h"
+
+TEST_CASE("Restoring emulated time does not create a limiter backlog", "[core][timing]") {
+    using namespace std::chrono_literals;
+    Core::FrameLimiter limiter{};
+    unsigned waits = 0;
+    limiter.SetWaitCallback([&](auto) { ++waits; });
+    limiter.SetPacingScale(0.99);
+    for (const auto time : {1h, 5h, 2h}) {
+        limiter.ResetTiming(time);
+        CHECK(limiter.LastIntervalEmulated() == 0us);
+        CHECK(limiter.LastIntervalWork() == 0us);
+        CHECK(limiter.LastIntervalCpu() == 0us);
+        CHECK(limiter.GetEmulationSpeed() == 1.0);
+        CHECK(limiter.GetPacingScale() == 0.99);
+        limiter.DoFrameLimiting(time);
+        CHECK(limiter.LastIntervalEmulated() == 0us);
+        CHECK(waits == 0);
+        limiter.DoFrameLimiting(time + 16ms);
+        CHECK(limiter.LastIntervalEmulated() == 16ms);
+        waits = 0;
+    }
+}
+
+TEST_CASE("Temporary speed changes resume pacing after unlimited frames", "[core][timing]") {
+    using namespace std::chrono_literals;
+    const auto saved = Settings::temporary_frame_limit.load();
+    SCOPE_EXIT({ Settings::SetTemporaryFrameLimit(saved); });
+
+    Core::FrameLimiter limiter{};
+    unsigned waits = 0;
+    limiter.SetWaitCallback([&](auto) { ++waits; });
+    auto elapsed = 0s;
+    limiter.ResetTiming(elapsed);
+    for (const double limit : {0.0, 100.0, 0.0, 200.0, 0.0}) {
+        Settings::SetTemporaryFrameLimit(limit);
+        waits = 0;
+        // Advance far enough to require pacing even on slow test hosts.
+        elapsed += 10s;
+        limiter.DoFrameLimiting(elapsed);
+        CHECK(limiter.LastIntervalEmulated() == 10s);
+        CHECK(waits == (limit == 0.0 ? 0u : 1u));
+    }
+}
+
+TEST_CASE("Game frame diagnostics span windows but not session resets", "[core][timing]") {
+    using Window = Core::GameFrameWindow;
+    using namespace std::chrono_literals;
+    Window window;
+    Window::Clock::time_point now{};
+    window.Reset(now, 10);
+    for (u32 i = 1; i <= Window::REPORT_VBLANKS; ++i) {
+        now += 16ms;
+        CHECK(window.Observe(now, 10 + (i + 1) / 2) == (i == Window::REPORT_VBLANKS));
+    }
+    CHECK(window.last_count - window.first_count == 150);
+    CHECK(window.longest == 32ms);
+    CHECK(window.longest_periods == 2);
+    CHECK(window.since_swap == 1);
+    window.Next(now);
+    window.Observe(now += 16ms, 160);
+    window.Observe(now += 64ms, 162);
+    CHECK(window.longest == 96ms);
+    CHECK(window.longest_periods == 3);
+    CHECK(window.longest_end == 2);
+    CHECK(window.last_count - window.first_count == 2);
+    window.Reset(now, 162);
+    window.Observe(now += 1s, 163);
+    CHECK(window.longest == 0ms);
+    CHECK(window.since_swap == 0);
+    CHECK_FALSE(window.Observe(now, 0));
+    CHECK(window.periods == 0);
+}
 
 // Numbers are chosen randomly to make sure the correct one is given.
 static constexpr std::array<u64, 5> CB_IDS{{42, 144, 93, 1026, UINT64_C(0xFFFF7FFFF7FFFF)}};
@@ -43,6 +122,34 @@ static void AdvanceAndCheck(Core::Timing& timing, u32 idx, int downcount, int ex
 
     REQUIRE(decltype(callbacks_ran_flags)().set(idx) == callbacks_ran_flags);
     REQUIRE(downcount == timing.GetTimer(0)->GetDowncount());
+}
+
+TEST_CASE("Instruction budgets consume the timer slice at the selected clock", "[core][timing]") {
+    for (const u32 percent : {25u, 50u, 100u, 125u, 200u}) {
+        for (const u32 multiplier : {1u, 3u}) {
+            CAPTURE(percent, multiplier);
+            Core::Timing timing(1, percent);
+            timing.SetProcessorClockMultiplier(multiplier);
+            const auto timer = timing.GetTimer(0);
+            timer->Advance();
+            timer->SetNextSlice(10000);
+            timer->AddTicks(1); // Leave a fractional tick at non-integral ratios.
+            const auto budget = timer->GetInstructionTicksLeft();
+            REQUIRE(budget > 0);
+            if (percent == 100 && multiplier == 1) {
+                CHECK(budget == static_cast<u64>(timer->GetDowncount()));
+            }
+            if (percent == 100 && multiplier == 3) {
+                CHECK(budget == 29999);
+            }
+            if (percent == 25 && multiplier == 3) {
+                CHECK(budget == 7499);
+            }
+            timer->AddTicks(budget);
+            CHECK(timer->GetDowncount() <= 0);
+            CHECK(timer->GetInstructionTicksLeft() == 0);
+        }
+    }
 }
 
 TEST_CASE("CoreTiming[BasicOrder]", "[core]") {
@@ -231,6 +338,92 @@ TEST_CASE("ClockGovernorPolicy: N3DS throttle, O3DS burst immunity, floor, and s
     const double kept = policy.StepVBlank(2.5, 3.0, 16667, T::NOT_A_MEASURE_US + 1, 1000, 1.0,
                                           false, 1, [](std::size_t, u64&, u64&) {});
     CHECK(kept == 2.5);
+}
+
+TEST_CASE("CoreTiming: AdvanceFast and FireDueEvents match Advance", "[core]") {
+    Core::Timing timing(2, 100);
+    int fired = 0;
+    s64 last_late = -1;
+    Core::TimingEventType* cb = timing.RegisterEvent(
+        "fast_cb", [&](std::uintptr_t, s64 cycles_late) {
+            ++fired;
+            last_late = cycles_late;
+        });
+
+    auto timer0 = timing.GetTimer(0);
+    timer0->Advance();
+    timer0->SetNextSlice(1000);
+    timing.ScheduleEvent(500, cb, 0, 0);
+
+    // Advance partway: no event due yet.
+    timer0->AddTicks(300);
+    REQUIRE_FALSE(timer0->AdvanceFast());
+    REQUIRE(fired == 0);
+
+    // Idle through the rest of the 200-tick window to reach the event.
+    timer0->SetNextSlice(200);
+    timer0->Idle();
+    REQUIRE(timer0->GetIdleTicks() == 200);
+    REQUIRE(timer0->AdvanceFast());
+    REQUIRE(timer0->GetIdleTicks() == 0);
+    REQUIRE(fired == 0);
+    timer0->FireDueEvents();
+    REQUIRE(fired == 1);
+    REQUIRE(last_late == 0);
+}
+
+TEST_CASE("ThreadQueueList: bitmask priority operations and serialization round-trip", "[core]") {
+    Common::ThreadQueueList<int, 64> q;
+    REQUIRE(q.empty());
+    REQUIRE(q.get_first() == 0);
+    REQUIRE(q.pop_first().second == 0);
+    REQUIRE(q.pop_first_better(0).second == 0);
+    REQUIRE(q.pop_first_better(63).second == 0);
+
+    q.prepare(63);
+    q.push_back(63, 100);
+    q.prepare(0);
+    q.push_back(0, 1);
+    q.prepare(24);
+    q.push_back(24, 24);
+    q.push_front(24, 23);
+
+    REQUIRE_FALSE(q.empty());
+    REQUIRE(q.get_first() == 1);
+    // Nothing is strictly better than priority 0.
+    REQUIRE(q.pop_first_better(0).second == 0);
+    // Priority 0 is better than priority 1.
+    auto [p0, v0] = q.pop_first_better(1);
+    REQUIRE(p0 == 0);
+    REQUIRE(v0 == 1);
+    REQUIRE(q.get_first() == 23);
+
+    // Move item from 63 to 10, then round-trip through Boost serialization.
+    q.move(100, 63, 10);
+    REQUIRE(q.get_first() == 100);
+
+    std::stringstream ss;
+    {
+        boost::archive::binary_oarchive oa(ss);
+        oa << q;
+    }
+    Common::ThreadQueueList<int, 64> loaded;
+    {
+        boost::archive::binary_iarchive ia(ss);
+        ia >> loaded;
+    }
+    REQUIRE_FALSE(loaded.empty());
+    REQUIRE(loaded.get_first() == 100);
+    REQUIRE(loaded.pop_first_better(24) == std::pair<unsigned int, int>{10u, 100});
+    REQUIRE(loaded.pop_first() == std::pair<unsigned int, int>{24u, 23});
+    REQUIRE(loaded.pop_first() == std::pair<unsigned int, int>{24u, 24});
+    REQUIRE(loaded.empty());
+    REQUIRE(loaded.get_first() == 0);
+
+    q.remove(10, 100);
+    q.remove(24, 23);
+    q.remove(24, 24);
+    REQUIRE(q.empty());
 }
 
 // TODO: Add tests for multiple timers

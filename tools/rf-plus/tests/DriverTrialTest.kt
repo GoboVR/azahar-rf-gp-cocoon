@@ -11,12 +11,13 @@ fun main() {
         checkDriverSelection(dir)
         checkDriverChanges()
         checkDriverSwitchGate()
+        checkUpgrade(dir)
         val record = File(dir, "custom")
         val system = { DriverTrial.SYSTEM }
         val never: (Boolean) -> Int = { error("Blocked driver attempted") }
         val key = "1 vendor build"
         fun attempt(retry: Boolean = false, candidate: (Boolean) -> Int) =
-            DriverTrial.load(record, key, retry, system, candidate)
+            DriverTrial.load(record, key, retry, system, candidate = candidate)
 
         check(attempt {
             check(it && record.readText() == "running $key")
@@ -53,14 +54,50 @@ fun main() {
             check(it)
             DriverTrial.UNAVAILABLE
         } == DriverTrial.Result(DriverTrial.UNAVAILABLE, DriverTrial.Issue.FAILED))
-        check(DriverTrial.load(record, "new", false, { DriverTrial.UNAVAILABLE }, never)
+        check(DriverTrial.load(record, "new", false, { DriverTrial.UNAVAILABLE }, candidate = never)
             .loader == DriverTrial.UNAVAILABLE)
-        check(DriverTrial.load(File(dir, "missing/trial"), key, false, system, never) ==
+        check(DriverTrial.load(File(dir, "missing/trial"), key, false, system, candidate = never) ==
             DriverTrial.Result(DriverTrial.SYSTEM, DriverTrial.Issue.STORAGE))
         println("PASS driver trial, cache, recovery, isolation, retry, invalidation and storage")
     } finally {
         dir.deleteRecursively()
     }
+}
+
+private fun checkUpgrade(dir: File) {
+    val trial = File(dir, "upgrade")
+    val key = "34588643 test"
+    fun boot(candidate: (Boolean) -> Int) =
+        DriverTrial.load(trial, key, false, { DriverTrial.SYSTEM }, coldStart = true,
+            candidate = candidate)
+    val never: (Boolean) -> Int = { error("Blocked driver attempted") }
+    trial.writeText("fails 34581835 test")
+    check(boot { check(it); DriverTrial.SYSTEM }.issue == DriverTrial.Issue.FAILED)
+    check(trial.readText() == "fails $key")
+    check(boot {
+        check(it && trial.readText() == "running $key")
+        DriverTrial.REQUESTED
+    }.loader == DriverTrial.REQUESTED)
+    repeat(5) { check(boot { check(!it); DriverTrial.REQUESTED }.loader == DriverTrial.REQUESTED) }
+    // A clean failure of the cached loader also gets exactly one new probe.
+    check(boot { check(!it); DriverTrial.SYSTEM }.issue == DriverTrial.Issue.FAILED)
+    check(boot { check(it); DriverTrial.UNAVAILABLE }.issue == DriverTrial.Issue.FAILED)
+    repeat(5) { check(boot(never).issue == DriverTrial.Issue.FAILED) }
+    trial.writeText("fails $key")
+    check(runCatching { boot { error("exit") } }.isFailure)
+    repeat(5) { check(boot(never).issue == DriverTrial.Issue.INTERRUPTED) }
+    check(DriverTrial.load(trial, key, true, { DriverTrial.SYSTEM }) {
+        check(it)
+        DriverTrial.SYSTEM
+    }.issue == DriverTrial.Issue.FAILED)
+    check(boot(never).issue == DriverTrial.Issue.FAILED)
+    trial.writeText("fails $key")
+    check(boot {
+        check(File(dir, "upgrade.new").mkdir())
+        DriverTrial.SYSTEM
+    }.issue == DriverTrial.Issue.STORAGE)
+    check(boot(never).issue == DriverTrial.Issue.INTERRUPTED)
+    println("PASS upgrade recovery, cached loader failure, retry limit, crash and failed publish")
 }
 
 private fun checkDriverSelection(dir: File) {

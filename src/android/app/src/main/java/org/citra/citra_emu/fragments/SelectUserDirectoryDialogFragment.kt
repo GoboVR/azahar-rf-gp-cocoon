@@ -13,7 +13,9 @@ import androidx.lifecycle.ViewModelProvider
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.citra.citra_emu.R
 import org.citra.citra_emu.ui.main.MainActivity
+import org.citra.citra_emu.utils.DirectoryInitialization
 import org.citra.citra_emu.utils.PermissionsHandler
+import org.citra.citra_emu.utils.ciaText
 import org.citra.citra_emu.viewmodel.HomeViewModel
 
 class SelectUserDirectoryDialogFragment(
@@ -33,7 +35,14 @@ class SelectUserDirectoryDialogFragment(
 
         return MaterialAlertDialogBuilder(requireContext())
             .setTitle(title)
-            .setMessage(description)
+            .setMessage(
+                if (DirectoryInitialization.initializationFailed && title == R.string.select_citra_user_folder) {
+                    mainActivity.ciaText(
+                        "无法初始化配置。请检查剩余空间和目录权限，重新选择原目录重试，或选择其他目录。",
+                        "Could not initialize settings. Check free space and permissions, then select the same folder to retry or choose another."
+                    )
+                } else getString(description)
+            )
             .setPositiveButton(android.R.string.ok) { _: DialogInterface, _: Int ->
                 PermissionsHandler.compatibleSelectDirectory(
                     mainActivity.openCitraDirectoryLostPermission

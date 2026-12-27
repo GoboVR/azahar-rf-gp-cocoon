@@ -22,10 +22,18 @@
     <string name="gp_driver_builtin">内置 · %1$s</string>
     <string name="gp_driver_custom">自定义 · %1$s</string>
     <string name="gp_driver_active">当前驱动 · %1$s</string>
+    <string name="gp_driver_retry">重试已安装的驱动</string>
+    <string name="gp_driver_pending_changes">请先退出驱动管理，完成待处理的更改后再重试。</string>
+    <string name="gp_driver_fallback">驱动加载失败，当前为%1$s。可在 GPU 驱动管理中重试。</string>
+    <string name="gp_shader_missing">%1$s 不可用，请重新下载着色器包或选择其他着色器。</string>
+    <string name="gp_precise_shader_math">SPIR-V 精确计算</string>
+    <string name="gp_precise_shader_math_description">保留顶点和深度计算顺序，尝试减少模型接缝。可能降低性能并触发着色器重建，建议按游戏开启。</string>
+    <string name="gp_state_revision">%1$s · 核心修订不同</string>
     <string name="gp_driver_failed">%1$s 加载失败，重新选择可重试。</string>
     <string name="gp_driver_interrupted">%1$s 上次检测中断，已跳过。重新选择可重试。</string>
     <string name="gp_driver_invalid">%1$s 文件不完整或不兼容。</string>
     <string name="gp_driver_storage">无法保存 %1$s 的检测记录。</string>
+    <string name="gp_driver_recovery">GPU 驱动目录恢复失败，请检查存储空间和权限后重启应用。</string>
     <string name="gp_driver_pending">启动游戏后可查看 GPU 型号和 Vulkan 驱动版本。</string>
     <string name="gp_driver_last">最近运行 · %1$s</string>
     <string name="gp_driver_not_applied">未应用所选驱动，当前为 %1$s。</string>
@@ -229,8 +237,8 @@
     <string name="delay_render_thread_description">仅在少数动态帧率游戏出现性能问题时尝试。通常保持 0 即可。</string>
     <string name="advanced">高级选项</string>
     <string name="texture_sampling_name">纹理采样方式</string>
-    <string name="gp_sampling_smart">智能采样（GP）</string>
-    <string name="gp_sampling_sharp">锐利线性（GP）</string>
+    <string name="gp_sampling_smart">智能采样</string>
+    <string name="gp_sampling_sharp">锐利线性</string>
     <string name="texture_sampling_description">使用 Vulkan 时，智能采样会平滑识别到的 2D 图像，减少相邻图块串色。锐利线性在放大时保留更清晰的像素边缘。其他纹理均由游戏控制。</string>
     <string name="shaders_accurate_mul">精确乘法运算</string>
     <string name="shaders_accurate_mul_description">可修复部分游戏的图形错误，可能降低性能。重启游戏生效。</string>
@@ -247,7 +255,7 @@
     <string name="expand_to_cutout_area">扩展到裁剪区域</string>
     <string name="expand_to_cutout_area_description">扩大显示区域以包含裁剪（或切口）区域。</string>
     <string name="internal_resolution">内部分辨率</string>
-    <string name="internal_resolution_description">倍率越高，3D 画面越清晰。游戏掉帧时优先降低此项。</string>
+    <string name="internal_resolution_description">提高倍率让 3D 模型更清晰，掉帧时可降低。Vulkan 下文字和图标仍模糊时，可将纹理采样设为「GP 智能增强」。</string>
     <string name="internal_resolution_setting_auto">自动（屏幕大小）</string>
     <string name="internal_resolution_setting_1x">原生（400x240）</string>
     <string name="internal_resolution_setting_scaled">%1$s 倍（%2$dx%3$d）</string>
@@ -837,4 +845,23 @@
     <string name="emulation_occupied_quicksave_slot">快速保存 - %1$tF %1$tR</string>
     <string name="quickload_not_found">没有可用的快速保存。</string>
 
-    </resources>
+    <string name="latency_and_run_ahead">输入延迟与帧预运行</string>
+    <string name="latency_mode">延迟模式</string>
+    <string name="latency_mode_restart">当前为%1$s，重启游戏后切换</string>
+    <string name="latency_mode_description">低延迟会自动调整每帧开始的时间，缩短按键到画面响应的间隔。超低延迟需要 Android 13 及以上和支持的高刷新率屏幕。切入或退出超低延迟需重启游戏。</string>
+    <string name="latency_mode_standard">标准</string>
+    <string name="latency_mode_low_latency">低延迟（自动调整帧延时）</string>
+    <string name="latency_mode_direct_front_buffer">超低延迟（直接前缓冲，实验性）</string>
+    <string name="latency_mode_low_short">低延迟</string>
+    <string name="latency_mode_ultra_short">超低延迟</string>
+    <string name="run_ahead_short">帧预运行</string>
+    <string name="run_ahead_frames">帧预运行（实验性）</string>
+    <string name="run_ahead_frames_description">提前模拟 1 至 2 帧，减少游戏自身的输入延迟。建议先试 1 帧，画面回跳或掉帧时请降低档位或关闭。CPU 性能不足或开启 60/120 帧补丁时会自动停用。</string>
+    <string name="run_ahead_frames_off">关闭</string>
+    <string name="run_ahead_frames_1">1 帧</string>
+    <string name="run_ahead_frames_2">2 帧</string>
+    <string name="savestate_risk_dialog_title">即时存档可能不兼容</string>
+    <string name="savestate_risk_dialog_message">读取这份即时存档可能导致游戏异常或闪退。\n\n%1$s\n\n建议优先使用游戏内存档。仍要读取吗？</string>
+    <string name="savestate_risk_default_reason">创建这份即时存档时使用的版本或配置与当前不同。</string>
+    <string name="savestate_load_anyway">仍然读取</string>
+</resources>

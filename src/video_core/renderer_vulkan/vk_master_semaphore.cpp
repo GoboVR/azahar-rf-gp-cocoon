@@ -120,6 +120,7 @@ void MasterSemaphoreTimeline::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore
 
     try {
         instance.GetGraphicsQueue().submit(submit_info);
+        submitted_tick.store(signal_value, std::memory_order_relaxed);
     } catch (const vk::SystemError& error) {
         GpuFault::Driver("timeline submit", error.code().value(), error.what());
         throw GpuFault::Cancelled{};
@@ -188,6 +189,7 @@ void MasterSemaphoreFence::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore wa
 
     try {
         instance.GetGraphicsQueue().submit(submit_info, fence);
+        submitted_tick.store(signal_value, std::memory_order_relaxed);
     } catch (const vk::SystemError& error) {
         GpuFault::Driver("fence submit", error.code().value(), error.what());
         throw GpuFault::Cancelled{};

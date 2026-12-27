@@ -33,7 +33,7 @@ internal object CrashFeedback {
         val memory = ActivityManager.MemoryInfo()
         context.getSystemService(ActivityManager::class.java)?.getMemoryInfo(memory)
         CrashReport.prepare(file, Build.MODEL, Build.VERSION.SDK_INT, memory.totalMem / 1048576,
-            if (BuildConfig.APPLICATION_ID == "io.github.baruabee.azahar.gp") "solo" else "main")
+            if (BuildUtil.isGpStandalone) "solo" else "main")
     }.getOrNull()
 
     fun check(activity: FragmentActivity) {

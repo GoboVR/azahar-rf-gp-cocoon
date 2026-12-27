@@ -25,7 +25,9 @@ namespace VideoCore {
 
 RendererBase::RendererBase(Core::System& system_, Frontend::EmuWindow& window,
                            Frontend::EmuWindow* secondary_window_)
-    : system{system_}, render_window{window}, secondary_window{secondary_window_} {}
+    : system{system_}, render_window{window}, secondary_window{secondary_window_} {
+    screen_filter_status.store(0, std::memory_order_relaxed);
+}
 
 RendererBase::~RendererBase() = default;
 

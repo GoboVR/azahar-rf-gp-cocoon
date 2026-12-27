@@ -27,6 +27,7 @@ import kotlinx.coroutines.withContext
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
+import org.citra.citra_emu.activities.EmulationActivity
 import org.citra.citra_emu.databinding.DialogProgressBarBinding
 import org.citra.citra_emu.display.ScreenLayout
 import org.citra.citra_emu.display.StereoMode
@@ -121,6 +122,8 @@ class SettingsFragmentPresenter(
             CitraSettings.SECTION_CONTROLS -> addControlsSettings(sl)
 
             CitraSettings.SECTION_RENDERER -> addGraphicsSettings(sl)
+            GRAPHICS_MANUAL -> addManualGraphics(sl)
+            GRAPHICS_GP -> addGpGraphics(sl)
             GRAPHICS_DISPLAY -> addDisplaySettings(sl)
             GRAPHICS_PERFORMANCE -> addGraphicsPerformance(sl)
             GRAPHICS_COMPATIBILITY -> addGraphicsCompatibility(sl)
@@ -178,7 +181,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_general,
-                    0,
+                    R.string.gp_hint_preferences_general,
                     R.drawable.ic_general_settings,
                     CitraSettings.SECTION_CORE
                 )
@@ -186,7 +189,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_system,
-                    0,
+                    R.string.gp_hint_preferences_system,
                     R.drawable.ic_system_settings,
                     CitraSettings.SECTION_SYSTEM
                 )
@@ -194,7 +197,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_camera,
-                    0,
+                    R.string.gp_hint_preferences_camera,
                     R.drawable.ic_camera_settings,
                     CitraSettings.SECTION_CAMERA
                 )
@@ -202,7 +205,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_controls,
-                    0,
+                    R.string.gp_hint_preferences_controls,
                     R.drawable.ic_controls_settings,
                     CitraSettings.SECTION_CONTROLS
                 )
@@ -210,7 +213,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_graphics,
-                    0,
+                    R.string.gp_hint_preferences_graphics,
                     R.drawable.ic_graphics,
                     CitraSettings.SECTION_RENDERER
                 )
@@ -218,7 +221,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_layout,
-                    0,
+                    R.string.gp_hint_preferences_layout,
                     R.drawable.ic_fit_screen,
                     CitraSettings.SECTION_LAYOUT
                 )
@@ -226,7 +229,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_network,
-                    0,
+                    R.string.gp_hint_preferences_network,
                     R.drawable.ic_network,
                     CitraSettings.SECTION_NETWORK
                 )
@@ -234,7 +237,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_audio,
-                    0,
+                    R.string.gp_hint_preferences_audio,
                     R.drawable.ic_audio,
                     CitraSettings.SECTION_AUDIO
                 )
@@ -242,7 +245,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.preferences_debug,
-                    0,
+                    R.string.gp_hint_preferences_debug,
                     R.drawable.ic_code,
                     CitraSettings.SECTION_DEBUG
                 )
@@ -255,7 +258,8 @@ class SettingsFragmentPresenter(
                     } else {
                         R.string.reset_all_settings
                     },
-                    0,
+                    if (isPerApp) R.string.reset_settings_to_global_description
+                    else R.string.reset_all_settings_description,
                     false,
                     R.drawable.ic_restore,
                     {
@@ -383,7 +387,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     BooleanSetting.NEW_3DS,
                     R.string.new_3ds,
-                    0,
+                    R.string.gp_hint_new_3ds,
                     BooleanSetting.NEW_3DS.key,
                     BooleanSetting.NEW_3DS.defaultValue
                 )
@@ -393,7 +397,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     BooleanSetting.LLE_APPLETS,
                     R.string.lle_applets,
-                    0,
+                    R.string.gp_hint_lle_applets,
                     BooleanSetting.LLE_APPLETS.key,
                     BooleanSetting.LLE_APPLETS.defaultValue
                 )
@@ -434,7 +438,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.emulated_region,
-                    0,
+                    R.string.gp_hint_emulated_region,
                     R.array.regionNames,
                     R.array.regionValues,
                     getValue = {
@@ -470,7 +474,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.country,
-                    0,
+                    R.string.gp_hint_country,
                     countries.map { it.first }.toTypedArray(),
                     countries.map { it.second }.toTypedArray(),
                     getValue = {
@@ -490,7 +494,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.emulated_language,
-                    0,
+                    R.string.gp_hint_emulated_language,
                     R.array.languageNames,
                     R.array.languageValues,
                     getValue = { SystemSaveGame.getSystemLanguage() },
@@ -502,7 +506,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.username,
-                    0,
+                    R.string.gp_hint_username,
                     null,
                     "AZAHAR",
                     10,
@@ -515,7 +519,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.play_coins,
-                    0,
+                    R.string.gp_hint_play_coins,
                     0,
                     300,
                     "",
@@ -539,7 +543,7 @@ class SettingsFragmentPresenter(
             add(
                 RunnableSetting(
                     R.string.console_id,
-                    0,
+                    R.string.gp_hint_console_id,
                     false,
                     0,
                     { settingsAdapter.onClickRegenerateConsoleId() },
@@ -549,7 +553,7 @@ class SettingsFragmentPresenter(
             add(
                 RunnableSetting(
                     R.string.mac_address,
-                    0,
+                    R.string.gp_hint_mac_address,
                     false,
                     0,
                     { settingsAdapter.onClickRegenerateMAC() },
@@ -563,7 +567,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.birthday_month,
-                    0,
+                    R.string.gp_hint_birthday_month,
                     R.array.months,
                     R.array.monthValues,
                     getValue = { SystemSaveGame.getBirthday()[0].toInt() },
@@ -589,7 +593,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.birthday_day,
-                    0,
+                    R.string.gp_hint_birthday_day,
                     dayArray,
                     dayArray,
                     getValue = { SystemSaveGame.getBirthday()[1].toString() },
@@ -773,7 +777,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.CAMERA_INNER_FLIP,
                     R.string.image_flip,
-                    0,
+                    R.string.gp_hint_image_flip,
                     R.array.cameraFlipNames,
                     R.array.cameraDeviceValues,
                     IntSetting.CAMERA_INNER_FLIP.key,
@@ -813,7 +817,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.CAMERA_OUTER_LEFT_FLIP,
                     R.string.image_flip,
-                    0,
+                    R.string.gp_hint_image_flip,
                     R.array.cameraFlipNames,
                     R.array.cameraDeviceValues,
                     IntSetting.CAMERA_OUTER_LEFT_FLIP.key,
@@ -853,7 +857,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.CAMERA_OUTER_RIGHT_FLIP,
                     R.string.image_flip,
-                    0,
+                    R.string.gp_hint_image_flip,
                     R.array.cameraFlipNames,
                     R.array.cameraDeviceValues,
                     IntSetting.CAMERA_OUTER_RIGHT_FLIP.key,
@@ -975,6 +979,7 @@ class SettingsFragmentPresenter(
             val name = activity.getString(R.string.shader_folder_retroarch) + "/" +
                 preset.removeSuffix(".slangp")
             return when {
+                !ShaderPack.available(preset) -> activity.getString(R.string.gp_shader_missing, name)
                 stereoscopyOn() -> activity.getString(R.string.shader_preset_3d_off_only, name)
                 else -> name
             }
@@ -999,11 +1004,12 @@ class SettingsFragmentPresenter(
                 NativeLibrary.getPostProcessingShaders().toList()
             }
             val presets = if (usable && ShaderPack.isDownloaded) {
-                withContext(Dispatchers.IO) { ShaderPack.presets() }
+                withContext(Dispatchers.IO) { ShaderPack.presets().ifEmpty { null } }
             } else {
                 null
             }
             val preset = editingSettings.get(StringSetting.SHADER_PRESET)
+                .takeIf { it in presets.orEmpty() }.orEmpty()
             val shader = editingSettings.get(StringSetting.PP_SHADER_NAME)
             ShaderBrowser(
                 activity,
@@ -1186,13 +1192,7 @@ class SettingsFragmentPresenter(
 
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         setSectionTitle(R.string.preferences_graphics)
-        val filterOn = editingSettings.get(IntSetting.TEXTURE_FILTER) != 0
-        val nearest = editingSettings.get(IntSetting.TEXTURE_SAMPLING) == 1
-        val fontOn = editingSettings.get(IntSetting.UI_HD_LEVEL) in 1..3
-        val presetSupported = NativeLibrary.isShaderPresetSupported()
-        val presetSelected = presetSupported && editingSettings.get(StringSetting.SHADER_PRESET).isNotEmpty()
-        val postSelected = (presetSelected && !stereoscopyOn()) ||
-            !isNoShader(editingSettings.get(StringSetting.PP_SHADER_NAME))
+        val smart = editingSettings.get(IntSetting.TEXTURE_SAMPLING) == IntSetting.GP_ENHANCED
 
         sl.apply {
             add(HeaderSetting(R.string.gp_graphics_quality))
@@ -1210,87 +1210,11 @@ class SettingsFragmentPresenter(
                     ownValues = RESOLUTION_FACTORS
                 )
             )
-            add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.BOTTOM_RESOLUTION_FACTOR,
-                    R.string.bottom_resolution,
-                    R.string.bottom_resolution_description,
-                    0,
-                    0,
-                    IntSetting.BOTTOM_RESOLUTION_FACTOR.key,
-                    IntSetting.BOTTOM_RESOLUTION_FACTOR.defaultValue,
-                    ownChoices = BOTTOM_RESOLUTION_FACTORS.map {
-                        bottomResolutionName(it)
-                    }.toTypedArray(),
-                    ownValues = BOTTOM_RESOLUTION_FACTORS
-                )
-            )
-            add(graphicsSwitch(
-                BooleanSetting.DYNAMIC_RESOLUTION, R.string.dynamic_resolution,
-                R.string.dynamic_resolution_description
+            add(SubmenuSetting(
+                R.string.gp_manual_2d,
+                if (smart) R.string.gp_smart_texture_summary else R.string.gp_manual_2d_summary,
+                R.drawable.ic_graphics, GRAPHICS_MANUAL
             ))
-
-            add(HeaderSetting(R.string.gp_graphics_enhancement))
-            add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.UI_HD_LEVEL,
-                    R.string.gp_ui_hd,
-                    if (fontOn && (filterOn || nearest)) {
-                        R.string.gp_font_sampling_conflict
-                    } else {
-                        R.string.gp_font_summary
-                    },
-                    R.array.gp_ui_hd_modes,
-                    R.array.gp_ui_hd_values,
-                    IntSetting.UI_HD_LEVEL.key,
-                    IntSetting.UI_HD_LEVEL.defaultValue,
-                    getValue = { editingSettings.get(IntSetting.UI_HD_LEVEL).takeIf { it in 0..3 } ?: 0 }
-                )
-            )
-            add(graphicsChoice(
-                IntSetting.TEXTURE_SAMPLING, R.string.texture_sampling_name,
-                if (editingSettings.get(BooleanSetting.HW_SHADER)) R.string.gp_sampling_summary
-                else R.string.gp_sampling_requires_hw,
-                R.array.textureSamplingNames, R.array.textureSamplingValues
-            ))
-            add(graphicsChoice(
-                IntSetting.TEXTURE_FILTER, R.string.texture_filter_name,
-                R.string.gp_filter_summary, R.array.textureFilterNames, R.array.textureFilterValues
-            ))
-
-            add(HeaderSetting(R.string.gp_graphics_output))
-            // Keep the saved upscaler editable even when a shader takes priority.
-            add(graphicsChoice(
-                IntSetting.SCREEN_UPSCALING, R.string.screen_upscaling,
-                if (postSelected) R.string.gp_upscaling_overridden else R.string.gp_upscaling_summary,
-                R.array.screenUpscalingNames, R.array.screenUpscalingValues
-            ))
-            if (!postSelected && editingSettings.get(IntSetting.SCREEN_UPSCALING) != 0) {
-                add(graphicsSlider(
-                    IntSetting.SCREEN_UPSCALING_SHARPNESS, R.string.screen_upscaling_sharpness,
-                    R.string.screen_upscaling_sharpness_description, 0, 200
-                ))
-                add(graphicsSwitch(
-                    BooleanSetting.SCREEN_UPSCALING_BOTTOM, R.string.screen_upscaling_bottom,
-                    R.string.screen_upscaling_bottom_description
-                ))
-            }
-            add(
-                RunnableSetting(
-                    R.string.post_processing_shader,
-                    when {
-                        !presetSupported -> R.string.post_processing_shader_description
-                        stereoscopyOn() -> R.string.gp_post_stereo
-                        else -> R.string.post_processing_shader_description_presets
-                    },
-                    true,
-                    0,
-                    { openShaderBrowser() },
-                    { postProcessingShaderValue() }
-                )
-            )
 
             add(HeaderSetting(R.string.advanced))
             add(SubmenuSetting(
@@ -1320,18 +1244,142 @@ class SettingsFragmentPresenter(
         }
     }
 
+    private fun addManualGraphics(sl: ArrayList<SettingsItem>) {
+        setSectionTitle(R.string.gp_manual_2d)
+        val sampling = IntSetting.TEXTURE_SAMPLING
+        val gp = editingSettings.get(sampling) == IntSetting.GP_ENHANCED
+        val running = EmulationActivity.isRunning()
+        // GP allocates resources at startup. Keep the other sampling modes live.
+        val ordinaryOnly = !gp && running
+        sl.add(SingleChoiceSetting(
+            editingSettings, sampling, R.string.texture_sampling_name,
+            if (running) R.string.gp_sampling_running else R.string.gp_sampling_summary,
+            R.array.textureSamplingNames, R.array.textureSamplingValues,
+            sampling.key, sampling.defaultValue,
+            ownValues = if (ordinaryOnly) IntArray(IntSetting.GP_ENHANCED) { it } else null,
+            isEnabled = !gp || !running,
+            disabledMessage = R.string.setting_not_editable_description,
+            ownChoices = if (ordinaryOnly) settingsActivity.resources
+                .getStringArray(R.array.textureSamplingNames).dropLast(1).toTypedArray() else null
+        ))
+        sl.add(graphicsChoice(
+            IntSetting.TEXTURE_FILTER, R.string.texture_filter_name,
+            if (gp) R.string.gp_smart_filter_saved else R.string.gp_filter_summary,
+            R.array.textureFilterNames, R.array.textureFilterValues
+        ).apply {
+            if (running && editingSettings.filterControlsSampling()) {
+                isEnabled = false
+                disabledMessage = R.string.setting_not_editable_description
+            }
+        })
+        sl.add(SubmenuSetting(
+            R.string.gp_enhancement_settings,
+            if (gp) R.string.gp_active_summary else R.string.gp_inactive_summary,
+            R.drawable.ic_graphics, GRAPHICS_GP
+        ))
+    }
+
+    private fun addGpGraphics(sl: ArrayList<SettingsItem>) {
+        setSectionTitle(R.string.gp_enhancement_settings)
+        val gp = editingSettings.get(IntSetting.TEXTURE_SAMPLING) == IntSetting.GP_ENHANCED
+        sl.add(graphicsChoice(
+            IntSetting.GP_BASE_SAMPLING, R.string.gp_base_sampling, R.string.gp_base_summary,
+            R.array.gp_base_sampling_names, R.array.gp_base_sampling_values
+        ))
+        sl.add(graphicsChoice(
+            IntSetting.GP_FONT_MODE, R.string.gp_font_mode,
+            if (gp) R.string.gp_font_summary else R.string.gp_inactive_summary,
+            R.array.gp_font_modes, R.array.gp_font_values
+        ))
+        sl.add(graphicsChoice(
+            IntSetting.GP_SPRITE_MODE, R.string.gp_sprite_mode, R.string.gp_sprite_summary,
+            R.array.gp_sprite_modes, R.array.gp_sprite_values
+        ))
+        sl.add(graphicsChoice(
+            IntSetting.GP_AI_MODE, R.string.gp_ai_mode,
+            if (editingSettings.get(IntSetting.GP_SPRITE_MODE) == 1)
+                R.string.gp_ai_summary else R.string.gp_ai_saved,
+            R.array.gp_ai_modes, R.array.gp_ai_values
+        ))
+        sl.add(graphicsSwitch(
+            BooleanSetting.GP_ATLAS_ISOLATION, R.string.gp_atlas_isolation, R.string.gp_atlas_summary
+        ))
+    }
+
     private fun addDisplaySettings(sl: ArrayList<SettingsItem>) {
         setSectionTitle(R.string.gp_display_options)
+        val presetSupported = NativeLibrary.isShaderPresetSupported()
+        val presetSelected = presetSupported &&
+            ShaderPack.available(editingSettings.get(StringSetting.SHADER_PRESET))
+        val stereo = stereoscopyOn()
+        val postSelected = (presetSelected && !stereo) ||
+            (stereo && StereoMode.from(editingSettings.get(IntSetting.STEREOSCOPIC_3D_MODE)).combinesEyes) ||
+            !isNoShader(editingSettings.get(StringSetting.PP_SHADER_NAME))
+
+        sl.apply {
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.BOTTOM_RESOLUTION_FACTOR,
+                    R.string.bottom_resolution,
+                    R.string.bottom_resolution_description,
+                    0,
+                    0,
+                    IntSetting.BOTTOM_RESOLUTION_FACTOR.key,
+                    IntSetting.BOTTOM_RESOLUTION_FACTOR.defaultValue,
+                    ownChoices = BOTTOM_RESOLUTION_FACTORS.map {
+                        bottomResolutionName(it)
+                    }.toTypedArray(),
+                    ownValues = BOTTOM_RESOLUTION_FACTORS
+                )
+            )
+            add(graphicsSwitch(
+                BooleanSetting.DYNAMIC_RESOLUTION, R.string.dynamic_resolution,
+                R.string.dynamic_resolution_description
+            ))
+
+            add(HeaderSetting(R.string.gp_graphics_output))
+            // Keep the saved upscaler editable even when a shader takes priority.
+            add(graphicsChoice(
+                IntSetting.SCREEN_UPSCALING, R.string.screen_upscaling,
+                if (postSelected) R.string.gp_upscaling_overridden else R.string.gp_upscaling_summary,
+                R.array.screenUpscalingNames, R.array.screenUpscalingValues
+            ))
+            if (editingSettings.get(IntSetting.SCREEN_UPSCALING) != 0) {
+                add(graphicsSlider(
+                    IntSetting.SCREEN_UPSCALING_SHARPNESS, R.string.screen_upscaling_sharpness,
+                    R.string.screen_upscaling_sharpness_description, 0, 200
+                ))
+                add(graphicsSwitch(
+                    BooleanSetting.SCREEN_UPSCALING_BOTTOM, R.string.screen_upscaling_bottom,
+                    R.string.screen_upscaling_bottom_description
+                ))
+            }
+            add(graphicsSwitch(
+                BooleanSetting.SCREEN_SUPERSAMPLING, R.string.screen_supersampling,
+                R.string.screen_supersampling_description
+            ))
+            add(
+                RunnableSetting(
+                    R.string.post_processing_shader,
+                    when {
+                        !presetSupported -> R.string.post_processing_shader_description
+                        stereoscopyOn() -> R.string.gp_post_stereo
+                        else -> R.string.post_processing_shader_description_presets
+                    },
+                    true,
+                    0,
+                    { openShaderBrowser() },
+                    { postProcessingShaderValue() }
+                )
+            )
+        }
         sl.add(graphicsSlider(
             IntSetting.OUTPUT_RESOLUTION, R.string.output_resolution,
             R.string.output_resolution_description, 30, 100
         ))
         sl.add(graphicsSwitch(
             BooleanSetting.LINEAR_FILTERING, R.string.linear_filtering, R.string.linear_filtering_description
-        ))
-        sl.add(graphicsSwitch(
-            BooleanSetting.SCREEN_SUPERSAMPLING, R.string.screen_supersampling,
-            R.string.screen_supersampling_description
         ))
         sl.add(graphicsSwitch(
             BooleanSetting.USE_INTEGER_SCALING, R.string.use_integer_scaling,
@@ -1341,6 +1389,14 @@ class SettingsFragmentPresenter(
 
     private fun addGraphicsPerformance(sl: ArrayList<SettingsItem>) {
         setSectionTitle(R.string.gp_performance)
+        sl.add(graphicsChoice(
+            IntSetting.LATENCY_MODE, R.string.latency_mode, R.string.latency_mode_description,
+            R.array.latencyModeNames, R.array.latencyModeValues
+        ))
+        sl.add(graphicsChoice(
+            IntSetting.RUN_AHEAD_FRAMES, R.string.run_ahead_frames, R.string.run_ahead_frames_description,
+            R.array.runAheadFramesNames, R.array.runAheadFramesValues
+        ))
         sl.add(graphicsSwitch(
             BooleanSetting.ASYNC_SHADERS, R.string.async_shaders, R.string.async_shaders_description
         ))
@@ -1382,6 +1438,12 @@ class SettingsFragmentPresenter(
             BooleanSetting.SHADERS_ACCURATE_MUL, R.string.shaders_accurate_mul,
             R.string.shaders_accurate_mul_description
         ))
+        if (editingSettings.get(BooleanSetting.SPIRV_SHADER_GEN)) {
+            sl.add(graphicsSwitch(
+                BooleanSetting.PRECISE_SHADER_MATH, R.string.gp_precise_shader_math,
+                R.string.gp_precise_shader_math_description
+            ))
+        }
         // Some games benefit from this even with stereoscopic display switched off.
         sl.add(graphicsSwitch(
             BooleanSetting.DISABLE_RIGHT_EYE_RENDER, R.string.disable_right_eye_render,
@@ -1463,7 +1525,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.ORIENTATION_OPTION,
                     R.string.layout_screen_orientation,
-                    0,
+                    R.string.gp_hint_layout_screen_orientation,
                     R.array.screenOrientations,
                     R.array.screenOrientationValues,
                     IntSetting.ORIENTATION_OPTION.key,
@@ -1485,7 +1547,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.SCREEN_LAYOUT,
                     R.string.emulation_switch_screen_layout,
-                    0,
+                    R.string.gp_hint_emulation_switch_screen_layout,
                     R.array.landscapeLayouts,
                     R.array.landscapeLayoutValues,
                     IntSetting.SCREEN_LAYOUT.key,
@@ -1497,7 +1559,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     BooleanSetting.UPRIGHT_SCREEN,
                     R.string.emulation_rotate_upright,
-                    0,
+                    R.string.gp_hint_emulation_rotate_upright,
                     BooleanSetting.UPRIGHT_SCREEN.key,
                     BooleanSetting.UPRIGHT_SCREEN.defaultValue
                 )
@@ -1519,7 +1581,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_SCREEN_LAYOUT,
                     R.string.emulation_switch_portrait_layout,
-                    0,
+                    R.string.gp_hint_emulation_switch_portrait_layout,
                     R.array.portraitLayouts,
                     R.array.portraitLayoutValues,
                     IntSetting.PORTRAIT_SCREEN_LAYOUT.key,
@@ -1564,7 +1626,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.ASPECT_RATIO,
                     R.string.emulation_aspect_ratio,
-                    0,
+                    R.string.gp_hint_emulation_aspect_ratio,
                     R.array.aspectRatioNames,
                     R.array.aspectRatioValues,
                     IntSetting.ASPECT_RATIO.key,
@@ -1635,7 +1697,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     FloatSetting.BACKGROUND_RED,
                     R.string.bg_red,
-                    0,
+                    R.string.gp_hint_bg_red,
                     0,
                     255,
                     "",
@@ -1647,7 +1709,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     FloatSetting.BACKGROUND_GREEN,
                     R.string.bg_green,
-                    0,
+                    R.string.gp_hint_bg_green,
                     0,
                     255,
                     "",
@@ -1659,7 +1721,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     FloatSetting.BACKGROUND_BLUE,
                     R.string.bg_blue,
-                    0,
+                    R.string.gp_hint_bg_blue,
                     0,
                     255,
                     "",
@@ -1677,7 +1739,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.emulation_landscape_custom_layout,
-                    0,
+                    R.string.gp_hint_emulation_landscape_custom_layout,
                     R.drawable.ic_fit_screen,
                     CitraSettings.SECTION_CUSTOM_LANDSCAPE
                 )
@@ -1685,7 +1747,7 @@ class SettingsFragmentPresenter(
             add(
                 SubmenuSetting(
                     R.string.emulation_portrait_custom_layout,
-                    0,
+                    R.string.gp_hint_emulation_portrait_custom_layout,
                     R.drawable.ic_portrait_fit_screen,
                     CitraSettings.SECTION_CUSTOM_PORTRAIT
                 )
@@ -1703,7 +1765,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     BooleanSetting.PERF_OVERLAY_ENABLE,
                     R.string.performance_overlay_enable,
-                    0,
+                    R.string.gp_hint_performance_overlay_enable,
                     BooleanSetting.PERF_OVERLAY_ENABLE.key,
                     BooleanSetting.PERF_OVERLAY_ENABLE.defaultValue
                 )
@@ -1810,7 +1872,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.LANDSCAPE_TOP_X,
                     R.string.emulation_custom_layout_x,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_x,
                     0,
                     getLargerDimension(),
                     "px",
@@ -1823,7 +1885,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.LANDSCAPE_TOP_Y,
                     R.string.emulation_custom_layout_y,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_y,
                     0,
                     getSmallerDimension(),
                     "px",
@@ -1836,7 +1898,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.LANDSCAPE_TOP_WIDTH,
                     R.string.emulation_custom_layout_width,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_width,
                     0,
                     getLargerDimension(),
                     "px",
@@ -1849,7 +1911,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.LANDSCAPE_TOP_HEIGHT,
                     R.string.emulation_custom_layout_height,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_height,
                     0,
                     getSmallerDimension(),
                     "px",
@@ -1863,7 +1925,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.LANDSCAPE_BOTTOM_X,
                     R.string.emulation_custom_layout_x,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_x,
                     0,
                     getLargerDimension(),
                     "px",
@@ -1876,7 +1938,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.LANDSCAPE_BOTTOM_Y,
                     R.string.emulation_custom_layout_y,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_y,
                     0,
                     getSmallerDimension(),
                     "px",
@@ -1889,7 +1951,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.LANDSCAPE_BOTTOM_WIDTH,
                     R.string.emulation_custom_layout_width,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_width,
                     0,
                     getLargerDimension(),
                     "px",
@@ -1902,7 +1964,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.LANDSCAPE_BOTTOM_HEIGHT,
                     R.string.emulation_custom_layout_height,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_height,
                     0,
                     getSmallerDimension(),
                     "px",
@@ -1922,7 +1984,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_TOP_X,
                     R.string.emulation_custom_layout_x,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_x,
                     0,
                     getSmallerDimension(),
                     "px",
@@ -1935,7 +1997,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_TOP_Y,
                     R.string.emulation_custom_layout_y,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_y,
                     0,
                     getLargerDimension(),
                     "px",
@@ -1948,7 +2010,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_TOP_WIDTH,
                     R.string.emulation_custom_layout_width,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_width,
                     0,
                     getSmallerDimension(),
                     "px",
@@ -1961,7 +2023,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_TOP_HEIGHT,
                     R.string.emulation_custom_layout_height,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_height,
                     0,
                     getLargerDimension(),
                     "px",
@@ -1975,7 +2037,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_BOTTOM_X,
                     R.string.emulation_custom_layout_x,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_x,
                     0,
                     getSmallerDimension(),
                     "px",
@@ -1988,7 +2050,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_BOTTOM_Y,
                     R.string.emulation_custom_layout_y,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_y,
                     0,
                     getLargerDimension(),
                     "px",
@@ -2001,7 +2063,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_BOTTOM_WIDTH,
                     R.string.emulation_custom_layout_width,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_width,
                     0,
                     getSmallerDimension(),
                     "px",
@@ -2014,7 +2076,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.PORTRAIT_BOTTOM_HEIGHT,
                     R.string.emulation_custom_layout_height,
-                    0,
+                    R.string.gp_hint_emulation_custom_layout_height,
                     0,
                     getLargerDimension(),
                     "px",
@@ -2059,7 +2121,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     FloatSetting.AUDIO_VOLUME,
                     R.string.audio_volume,
-                    0,
+                    R.string.gp_hint_audio_volume,
                     0,
                     100,
                     "%",
@@ -2103,7 +2165,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.AUDIO_INPUT_TYPE,
                     R.string.audio_input_type,
-                    0,
+                    R.string.gp_hint_audio_input_type,
                     R.array.audioInputTypeNames,
                     R.array.audioInputTypeValues,
                     IntSetting.AUDIO_INPUT_TYPE.key,
@@ -2115,7 +2177,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.sound_output_mode,
-                    0,
+                    R.string.gp_hint_sound_output_mode,
                     R.array.soundOutputModes,
                     R.array.soundOutputModeValues,
                     getValue = { SystemSaveGame.getSoundOutputMode() },
@@ -2134,7 +2196,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     IntSetting.CPU_CLOCK_SPEED,
                     R.string.cpu_clock_speed,
-                    0,
+                    R.string.gp_hint_cpu_clock_speed,
                     25,
                     400,
                     "%",
@@ -2331,7 +2393,7 @@ class SettingsFragmentPresenter(
                     editingSettings,
                     null,
                     R.string.change_theme_mode,
-                    0,
+                    R.string.gp_hint_change_theme_mode,
                     R.array.themeModeEntries,
                     R.array.themeModeValues,
                     getValue = {
@@ -2368,6 +2430,8 @@ class SettingsFragmentPresenter(
 
     companion object {
         // Navigation only. All keys still belong to their original settings sections.
+        private const val GRAPHICS_MANUAL = "gp.graphics.manual"
+        private const val GRAPHICS_GP = "gp.graphics.enhancement"
         private const val GRAPHICS_DISPLAY = "gp.graphics.display"
         private const val GRAPHICS_PERFORMANCE = "gp.graphics.performance"
         private const val GRAPHICS_COMPATIBILITY = "gp.graphics.compatibility"

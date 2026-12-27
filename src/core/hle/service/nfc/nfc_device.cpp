@@ -13,6 +13,7 @@
 #include "core/hle/kernel/shared_page.h"
 #include "core/hle/service/nfc/amiibo_crypto.h"
 #include "core/hle/service/nfc/nfc_device.h"
+#include "core/hle/service/system_save.h"
 #include "core/hw/aes/key.h"
 #include "core/loader/loader.h"
 
@@ -266,6 +267,10 @@ Result NfcDevice::Flush() {
             return ResultInvalidOperation;
         }
         return connection_result;
+    }
+
+    if (!is_write_protected && DeferSystemSaveWrite(system)) {
+        return ResultSuccess;
     }
 
     // Ensure the tag will not be removed in the middle of a write

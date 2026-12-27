@@ -94,6 +94,24 @@ struct FramebufferParams;
 
 u32 MipLevels(u32 width, u32 height, u32 max_level);
 
+/// Returns the exact byte span of a PICA tiled texture including all mip levels up to `max_level`.
+/// Matches PICA hardware and SurfaceParams::CalculateSurfaceSize (levels stop at 8x8 tiles).
+[[nodiscard]] constexpr u32 TextureByteSize(u32 width, u32 height, u32 bits_per_pixel,
+                                            u32 max_level) noexcept {
+    u32 total = 0;
+    u32 level_w = width;
+    u32 level_h = height;
+    for (u32 level = 0; level <= max_level; level++) {
+        total += level_w * level_h * bits_per_pixel / 8;
+        if (level_w <= 8 || level_h <= 8) {
+            break;
+        }
+        level_w >>= 1;
+        level_h >>= 1;
+    }
+    return total;
+}
+
 /**
  * Encodes a linear texture to the expected linear or tiled format.
  *
@@ -119,6 +137,14 @@ void EncodeTexture(const SurfaceParams& surface_info, PAddr start_addr, PAddr en
  */
 void DecodeTexture(const SurfaceParams& surface_info, PAddr start_addr, PAddr end_addr,
                    std::span<u8> source, std::span<u8> dest, bool convert = false);
+
+/**
+ * Returns true if any 8-byte ETC1 block in `source` uses differential mode (diff=1) whose
+ * 5-bit base + signed 3-bit delta overflows [0, 31] on any RGB channel. Real PICA200 wraps
+ * these modulo 32 with full 5-bit precision, whereas Vulkan ETC2 hardware treats them as
+ * ETC2 T/H/Planar modes.
+ */
+[[nodiscard]] bool HasOverflowingETC1Block(std::span<const u8> source) noexcept;
 
 /**
  * Puts tiled ETC1 data into the blocks a GPU decodes (ETC2 RGB8, of which ETC1 is a part), in

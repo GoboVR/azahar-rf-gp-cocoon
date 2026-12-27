@@ -4,9 +4,11 @@ package org.citra.citra_emu.utils
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
 import java.io.File
 import java.util.concurrent.CancellationException
@@ -18,12 +20,34 @@ internal fun Context.ciaText(zh: String, en: String) =
     if (resources.configuration.locales[0].language == "zh") zh else en
 
 internal object CiaDocuments {
+    // Native content readers may reopen their sources during gameplay. Keep each
+    // grant alive until run returns, even when a second launch cancels the first.
+    fun <T> withExternalContent(uris: List<Uri>, run: (Array<String>) -> T): T {
+        if (BuildUtil.isGooglePlayBuild) return run(uris.map { it.toString() }.toTypedArray())
+        val resolver = CitraApplication.appContext.contentResolver
+        val files = mutableListOf<ParcelFileDescriptor>()
+        try {
+            for (uri in uris) {
+                try {
+                    resolver.openFileDescriptor(uri, "r")?.let { files.add(it) }
+                } catch (_: Exception) {
+                    Log.warning("[CIA] Skipping unavailable add-on")
+                }
+            }
+            return run(Array(files.size) { "fd://${files[it].fd}" })
+        } finally {
+            files.forEach { runCatching { it.close() } }
+        }
+    }
+
     // Keep the descriptor alive for the entire native call. A tree URI is not a filesystem path.
     fun <T> open(context: Context, uri: Uri, read: (String) -> T): T {
         if (BuildUtil.isGooglePlayBuild) return read(uri.toString())
         return requireNotNull(context.contentResolver.openFileDescriptor(uri, "r")).use { fd ->
             require(fd.statSize > 0) { "Document must be seekable" }
-            read("!/proc/self/fd/${fd.fd}")
+            // Reopening /proc/self/fd can fail on FUSE even for a readable SAF grant.
+            // IOFile duplicates the granted descriptor for the duration of the native call.
+            read("fd://${fd.fd}")
         }
     }
 

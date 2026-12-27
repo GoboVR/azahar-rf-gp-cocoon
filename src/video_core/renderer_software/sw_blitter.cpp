@@ -131,7 +131,8 @@ void SwBlitter::TextureCopy(const Pica::DisplayTransferConfig& config) {
 
 void SwBlitter::DisplayTransfer(const Pica::DisplayTransferConfig& config) {
     const PAddr src_addr = config.GetPhysicalInputAddress();
-    PAddr dst_addr = config.GetPhysicalOutputAddress();
+    const auto layout = config.GetTransferOutput();
+    const PAddr dst_addr = layout.addr;
 
     // TODO: do hwtest with these cases
     if (!memory.IsValidPhysicalAddress(src_addr)) {
@@ -139,7 +140,8 @@ void SwBlitter::DisplayTransfer(const Pica::DisplayTransferConfig& config) {
         return;
     }
 
-    if (!memory.IsValidPhysicalAddress(dst_addr)) {
+    if (!memory.IsValidPhysicalAddress(config.GetPhysicalOutputAddress()) ||
+        !memory.IsValidPhysicalAddress(dst_addr)) {
         LOG_CRITICAL(HW_GPU, "invalid output address {:#010X}", dst_addr);
         return;
     }
@@ -164,13 +166,6 @@ void SwBlitter::DisplayTransfer(const Pica::DisplayTransferConfig& config) {
         return;
     }
 
-    // Using flip_vertically alongside crop_input_lines produces skewed output on hardware.
-    // We have to emulate this because some games rely on this behaviour to render correctly.
-    if (config.flip_vertically && config.crop_input_lines) {
-        dst_addr += (config.input_width - config.output_width) * (config.output_height - 1) *
-                    BytesPerPixel(config.output_format);
-    }
-
     const u8* src_pointer = memory.GetPhysicalPointer(src_addr);
     u8* dst_pointer = memory.GetPhysicalPointer(dst_addr);
 
@@ -190,12 +185,22 @@ void SwBlitter::DisplayTransfer(const Pica::DisplayTransferConfig& config) {
     const u32 horizontal_scale = config.scaling != config.NoScale ? 1 : 0;
     const u32 vertical_scale = config.scaling == config.ScaleXY ? 1 : 0;
 
-    const u32 output_width = config.output_width >> horizontal_scale;
-    const u32 output_height = config.output_height >> vertical_scale;
+    const u32 output_width = layout.width;
+    const u32 output_height = layout.height;
 
-    const u32 input_size =
-        config.input_width * config.input_height * BytesPerPixel(config.input_format);
-    const u32 output_size = output_width * output_height * BytesPerPixel(config.output_format);
+    const u32 input_bpp = BytesPerPixel(config.input_format);
+    const u64 requested = u64{config.input_width.Value()} * config.input_height * input_bpp;
+    const u64 touched = VideoCore::DisplayExtent(output_width << horizontal_scale,
+                                                  output_height << vertical_scale,
+                                                  config.input_width, input_bpp, !config.input_linear);
+    if (!layout.extent || layout.extent > memory.PhysicalBytesFrom(dst_addr) ||
+        touched > memory.PhysicalBytesFrom(src_addr)) {
+        LOG_ERROR(HW_GPU, "Display transfer exceeds physical memory");
+        return;
+    }
+    const u32 input_size = static_cast<u32>(
+        std::min<u64>(std::max(requested, touched), memory.PhysicalBytesFrom(src_addr)));
+    memory.NoteGpuWritten(dst_addr, layout.extent);
 
     rasterizer->FlushRegion(config.GetPhysicalInputAddress(), input_size);
     // As for a copy: what the decoder is given of it
@@ -205,7 +210,11 @@ void SwBlitter::DisplayTransfer(const Pica::DisplayTransferConfig& config) {
             src_pointer = given;
         }
     }
-    rasterizer->InvalidateRegion(config.GetPhysicalOutputAddress(), output_size);
+    if (layout.partial_tiles) {
+        rasterizer->FlushAndInvalidateRegion(dst_addr, layout.extent);
+    } else {
+        rasterizer->InvalidateRegion(dst_addr, layout.extent);
+    }
 
     for (u32 y = 0; y < output_height; ++y) {
         for (u32 x = 0; x < output_width; ++x) {

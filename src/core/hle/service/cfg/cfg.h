@@ -193,6 +193,7 @@ DECLARE_ENUM_FLAG_OPERATORS(AccessFlag);
 class Module final {
 public:
     Module(Core::System& system_);
+    Module(Core::System& system_, Service::DeserializeTag);
     ~Module();
 
     class Interface : public ServiceFramework<Interface> {
@@ -201,6 +202,21 @@ public:
         ~Interface();
 
         std::shared_ptr<Module> GetModule() const;
+
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return cfg.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (cfg) {
+                if (auto prev_mod = static_cast<Interface&>(prev).cfg;
+                    prev_mod && prev_mod != cfg) {
+                    cfg->MoveConfigStateFrom(*prev_mod);
+                }
+            }
+        }
 
         void UseArticClient(std::shared_ptr<Network::ArticBase::Client>& client) {
             GetModule()->artic_client = client;
@@ -496,6 +512,7 @@ private:
 
 public:
     u32 GetRegionValue(bool from_secure_info);
+    void LogGuestConfig() const;
 
     static bool IsValidRegionCountry(u32 region, u8 country_code);
 
@@ -645,6 +662,10 @@ public:
      */
     void SaveMacAddress();
 
+    /// Transfers the CFG buffer, archive handle and other state that checkpoints leave out across
+    /// Run-Ahead rollbacks.
+    void MoveConfigStateFrom(Module& other);
+
 private:
     void UpdatePreferredRegionCode();
     SystemLanguage GetRawSystemLanguage();
@@ -669,6 +690,7 @@ private:
 };
 
 std::shared_ptr<Module> GetModule(Core::System& system);
+void LogGuestConfig(Core::System& system);
 
 void InstallInterfaces(Core::System& system);
 

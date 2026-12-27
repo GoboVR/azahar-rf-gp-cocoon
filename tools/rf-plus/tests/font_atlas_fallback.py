@@ -26,6 +26,7 @@ code = r"""
 #define LOG_CRITICAL(...)
 #define LOG_WARNING(...)
 #define LOG_INFO(...)
+#define LOG_DEBUG(...)
 using u8 = std::uint8_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
@@ -65,8 +66,8 @@ struct TextureRuntime {
 };
 void InitImages(vk::CommandBuffer, int, std::array<int, 1>, std::array<int, 1>) {}
 struct Surface {
-    struct FontMask {};
-    Surface(TextureRuntime& runtime, const VideoCore::SurfaceParams&, FontMask) {
+    struct UiAtlas {};
+    Surface(TextureRuntime& runtime, const VideoCore::SurfaceParams&, UiAtlas) {
         allocate(runtime.image, Allocation::Optional);
         if (runtime.view == -1) throw vk::OutOfHostMemoryError{};
         if (runtime.view == -2) throw vk::OutOfDeviceMemoryError{};
@@ -74,10 +75,10 @@ struct Surface {
     }
     int RawImage() const {return 1;}
     int Aspect() const {return 1;}
-    static std::unique_ptr<Surface> TryCreateFontMask(TextureRuntime&, const VideoCore::SurfaceParams&);
+    static std::unique_ptr<Surface> TryCreateUiAtlas(TextureRuntime&, const VideoCore::SurfaceParams&);
 };
 """
-code += part("vk_texture_runtime.cpp", "std::unique_ptr<Surface> Surface::TryCreateFontMask", "#endif")
+code += part("vk_texture_runtime.cpp", "std::unique_ptr<Surface> Surface::TryCreateUiAtlas", "#endif")
 code += r"""
 using Policy = VideoCore::FontAtlasPolicy;
 using T = Policy::Thresholds;
@@ -87,7 +88,7 @@ code += part("vk_font_atlas.cpp", "constexpr u32 Columns", "// JNI returns")
 code += r"""
 namespace UiHd {
 bool fail = true;
-std::vector<u8> DrawGlyphs(const std::u16string& text, u32 w, u32 h) {
+std::vector<u8> DrawGlyphs(const std::u16string& text, u32 w, u32 h, bool) {
     if (fail) return {};
     std::vector<u8> tiles((text.size()+31)/32 * 32 * w * h);
     for (u32 i=0; i<text.size(); ++i) {
@@ -100,8 +101,7 @@ std::vector<u8> DrawGlyphs(const std::u16string& text, u32 w, u32 h) {
 }
 }
 """
-code += part("vk_font_atlas.cpp", "std::vector<u8> DrawTiles(", "// Compare the expected")
-code += part("vk_font_atlas.cpp", "struct Ink {", "} // namespace")
+code += part("vk_font_atlas.cpp", "std::vector<u8> DrawTiles(", "} // namespace")
 code += r"""
 void testPunctuation() {
     using Cell = Policy::Cell;
@@ -124,6 +124,20 @@ void testPunctuation() {
     assert(a.x==8 && a.y==52 && a.w==8 && a.h==8);
     assert(b.x==4 && b.y==8 && b.w==8 && b.h==8);
     assert(ink(blank).w==0 && ink(missing).w!=0 && ink(vertical).h==48);
+    // A shared punctuation cell has no unique replacement glyph. A solid
+    // neighbour just outside it must not paint the transparent first column.
+    auto shared = page;
+    auto adjacent = mask;
+    shared.contours = {{0,56,0,8,16}};
+    for (u32 y=0; y<h; ++y)
+        adjacent[y*w+55] = adjacent[y*w+60] = 255;
+    const auto isolated = Redraw(shared,adjacent,w,h);
+    assert(isolated.size()==result.size());
+    for (u32 y=0; y<h*T::SCALE; ++y) {
+        assert(isolated[y*pitch+56*T::SCALE]==0);
+        assert(isolated[y*pitch+60*T::SCALE+1]==255);
+        assert(isolated[y*pitch+56*T::SCALE-1]>0);
+    }
     // Isolate cell writes, including a tile in the second JNI row.
     page.marks.assign(32,blank);
     page.marks.push_back(low);
@@ -195,7 +209,7 @@ code += r"""
 
     TextureRuntime runtime;
     VideoCore::SurfaceParams params{256};
-    auto create = [&] { return Surface::TryCreateFontMask(runtime, params); };
+    auto create = [&] { return Surface::TryCreateUiAtlas(runtime, params); };
     runtime.upload_buffer.size = 255;
     assert(!create());
     runtime.upload_buffer.size = 256;

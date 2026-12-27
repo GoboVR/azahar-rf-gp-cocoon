@@ -37,22 +37,12 @@ public:
     explicit CustomTexture(Frontend::ImageInterface& image_interface);
     ~CustomTexture();
 
-    void LoadFromDisk(bool flip_png);
+    bool LoadFromDisk(bool flip_png, u64& decoded_bytes);
 
     [[nodiscard]] bool IsParsed() const noexcept {
         return file_format != CustomFileFormat::None && !hashes.empty();
     }
 
-    [[nodiscard]] bool IsLoaded() const noexcept {
-        return !data.empty();
-    }
-
-private:
-    void LoadPNG(std::span<const u8> input, bool flip_png);
-
-    void LoadDDS(std::span<const u8> input);
-
-public:
     Frontend::ImageInterface& image_interface;
     std::string path;
     u32 width;

@@ -60,7 +60,7 @@ GameInfoData* GetNewGameInfoData(const std::string& path) {
     }();
 
     GameInfoData* gid = new GameInfoData();
-    if (smdh.empty()) {
+    if (smdh.size() != sizeof(Loader::SMDH)) {
         std::memset(&gid->smdh, 0, sizeof(Loader::SMDH));
     } else {
         std::memcpy(&gid->smdh, smdh.data(), smdh.size());

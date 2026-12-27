@@ -130,11 +130,14 @@ using ProgressCallback = void(std::size_t, std::size_t);
 
 class NCCHCryptoFile final {
 public:
-    NCCHCryptoFile(const std::string& out_file, bool encrypted_content);
+    NCCHCryptoFile(const std::string& out_file, bool encrypted_content, bool compress);
 
     void Write(const u8* buffer, std::size_t length);
-    bool IsError() {
+    bool IsError() const {
         return is_error;
+    }
+    bool IsEncryptedError() const {
+        return is_encrypted_error;
     }
 
 private:
@@ -142,6 +145,7 @@ private:
     std::function<void(const u8*, std::size_t)> on_output;
     std::unique_ptr<FileUtil::IOFileBase> file;
     bool is_error = false;
+    bool is_encrypted_error = false;
     bool is_not_ncch = false;
     bool decryption_authorized = false;
 
@@ -231,8 +235,9 @@ public:
                      bool from_cdn = false);
     ~CIAFile();
     void StageInstall(InstallTransaction& batch, bool local_game, bool replacing,
-                      bool recovered_length = false) {
+                      bool recovered_length, bool compress) {
         transaction = &batch;
+        compress_staged = compress;
         plus_game = local_game && !from_cdn;
         read_back = plus_game && (replacing || recovered_length);
         check_content_hash = plus_game && recovered_length;
@@ -319,6 +324,7 @@ private:
 
     bool is_done = false;
     InstallTransaction* transaction = nullptr;
+    bool compress_staged = false;
     bool is_closed = false;
     bool check_content_hash = false;
     bool plus_game = false;
@@ -472,6 +478,9 @@ public:
     BundleCIAHandler();
 
     bool RegisterBundle(const std::string& filename);
+    /// Mount an update or DLC for this application for the lifetime of the handler.
+    bool RegisterExternal(const std::string& filename, u64 program_id);
+    bool IsExternal(u64 title_id, FS::MediaType mediatype) const;
 
     std::vector<std::pair<u64, FS::MediaType>> List() const;
 
@@ -492,7 +501,12 @@ public:
                                                           u64 content_index) const;
 
 private:
-    std::vector<FileSys::CIAContainer> cia_containers;
+    struct Entry {
+        FileSys::CIAContainer cia;
+        bool external = false;
+    };
+    const Entry* FindEntry(u64 title_id, FS::MediaType mediatype) const;
+    std::vector<Entry> cia_containers;
     std::set<std::tuple<u64, FS::MediaType, u64>> deleted_contents;
 };
 
@@ -505,6 +519,7 @@ private:
 InstallStatus InstallFromNus(u64 title_id, int version = -1);
 struct InstallControl {
     std::string expected;
+    bool compress;
     std::function<bool(u64, u64)> progress;
     std::string journal;
     std::string token;
@@ -512,6 +527,8 @@ struct InstallControl {
     std::function<void(const char*)> error;
 };
 std::string InspectCIA(const std::string& path);
+/// Open only the executable of a local application, without publishing an installed title.
+std::unique_ptr<FileUtil::IOFileBase> OpenCIAProgram(FileUtil::IOFile&& source);
 InstallStatus InstallCIA(const std::string& path,
                          std::function<ProgressCallback>&& update_callback = nullptr,
                          const InstallControl* control = nullptr);
@@ -617,6 +634,7 @@ Result UninstallProgram(const FS::MediaType media_type, const u64 title_id);
 class Module final {
 public:
     explicit Module(Core::System& system);
+    Module(Core::System& system, Service::DeserializeTag);
     ~Module();
 
     class Interface : public ServiceFramework<Interface> {
@@ -626,6 +644,20 @@ public:
 
         std::shared_ptr<Module> GetModule() const {
             return am;
+        }
+
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return am.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (am) {
+                if (auto prev_mod = static_cast<Interface&>(prev).am; prev_mod && prev_mod != am) {
+                    am->CopyTitleCachesFrom(*prev_mod);
+                }
+            }
         }
 
         void UseArticClient(std::shared_ptr<Network::ArticBase::Client>& client) {
@@ -1277,6 +1309,12 @@ public:
     /// Returns whether the title has an import pending.
     bool IsTitleImportPending(u64 title_id) const;
 
+    // Live host files and pending import records cannot survive a checkpoint restore.
+    bool HasImportContext() const {
+        return cia_installing || importing_title || !import_title_contexts.empty() ||
+               !import_content_contexts.empty();
+    }
+
     void ForceO3DSDeviceID() {
         force_old_device_id = true;
     }
@@ -1286,6 +1324,9 @@ public:
     }
 
     std::unique_ptr<BundleCIAHandler>& GetBundleCIAHandler() {
+        if (!bundle_cia_handler) {
+            bundle_cia_handler = std::make_unique<BundleCIAHandler>();
+        }
         return bundle_cia_handler;
     }
 
@@ -1293,6 +1334,10 @@ public:
      * Scans all storage mediums for titles for listing.
      */
     void ScanForAllTitles();
+
+    /// Transfers cached title/ticket lists and bundle handler from a previous AM instance so
+    /// Run-Ahead rollbacks do not re-scan host storage or spawn background scan threads.
+    void CopyTitleCachesFrom(Module& other);
 
 private:
     void ScanForTickets();

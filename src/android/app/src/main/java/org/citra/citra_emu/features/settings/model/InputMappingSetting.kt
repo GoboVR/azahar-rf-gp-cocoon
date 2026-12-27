@@ -206,8 +206,8 @@ enum class InputMappingSetting(
     /** Parse a configuration string into an input binding */
     override fun valueFromString(string: String): Input {
         if (string.isBlank()) return defaultValue
-        if (isQuickState && string.startsWith(QuickStateKeys.PREFIX)) {
-            return Input(shortcut = QuickStateKeys.decode(string))
+        if (isQuickState && string.startsWith("engine:gpquick,")) {
+            return QuickStateKeys.decode(string)
         }
 
         val params = string.split(",")
@@ -229,7 +229,8 @@ enum class InputMappingSetting(
         binding ?: return ""
         if (binding.empty) return ""
         if (isQuickState && binding.shortcut.isNotEmpty()) {
-            return QuickStateKeys.PREFIX + binding.shortcut.joinToString("+")
+            val prefix = if (binding.virtual) QuickStateKeys.TOUCH_PREFIX else QuickStateKeys.PREFIX
+            return prefix + binding.shortcut.joinToString("+")
         }
         val ret = "engine:gamepad"
         return ret + when {
@@ -248,6 +249,7 @@ enum class InputMappingSetting(
     /** What will display is different from what is saved in this case */
     fun displayValue(binding: Input?): String {
         if (binding != null && binding.shortcut.isNotEmpty()) {
+            if (binding.virtual) return binding.shortcut.joinToString(" + ") { PadRules.buttons.getValue(it) }
             return binding.shortcut.joinToString(" + ") {
                 if (it > 0) GamepadHelper.getButtonName(it)
                 else GamepadHelper.getAxisName(PadRules.axisId(it), PadRules.direction(it))

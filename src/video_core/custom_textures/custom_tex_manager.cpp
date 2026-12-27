@@ -15,6 +15,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
 #include "video_core/custom_textures/custom_tex_manager.h"
+#include "video_core/heuristics/texture_upload_policy.h"
 #include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/rasterizer_cache/utils.h"
 
@@ -24,8 +25,6 @@ namespace {
 
 MICROPROFILE_DEFINE(CustomTexManager_TickFrame, "CustomTexManager", "TickFrame",
                     MP_RGB(54, 16, 32));
-
-constexpr std::size_t MAX_UPLOADS_PER_TICK = 8;
 
 using namespace Common::Literals;
 
@@ -60,28 +59,62 @@ CustomTexManager::CustomTexManager(Core::System& system_)
 
 CustomTexManager::~CustomTexManager() = default;
 
-void CustomTexManager::TickFrame() {
-    MICROPROFILE_SCOPE(CustomTexManager_TickFrame);
-    if (!textures_loaded) {
-        return;
+void CustomTextureQueue::Enqueue(u32 slot, u32 level, const Material* material,
+                                 SurfaceInterval interval) {
+    auto [it, inserted] = by_slot.try_emplace(slot);
+    if (inserted) {
+        // Drop the oldest optional replacement on overflow. Its guest image remains usable.
+        if (pending.size() == TextureUploadPolicy::Thresholds::MAX_PENDING_SURFACES)
+            Cancel(pending.front().slot);
+        it->second = pending.insert(pending.end(), CustomUpload{slot});
     }
-    std::size_t num_uploads = 0;
-    for (auto it = async_uploads.begin(); it != async_uploads.end();) {
-        if (num_uploads >= MAX_UPLOADS_PER_TICK) {
-            return;
+    // Keep the original queue position even when the guest rewrites a texture every frame.
+    it->second->levels[level] = {material, interval};
+}
+
+void CustomTextureQueue::Cancel(u32 slot) {
+    if (auto it = by_slot.find(slot); it != by_slot.end()) {
+        pending.erase(it->second);
+        by_slot.erase(it);
+    }
+}
+
+void CustomTextureQueue::Reset() {
+    by_slot.clear();
+    pending.clear();
+}
+
+void CustomTextureQueue::TickFrame(const std::function<bool(const CustomUpload&)>& submit) {
+    MICROPROFILE_SCOPE(CustomTexManager_TickFrame);
+    static_assert(MAX_PICA_LEVELS <= TextureUploadPolicy::Thresholds::PACK_CALLBACKS);
+    TextureUploadPolicy budget;
+    for (auto it = pending.begin(); it != pending.end();) {
+        const auto& job = *it++;
+        u64 bytes = 0;
+        unsigned levels = 0;
+        bool ready = true;
+        bool failed = false;
+        for (const auto& [material, interval] : job.levels) {
+            if (!material)
+                continue;
+            if (!material->IsDecoded()) {
+                ready = false;
+                failed = material->IsFailed();
+                break;
+            }
+            ++levels;
+            for (const auto* map : material->textures) {
+                if (map)
+                    bytes += map->data.size();
+            }
         }
-        switch (it->material->state) {
-        case DecodeState::Decoded:
-            it->func();
-            num_uploads++;
-            [[fallthrough]];
-        case DecodeState::Failed:
-            it = async_uploads.erase(it);
-            continue;
-        default:
-            it++;
-            break;
+        if (ready) {
+            if (!budget.CanSubmit(bytes, levels))
+                return;
+            budget.Complete(bytes, submit(job), levels);
         }
+        if (ready || failed)
+            Cancel(job.slot);
     }
 }
 
@@ -296,19 +329,17 @@ Material* CustomTexManager::GetMaterial(u64 data_hash) {
     return it->second.get();
 }
 
-bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload) {
+bool CustomTexManager::Decode(Material* material, CustomTextureQueue& queue, u32 slot, u32 level,
+                              SurfaceInterval interval) {
     if (!async_custom_loading) {
         material->LoadFromDisk(flip_png_files);
-        return upload();
+        return material->IsDecoded();
     }
     if (material->IsUnloaded()) {
         material->state = DecodeState::Pending;
         workers->QueueWork([material, this] { material->LoadFromDisk(flip_png_files); });
     }
-    async_uploads.push_back({
-        .material = material,
-        .func = std::move(upload),
-    });
+    queue.Enqueue(slot, level, material, interval);
     return false;
 }
 

@@ -9,11 +9,13 @@
 #include <vector>
 #include <fmt/format.h>
 
+#include "common/app_storage.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
 #include "common/hash.h"
 #include "common/logging/log.h"
 #include "video_core/host_shaders/vulkan_stand_in_frag.h"
+#include "video_core/pica/texture_usage_policy.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_timing.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -42,7 +44,8 @@ static_assert(Pica::Shader::Generator::ATTRIBUTE_COLOR == 1 &&
               Pica::Shader::Generator::ATTRIBUTE_TEXCOORD0_W == 5 &&
               Pica::Shader::Generator::ATTRIBUTE_NORMQUAT == 6 &&
               Pica::Shader::Generator::ATTRIBUTE_VIEW == 7 &&
-              Pica::Shader::Generator::ATTRIBUTE_W_DEPTH == 8);
+              Pica::Shader::Generator::ATTRIBUTE_W_DEPTH == 8 &&
+              Pica::Shader::Generator::ATTRIBUTE_TANGENT == 9);
 
 // Where each value a combiner stage can take is among the shader's `values`, four floats each
 constexpr s32 VALUE_PRIMARY_COLOR = 0;
@@ -112,27 +115,6 @@ s32 ValueOf(Source source) {
         return VALUE_PREVIOUS;
     default:
         return VALUE_ZERO;
-    }
-}
-
-/// How many of its three operands an operation takes
-u32 OperandsOf(Operation operation) {
-    switch (operation) {
-    case Operation::Replace:
-        return 1;
-    case Operation::Modulate:
-    case Operation::Add:
-    case Operation::AddSigned:
-    case Operation::Subtract:
-    case Operation::Dot3_RGB:
-    case Operation::Dot3_RGBA:
-        return 2;
-    case Operation::Lerp:
-    case Operation::MultiplyThenAdd:
-    case Operation::AddThenMultiply:
-        return 3;
-    default:
-        return 0;
     }
 }
 
@@ -235,6 +217,7 @@ s32 AlphaTestMask(Pica::FramebufferRegs::CompareFunc func) {
 StandIn::StandIn(const Instance& instance_, bool fast_mode_)
     : instance{instance_}, fast_mode{fast_mode_}, worker{1, "Stand-in shaders"} {
     const bool barycentric = instance.IsFragmentShaderBarycentricSupported();
+    const bool tangent_basis = !instance.UseGeometryShaders() && !barycentric;
 
     // The file of what this driver made of this shader text
     {
@@ -246,9 +229,8 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
             u64{instance.OwnDriverVersion()},
             Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
                                   HostShaders::VULKAN_STAND_IN_FRAG.size()),
-            u64{barycentric}, u64{fast_mode});
-        driver_cache_path = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan" +
-                            DIR_SEP + "pipeline" + DIR_SEP +
+            u64{barycentric}, u64{tangent_basis}, u64{fast_mode});
+        driver_cache_path = AppStorage::VulkanDir() + "pipeline" + DIR_SEP +
                             fmt::format("stand_in-{:016X}.bin", key);
         std::vector<u8> data;
         if (FileUtil::IOFile file{driver_cache_path, "rb"}; file.IsOpen()) {
@@ -284,9 +266,8 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
     const u64 spv_key = Common::HashCombine(
         Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
                               HostShaders::VULKAN_STAND_IN_FRAG.size()),
-        u64{barycentric}, u64{NUM_VARIANTS}, u64{fast_mode});
-    const std::string spv_cache_path = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) +
-                                       "vulkan" + DIR_SEP + "pipeline" + DIR_SEP +
+        u64{barycentric}, u64{tangent_basis}, u64{NUM_VARIANTS}, u64{fast_mode});
+    const std::string spv_cache_path = AppStorage::VulkanDir() + "pipeline" + DIR_SEP +
                                        fmt::format("stand_in_spv-{:016X}.bin", spv_key);
     std::array<std::vector<u32>, NUM_VARIANTS> cached_spirv;
     bool spirv_cache_hit = false;
@@ -339,7 +320,7 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
         shaders[variant] = std::make_unique<Shader>(instance);
         Shader* const shader = shaders[variant].get();
         // Compiled by the worker, or by the build of a pipeline that comes to need it before
-        shader->compile = [this, shader, variant, barycentric, built_spirv] {
+        shader->compile = [this, shader, variant, barycentric, tangent_basis, built_spirv] {
             [[maybe_unused]] const auto start = ShaderTiming::Clock::now();
             u32 tex0_kind = 0;
             u32 writes_depth = 0;
@@ -390,13 +371,15 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
             }
             const std::string code =
                 fmt::format("#version 450 core\n#define TEX0_KIND {}\n#define WRITES_DEPTH {}\n"
-                            "#define BARYCENTRIC {}\n#define REAL_BRANCHES 1\n"
+                            "#define BARYCENTRIC {}\n#define TANGENT_BASIS {}\n"
+                            "#define REAL_BRANCHES 1\n"
                             "#define SHADOW_TARGET {}\n#define LIT {}\n#define HALF 1\n"
                             "#define PROCTEX {}\n#define OWN_PIXEL {}\n"
                             "#define BLEND_EMUL {}\n#define CUSTOM_NORMAL {}\n"
                             "#define FAST_STAND_IN {}\n",
-                            tex0_kind, writes_depth, barycentric ? 1 : 0, shadow_target, lit,
-                            proctex, own_pixel, blend_emul, custom_normal, fast_mode ? 1 : 0) +
+                            tex0_kind, writes_depth, barycentric ? 1 : 0, tangent_basis ? 1 : 0,
+                            shadow_target, lit, proctex, own_pixel, blend_emul, custom_normal,
+                            fast_mode ? 1 : 0) +
                 std::string{HostShaders::VULKAN_STAND_IN_FRAG};
             std::vector<u32> spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
             if (spirv.empty()) {
@@ -592,11 +575,6 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
 
     // A bit for each unit something takes
     u32 units_taken = 0;
-    const auto take = [&units_taken](Source source) {
-        if (source >= Source::Texture0 && source <= Source::Texture3) {
-            units_taken |= 1u << (static_cast<u32>(source) - static_cast<u32>(Source::Texture0));
-        }
-    };
 
     // The combiner stages, up to the last that does anything
     for (u32 index = 0; index < texture.tev_stages.size(); index++) {
@@ -645,7 +623,7 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
                                          stage.alpha_modifier3.Value()};
         const Operation color_op = stage.color_op.Value();
         const Operation alpha_op = stage.alpha_op.Value();
-        const bool alpha_of_color = color_op == Operation::Dot3_RGBA;
+        units_taken |= Pica::TextureUsagePolicy::TevUnits(stage, index);
         for (u32 n = 0; n < 3; n++) {
             const Operand color = ColorOperand(color_modifiers[n], color_sources[n]);
             out.red[n] = color.red;
@@ -653,16 +631,10 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
             out.blue[n] = color.blue;
             out.color_sign[n] = color.sign;
             out.color_add[n] = color.add;
-            if (n < OperandsOf(color_op)) {
-                take(color_sources[n]);
-            }
             const Operand alpha = AlphaOperand(alpha_modifiers[n], alpha_sources[n]);
             out.alpha[n] = alpha.red;
             out.alpha_sign[n] = alpha.sign;
             out.alpha_add[n] = alpha.add;
-            if (!alpha_of_color && n < OperandsOf(alpha_op)) {
-                take(alpha_sources[n]);
-            }
         }
         out.red.w = static_cast<s32>(color_op);
         out.green.w = static_cast<s32>(alpha_op);
@@ -935,8 +907,11 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
             config.units[0].x = 1;
         }
     }
-    if (texture.IsBoundedSprite()) {
-        config.units[0].w = texture.ui_hd == Pica::Shader::TextureConfig::FilteredSprite ? 3 : 2;
+    using Key = Pica::Shader::TextureConfig;
+    if (texture.IsSpriteBatch()) {
+        config.units[0].w = texture.ui_hd == Key::FilteredBatch ? 5 : 4;
+    } else if (texture.IsBoundedSprite() || texture.ReconstructSprite()) {
+        config.units[0].w = texture.ui_hd == Key::FilteredSprite ? 3 : 2;
     } else {
         config.units[0].w = texture.shadow_texture_orthographic ? 1 : 0;
     }

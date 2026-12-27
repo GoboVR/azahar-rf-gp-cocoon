@@ -261,9 +261,12 @@ public:
     /// The piece of work just voted on counts as done, whatever this rule made of it: one of
     /// the rules found its result to be there already
     virtual void OnDone() {}
+    /// The piece of work just voted on was left out as unseen (not carried out, and no rule
+    /// found its result to be there already)
+    virtual void OnUnseen() {}
     /// Something that the rules are not asked about is about to write what the GPU draws to:
     /// the result of a command list put back in place of its draws
-    virtual void OnOtherWork() {}
+    virtual void OnOtherWork(PAddr, PAddr) {}
     virtual void OnFrameEnd([[maybe_unused]] const FrameFacts& facts) {}
     /// The game itself is about to read or write the stretch of memory, and the thread that
     /// decodes commands has been waited for: what a rule has put off of what lies there has to
@@ -297,7 +300,7 @@ public:
     bool LeavesOutFill(const FillFacts& facts);
     bool LeavesOutTransfer(const TransferFacts& facts);
     /// Before something the rules are not asked about writes what the GPU draws to
-    void OtherWork();
+    void OtherWork(PAddr start, PAddr end);
     void EndFrame(const FrameFacts& facts);
     /// Before the game reads or writes memory that a surface covers, from the emulation thread
     /// with the decoder waited for (WorkRule::OnGameAccess). Not while a rule is being asked.

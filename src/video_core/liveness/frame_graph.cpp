@@ -35,7 +35,7 @@ bool LivenessGraphSolver::NeededRows(const LivenessStep& step, const MemoryRange
     }
     first = std::numeric_limits<u32>::max();
     last = 0;
-    for (u32 buffer = 0; buffer < 2; buffer++) {
+    for (u32 buffer = 0; buffer < step.writes.size(); buffer++) {
         const MemoryRange hull = live.Hull(step.writes[buffer]);
         if (hull.Empty()) {
             continue;
@@ -267,8 +267,15 @@ bool LivenessGraphSolver::GoBack(const std::vector<LivenessStep>& previous,
                 if (step.replaces) {
                     live.Remove(step.writes[0]);
                 }
-                if (step.replaces_depth) {
+                if (step.replaces_depth && step.replaces_stencil) {
                     live.Remove(step.writes[1]);
+                } else {
+                    if (step.replaces_depth) {
+                        live.RemoveLayout(step.writes[1]);
+                    }
+                    if (step.replaces_stencil) {
+                        live.RemoveLayout(step.writes[2]);
+                    }
                 }
                 AddReadsFor(step, first, last, live);
                 continue;
@@ -277,7 +284,7 @@ bool LivenessGraphSolver::GoBack(const std::vector<LivenessStep>& previous,
             found[index] = (images ? step.is_image : step.shown) ||
                            (in_lines ? live.IntersectsLines(step.writes[0], step.lines)
                                      : live.Intersects(step.writes[0])) ||
-                           live.Intersects(step.writes[1]);
+                           live.Intersects(step.writes[1]) || live.Intersects(step.writes[2]);
             if (!found[index]) {
                 continue;
             }
@@ -339,8 +346,15 @@ void LivenessGraphSolver::KeepForLater(const std::vector<LivenessStep>& previous
             if (step.renews) {
                 unseen.Remove(step.writes[0]);
             }
-            if (step.replaces_depth) {
+            if (step.replaces_depth && step.replaces_stencil) {
                 unseen.Remove(step.writes[1]);
+            } else {
+                if (step.replaces_depth) {
+                    unseen.RemoveLayout(step.writes[1]);
+                }
+                if (step.replaces_stencil) {
+                    unseen.RemoveLayout(step.writes[2]);
+                }
             }
         }
     }

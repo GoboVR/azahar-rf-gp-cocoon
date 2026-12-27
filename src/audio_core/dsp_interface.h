@@ -5,7 +5,7 @@
 #pragma once
 
 #include <array>
-#include <limits>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -108,6 +108,22 @@ public:
     Sink& GetSink();
     /// Enable/Disable audio stretching.
     void EnableStretching(bool enable);
+    void SetOutputPaused(bool paused) {
+        output_paused.store(paused, std::memory_order_relaxed);
+    }
+
+    /// Controls Run-Ahead audio muting during hidden rollback/priming replay frames: when true,
+    /// frames already heard (or intermediate priming frames) are suppressed while the presented
+    /// Run-Ahead frame outputs live audio in exact 1:1 lockstep with displayed video. Unmuting
+    /// applies a brief 1 ms crossfade from the last emitted sample to prevent rollback-seam clicks.
+    void SetRunAheadAudioMuted(bool muted);
+    /// Controls Run-Ahead audio pacing mode (0 = off, 1..2 = active depth): suspends audio-thread
+    /// MixFrameAhead and uses gentle Run-Ahead OutputPacer pacing.
+    void SetRunAheadAudioMode(u32 depth);
+    /// True while Run-Ahead audio mode is engaged (depth > 0).
+    [[nodiscard]] bool IsRunAheadAudioActive() const noexcept {
+        return run_ahead_audio_depth.load(std::memory_order_relaxed) > 0;
+    }
 
     /**
      * Adds one frame of CSND output. On hardware CSND and the DSP reach the codec chip on separate
@@ -160,29 +176,18 @@ private:
     void OutputCallback(s16* buffer, std::size_t num_frames);
     /// For the output stage, when the queue is about to run out. Audio thread.
     bool QueueFrameAhead();
-    /// Returns the number of frames it threw away
-    std::size_t DrainFifoBacklog(std::size_t num_frames);
-    std::size_t PopResampled(s16* buffer, std::size_t num_frames, double ratio);
     void MixCsnd(std::span<std::array<s16, 2>> samples);
     void PushSamples(std::span<const std::array<s16, 2>> samples, bool ahead = false);
 
     Core::System& system;
 
+    std::atomic<bool> output_paused = false;
     std::atomic<bool> enable_time_stretching = false;
     std::atomic<bool> performing_time_stretching = false;
     std::atomic<bool> flushing_time_stretcher = false;
     OutputFifo fifo;
     OutputPacer output_pacer;
     std::array<s16, 2> last_frame{};
-    std::size_t fifo_low_fill = std::numeric_limits<std::size_t>::max();
-    std::size_t backlog_window_frames = 0;
-
-    /// Resampling by a ratio close to one, see PopResampled: the four frames around the
-    /// position of the next output frame, and that position between the middle two
-    std::array<std::array<s16, 2>, 4> resample_window{};
-    double resample_position = 0.0;
-    bool resampling = false;
-    // The callback stretches or resamples, never both at the same time.
     std::vector<s16> fifo_input;
     TimeStretcher time_stretcher;
     std::unique_ptr<Sink> sink;
@@ -199,6 +204,11 @@ private:
     StereoBuffer16 csnd_pending;
     std::size_t dsp_samples_since_csnd_frame = 0;
     u32 csnd_frames_without_dsp = 0;
+
+    std::atomic<bool> run_ahead_audio_muted{false};
+    std::atomic<u32> run_ahead_audio_depth{0};
+    std::array<s16, 2> last_emitted_sample{};
+    u32 unmute_crossfade_remaining{0};
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {}

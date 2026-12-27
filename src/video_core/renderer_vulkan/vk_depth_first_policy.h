@@ -102,13 +102,10 @@ public:
         if (!found) {
             *oldest = Target{};
             // Targets sharing a framebuffer synchronize trial phases so pass times are pure.
-            for (const Target& other : targets) {
-                if (&other != oldest && other.framebuffer == framebuffer && other.frame != 0) {
-                    *oldest = other;
-                    oldest->eligible = 0;
-                    oldest->eligible_before = 0;
-                    break;
-                }
+            if (const auto* other = Latest(framebuffer)) {
+                *oldest = *other;
+                oldest->eligible = 0;
+                oldest->eligible_before = 0;
             }
             oldest->framebuffer = framebuffer;
             oldest->area = area;
@@ -120,11 +117,44 @@ public:
         return *found;
     }
 
-    /// Records GPU pass timing from RenderManager for any target on `framebuffer` in a trial.
+    /// A framebuffer can continue receiving passes without any qualifying viewport.
+    /// Keep intermittent views through the query retirement window, then forget them.
+    void EndFrame(u64 frame) noexcept {
+        for (auto& target : targets) {
+            if (frame > target.frame && frame - target.frame > Thresholds::WAIT_FRAMES) {
+                target = {};
+            }
+        }
+    }
+
+    /// A pass can begin before its first eligible draw advances the policy. Arm one
+    /// frame early at the hold boundary so both arms of the trial stay balanced.
+    [[nodiscard]] bool NeedsTiming(u64 framebuffer) const noexcept {
+        u64 latest = 0;
+        bool needed = false;
+        for (const auto& target : targets) {
+            if (target.framebuffer != framebuffer || target.frame < latest) {
+                continue;
+            }
+            // Only views present on the last use of this framebuffer can arm it.
+            // A view that disappeared at the hold boundary never advances on its own.
+            needed = (latest == target.frame && needed) ||
+                     target.state == Target::State::Trying || target.frames >= target.hold;
+            latest = target.frame;
+        }
+        return needed;
+    }
+
+    /// Attribute framebuffer-wide samples to the active trial views only.
     void NotePassTime(u64 framebuffer, bool with_depth_first, u64 time_ns, u32 passes) {
         const std::size_t arm = with_depth_first ? 1 : 0;
+        const auto* latest = Latest(framebuffer);
+        if (!latest) {
+            return;
+        }
         for (Target& target : targets) {
-            if (target.framebuffer == framebuffer && target.state == Target::State::Trying) {
+            if (target.framebuffer == framebuffer && target.frame == latest->frame &&
+                target.state == Target::State::Trying) {
                 target.time_ns[arm] += time_ns;
                 target.passes[arm] += passes;
             }
@@ -140,6 +170,16 @@ public:
     }
 
 private:
+    const Target* Latest(u64 framebuffer) const noexcept {
+        const Target* latest = nullptr;
+        for (const auto& target : targets) {
+            if (target.framebuffer == framebuffer && (!latest || target.frame > latest->frame)) {
+                latest = &target;
+            }
+        }
+        return latest;
+    }
+
     void NextFrame(Target& target, u64 frame) {
         using State = Target::State;
         target.eligible_before = target.eligible;

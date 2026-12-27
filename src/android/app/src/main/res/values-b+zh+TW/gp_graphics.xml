@@ -1,10 +1,44 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="gp_game_override">本遊戲覆寫</string>
+    <string name="gp_clear_legacy">長按清除本遊戲的舊版增強設定</string>
+    <string name="gp_reset_legacy_confirmation">清除本遊戲的紋理取樣與舊版增強設定？會保留個別指定的濾鏡、文字、立繪和 AI 選項。</string>
+    <string name="gp_remove_override">本遊戲覆寫 · 長按移除覆寫</string>
+    <string name="gp_value_with_global">%1$s · 全域為%2$s</string>
+    <string name="gp_value_inherited">%1$s · 沿用全域設定</string>
+    <string name="gp_value_from_legacy">%1$s · 來自本遊戲舊版設定</string>
+    <string name="gp_value_from_filter">%1$s · 受本遊戲濾鏡影響（全域為%2$s）</string>
+    <string name="use_global">本遊戲覆寫 · 長按還原全域設定</string>
+    <string name="reset_setting_global_confirmation">移除本遊戲對此項的個別設定？</string>
+    <string name="editing_global_when_customized">目前遊戲已覆寫此項。這裡只會修改全域設定。</string>
+    <string name="gp_enhanced">GP 智慧增強</string>
+    <string name="gp_manual_2d">紋理設定</string>
+    <string name="gp_manual_2d_summary">紋理取樣、放大濾鏡與 GP 自訂選項</string>
+    <string name="gp_smart_texture_summary">已選擇 GP 智慧增強，可在此調整細節。</string>
+    <string name="gp_sampling_summary">控制貼圖像素的混合方式。想增強文字與立繪，可選「GP 智慧增強」。</string>
+    <string name="gp_sampling_running">結束遊戲後可切換 GP 智慧增強。</string>
+    <string name="gp_filter_summary">繪製前放大貼圖。倍率越高，顯示記憶體用量越大。</string>
+    <string name="gp_smart_filter_saved">GP 使用原始貼圖。濾鏡選擇會保留，切換至其他取樣模式後恢復。</string>
+    <string name="gp_enhancement_settings">自訂 GP 智慧增強</string>
+    <string name="gp_active_summary">調整基礎取樣、文字、二維畫面、AI 與圖集邊界。</string>
+    <string name="gp_inactive_summary">可預先設定。將紋理取樣改為「GP 智慧增強」後生效。</string>
+    <string name="gp_base_sampling">基礎取樣</string>
+    <string name="gp_base_game">由遊戲控制</string>
+    <string name="gp_base_summary">決定 GP 如何取樣未參與重建的貼圖。</string>
+    <string name="gp_font_mode">文字增強</string>
+    <string name="gp_font_summary">在高內部解析度下改善可辨識文字的筆畫。</string>
+    <string name="gp_sprite_mode">二維畫面重建</string>
+    <string name="gp_sprite_summary">改善可辨識圖示、精靈與立繪的輪廓。</string>
+    <string name="gp_ai_mode">AI 超解析度</string>
+    <string name="gp_ai_summary">在背景處理符合條件的二維素材，會占用 CPU 與顯示記憶體，初次顯示可能稍後才變清晰。</string>
+    <string name="gp_ai_saved">目前僅儲存。將「二維畫面重建」設為「自動」後生效。</string>
+    <string name="gp_atlas_isolation">圖集邊界隔離</string>
+    <string name="gp_atlas_summary">限制基礎取樣範圍，減少相鄰圖塊間的黑線與串色。已辨識的彩色圖塊重建一律限制在區塊內。</string>
     <string name="gp_graphics_quality">基礎畫質</string>
     <string name="gp_graphics_enhancement">畫質增強</string>
     <string name="gp_graphics_output">畫面輸出</string>
-    <string name="gp_display_options">更多顯示設定</string>
-    <string name="gp_display_options_summary">輸出解析度、畫面平滑、超取樣和整數縮放</string>
+    <string name="gp_display_options">顯示與輸出</string>
+    <string name="gp_display_options_summary">下螢幕、動態解析度、畫面超解析度、超取樣和後處理</string>
     <string name="gp_performance">效能最佳化</string>
     <string name="gp_performance_summary">著色器編譯、磁碟快取和畫格佇列</string>
     <string name="gp_compatibility">相容性修正</string>
@@ -15,15 +49,169 @@
     <string name="gp_texture_packs_summary">載入紋理包或匯出遊戲原始紋理</string>
     <string name="gp_graphics_developer">圖形開發人員選項</string>
     <string name="gp_graphics_developer_summary">SPIR-V 產生與最佳化，通常無需調整</string>
-    <string name="gp_font_summary">Vulkan 下 1.5 倍起增強文字。智慧重繪需 2 倍以上，支援的遊戲仍在增加。重新啟動遊戲後生效。</string>
-    <string name="gp_font_sampling_conflict">目前的紋理設定會限制字型增強。請關閉紋理放大濾鏡，並將取樣改為「由遊戲控制」。變更字型模式後需重新啟動遊戲。</string>
-    <string name="gp_sampling_summary">決定貼圖邊緣是否平滑。Vulkan 下遇到接縫黑線可試智慧取樣，想讓 2D 圖像更清晰可試銳利線性。</string>
-    <string name="gp_filter_summary">放大遊戲貼圖，會增加顯示記憶體用量。使用 HD 字型時建議關閉。</string>
-    <string name="gp_upscaling_summary">Vulkan 下，遊戲畫面需要放大到螢幕尺寸時才生效。</string>
-    <string name="gp_upscaling_overridden">後處理濾鏡優先生效。關閉濾鏡後將恢復這裡的設定。</string>
-    <string name="gp_post_stereo">關閉立體顯示後才能使用 RetroArch 預設。</string>
+    <string name="gp_upscaling_summary">僅在整幅畫面放大顯示時改善邊緣。文字建議使用像素平滑 100%，3D 可試 SGSR 1。</string>
+    <string name="gp_upscaling_overridden">後處理、色差或交錯合成生效時會接管超解析度與超取樣。仍可調整並儲存設定。</string>
+    <string name="gp_post_stereo">改變整幅畫面的風格。關閉立體顯示後才能使用 RetroArch 預設。</string>
     <string name="gp_twin_draws_included">「關閉繪製略過最佳化」已包含此效果。取消該選項後才會單獨使用這裡的設定。重新啟動遊戲後生效。</string>
     <string name="gp_shader_parent">‹ 回到上一層</string>
     <string name="gp_sampling_game_default">由遊戲控制（預設）</string>
-    <string name="gp_sampling_requires_hw">智慧取樣和銳利線性需要 Vulkan 和硬體著色器。目前已關閉硬體著色器，這兩種模式將使用遊戲原有取樣。</string>
+    <string name="gp_smooth_pixels">像素平滑</string>
+    <string name="gp_nearest">最近點</string>
+    <string name="gp_linear">線性</string>
+    <string name="gp_post_filter">後處理</string>
+    <string name="gp_stereo_filter">立體合成</string>
+    <string name="gp_mixed_filter">混合</string>
+    <string name="gp_actual_filters">上螢幕 · %1$s　下螢幕 · %2$s</string>
+    <string name="gp_not_displayed">未顯示</string>
+    <string name="screen_upscaling_sharpness_description">調高可突顯邊緣，調低讓文字更柔和。像素平滑建議從 100% 開始，過高可能讓細線閃爍。</string>
+    <string name="screen_upscaling_bottom_description">下螢幕放大時也使用超解析度。縮小時仍可獨立使用超取樣。</string>
+    <string name="screen_supersampling_description">畫面縮小時平滑鋸齒，不會自動提高內部解析度。僅限 Vulkan。</string>
+    <string-array name="gp_base_hints">
+        <item>其他貼圖沿用遊戲的取樣規則。</item>
+        <item>平滑相鄰像素之間的過渡。</item>
+        <item>針對可辨識的圖塊平滑邊緣，減少串色。</item>
+        <item>放大二維貼圖時保留更銳利的邊緣。</item>
+    </string-array>
+    <string-array name="gp_font_modes">
+        <item>關閉</item>
+        <item>邊緣銳化</item>
+        <item>智慧重繪</item>
+    </string-array>
+    <string-array name="gp_font_hints">
+        <item>略過文字增強。</item>
+        <item>提高文字邊緣的對比度。</item>
+        <item>2 倍以上嘗試高畫質重繪。等待或未辨識時，對符合條件的文字使用邊緣銳化。</item>
+    </string-array>
+    <string-array name="gp_sprite_modes">
+        <item>關閉</item>
+        <item>自動</item>
+        <item>邊緣重建</item>
+        <item>像素重建 · Scale2x</item>
+        <item>輪廓重建 · RAVU</item>
+    </string-array>
+    <string-array name="gp_sprite_hints">
+        <item>略過二維畫面重建，保留文字增強設定。</item>
+        <item>依 AI 設定處理。關閉 AI 時使用邊緣重建。</item>
+        <item>平滑圖示與立繪輪廓，不使用 AI 模型。</item>
+        <item>保留像素畫與小圖示的硬邊。</item>
+        <item>繪製時平滑斜線與輪廓，會增加 GPU 負載。</item>
+    </string-array>
+    <string-array name="gp_ai_modes">
+        <item>關閉</item>
+        <item>自動</item>
+        <item>ACNet F8B4</item>
+        <item>CuNNy NVL</item>
+    </string-array>
+    <string-array name="gp_ai_hints">
+        <item>只做邊緣重建，減少背景運算。</item>
+        <item>由 GP 判斷何時使用 AI。</item>
+        <item>適合線條細密的靜態插畫。</item>
+        <item>適合人物立繪與視覺小說。</item>
+    </string-array>
+    <string-array name="gp_sampling_hints">
+        <item>依照遊戲原本的取樣規則繪製，不啟用 GP 增強。</item>
+        <item>保留清晰的像素邊緣，適合像素畫。</item>
+        <item>混合相鄰像素，畫面更平滑，但文字可能變軟。</item>
+        <item>針對可辨識的圖塊平滑邊緣，減少串色。</item>
+        <item>放大二維貼圖時保留更銳利的邊緣。</item>
+        <item>增強可辨識的文字、圖示與立繪，暫停紋理放大濾鏡。僅限 Vulkan。</item>
+    </string-array>
+    <string-array name="gp_filter_hints">
+        <item>保留原始貼圖尺寸。</item>
+        <item>立繪與動畫。突顯輪廓，細線可能變粗。</item>
+        <item>通用圖文。使用 Catmull–Rom 插值保留小字細節和漸層。</item>
+        <item>圖示與線稿。沿邊緣平滑斜線，細筆畫可能變形。</item>
+        <item>圓潤像素畫。混合相鄰顏色，減輕曲線的階梯感。</item>
+        <item>像素圖示與精靈。保留原有配色和清晰轉角。</item>
+    </string-array>
+    <string-array name="gp_upscaling_hints">
+        <item>不額外處理放大畫面，其他畫質設定仍生效。</item>
+        <item>平滑像素交界處，適合文字、圖示與像素畫。</item>
+        <item>以較低負擔改善畫面，適合 GPU 負載較高時使用。</item>
+        <item>柔化像素間的過渡，適合漸層與插畫。</item>
+        <item>放大時突顯輪廓，適合 3D 場景。</item>
+        <item>著重邊緣細節。可與 SGSR 1 對照，留意移動時的細線閃爍。</item>
+    </string-array>
+    <string name="preferences_graphics">圖形</string>
+    <string name="internal_resolution_description">提高倍率讓 3D 模型更清晰，掉幀時可降低。Vulkan 下文字和圖示仍模糊時，可將紋理取樣設為「GP 智慧增強」。</string>
+    <string name="bottom_resolution">下螢幕解析度</string>
+    <string name="bottom_resolution_description">雙螢幕適配依下螢幕尺寸限制倍率，節能模式降至適配值的 75% 並向上取整至 0.25 倍。兩者都不超過上螢幕倍率，未分螢幕時跟隨上螢幕。僅限 Vulkan。</string>
+    <string name="bottom_resolution_same_as_top">跟隨上螢幕</string>
+    <string name="bottom_resolution_1x">原生（320×240）</string>
+    <string name="bottom_resolution_fit">雙螢幕適配</string>
+    <string name="bottom_resolution_economy">雙螢幕節能（適配倍率的 75%）</string>
+    <string name="dynamic_resolution">動態解析度</string>
+    <string name="dynamic_resolution_description">GPU 負擔較重時降低倍率，負擔減輕後再提高。切換時可能短暫停頓。僅限 Vulkan。</string>
+    <string name="texture_sampling_name">紋理取樣方式</string>
+    <string name="texture_filter_name">紋理放大濾鏡</string>
+    <string name="nearest_neighbor">最近鄰</string>
+    <string name="linear">線性過濾</string>
+    <string name="none">無</string>
+    <string name="screen_upscaling">螢幕超解析度</string>
+    <string name="screen_upscaling_filter">關閉</string>
+    <string name="screen_upscaling_light">輕量</string>
+    <string name="screen_upscaling_cubic">三次插值</string>
+    <string name="screen_upscaling_sharpness">超解析度銳利度</string>
+    <string name="post_processing_shader">後處理濾鏡</string>
+    <string name="post_processing_shader_description">從 shaders 資料夾選擇 .glsl 濾鏡，改變整幅畫面的風格。優先於螢幕超解析度。</string>
+    <string name="post_processing_shader_description_presets">選擇本機 .glsl 濾鏡或下載 RetroArch 預設。優先於螢幕超解析度。</string>
+    <string name="post_processing_shader_none">關閉</string>
+    <string name="advanced">進階</string>
+    <string name="output_resolution">輸出解析度</string>
+    <string name="output_resolution_description">調整最終輸出尺寸。降低比例可減輕 GPU 負擔，但畫面會變模糊。僅限 Vulkan。</string>
+    <string name="linear_filtering">螢幕平滑過濾</string>
+    <string name="linear_filtering_description">縮放整個畫面時平滑像素邊緣。遊戲內的貼圖由「紋理取樣方式」控制。</string>
+    <string name="use_integer_scaling">整數縮放</string>
+    <string name="use_integer_scaling_description">依 3DS 原始畫面的整數倍顯示，邊緣可能出現黑邊。</string>
+    <string name="async_shaders">非同步著色器編譯</string>
+    <string name="async_shaders_description">在背景編譯著色器，減少初次進入場景時的停頓。可能短暫缺圖，重新啟動遊戲後生效。</string>
+    <string name="stand_in_shaders">編譯時暫代繪製</string>
+    <string name="stand_in_shaders_description">等候編譯時先用通用著色器繪製，減少短暫缺圖。強制開啟可能降低幀率，重新啟動遊戲後生效。</string>
+    <string name="stand_in_shaders_auto">自動</string>
+    <string name="stand_in_shaders_on">開啟</string>
+    <string name="use_disk_shader_cache">磁碟著色器快取</string>
+    <string name="use_disk_shader_cache_description">將著色器儲存至磁碟以減少重複編譯。需開啟硬體著色器。</string>
+    <string name="use_skip_duplicate_frames">略過重複畫格</string>
+    <string name="use_skip_duplicate_frames_description">畫面未改變時略過重複提交，方便外部補幀工具辨識新畫格。</string>
+    <string name="use_limit_frames_ahead_of_gpu">限制預先繪製的畫格數</string>
+    <string name="use_limit_frames_ahead_of_gpu_description">減少等候 GPU 處理的畫格，可降低操作延遲，部分遊戲可能掉幀。</string>
+    <string name="keep_twin_draws">保留雙遍繪製</string>
+    <string name="keep_twin_draws_description">完整繪製兩次相似的畫面，可能減少閃爍與殘影。可能降低效能，重新啟動遊戲後生效。</string>
+    <string name="keep_all_draws">關閉繪製略過最佳化</string>
+    <string name="keep_all_draws_description">模型或貼圖仍消失時可試用。停用四項略過最佳化，可能明顯降低效能，重新啟動遊戲後生效。</string>
+    <string name="shaders_accurate_mul">精確乘法</string>
+    <string name="shaders_accurate_mul_description">可修正部分遊戲的圖形錯誤，可能降低效能。重新啟動遊戲後生效。</string>
+    <string name="gp_precise_shader_math">精確著色器運算</string>
+    <string name="gp_precise_shader_math_description">保留頂點與深度計算順序，嘗試減少模型接縫。可能降低效能並觸發著色器重建。</string>
+    <string name="disable_right_eye_render">停用右眼繪製</string>
+    <string name="disable_right_eye_render_description">只繪製單眼畫面可能提升部分遊戲的效能，也可能引起閃爍。</string>
+    <string name="delay_render_thread">延遲遊戲繪製執行緒</string>
+    <string name="delay_render_thread_description">提交資料至 GPU 時短暫等待，可能改善少數動態幀率遊戲的效能。</string>
+    <string name="render_3d_which_display">立體顯示</string>
+    <string name="render_3d_which_display_description">選擇使用立體效果的顯示器。只連接一個螢幕時可選全部。</string>
+    <string name="render3d">立體 3D 模式</string>
+    <string name="render3d_description">配合顯示裝置選擇模式。色差與交錯模式會作用於所有顯示器。</string>
+    <string name="factor3d">立體深度</string>
+    <string name="factor3d_description">模擬 3DS 的景深滑桿。請從 0% 至 100% 之間調整，過高可能產生圖形錯誤。</string>
+    <string name="swap_eyes_3d">交換左右眼</string>
+    <string name="swap_eyes_3d_description">立體畫面遠近顛倒時開啟。</string>
+    <string name="cardboard_screen_size">畫面大小</string>
+    <string name="cardboard_screen_size_description">依比例縮放 VR 畫面，調整可見範圍。</string>
+    <string name="cardboard_x_shift">水平位移</string>
+    <string name="cardboard_x_shift_description">正值讓左右眼畫面向中央移動，負值則向外移動。</string>
+    <string name="cardboard_y_shift">垂直位移</string>
+    <string name="cardboard_y_shift_description">正值讓畫面向下移動，負值則向上移動。</string>
+    <string name="custom_textures">自訂紋理</string>
+    <string name="custom_textures_description">載入 load/textures/[Title ID] 目錄下的紋理包。</string>
+    <string name="async_custom_loading">非同步載入自訂紋理</string>
+    <string name="async_custom_loading_description">在背景載入紋理包以減少停頓。重新啟動遊戲後生效。</string>
+    <string name="dump_textures">匯出原始紋理</string>
+    <string name="dump_textures_description">將紋理儲存至 dump/textures/[Title ID]，可能占用大量儲存空間。</string>
+    <string name="spirv_shader_gen">使用 SPIR-V 著色器</string>
+    <string name="spirv_shader_gen_description">直接產生 SPIR-V 以模擬 PICA 著色器。遇到圖形錯誤時可關閉比較。</string>
+    <string name="disable_spirv_optimizer">停用 SPIR-V 最佳化</string>
+    <string name="disable_spirv_optimizer_description">略過編譯時的最佳化，可能減少停頓，但會影響部分裝置的繪製效能。</string>
+    <string name="performance_overlay_show_fps_description">顯示遊戲目前每秒的畫格數。</string>
+    <string name="reset_all_settings_description">恢復所有預設值，包含各遊戲的專屬設定。確認後無法復原。</string>
+    <string name="reset_settings_to_global_description">清除本遊戲的專屬設定，重新使用全域設定。確認後無法復原。</string>
 </resources>

@@ -31,6 +31,7 @@ enum class BooleanSetting(
     ASYNC_SHADERS(SettingKeys.async_shader_compilation(), CitraSettings.SECTION_RENDERER, true),
     KEEP_TWIN_DRAWS("keep_twin_draws", CitraSettings.SECTION_RENDERER, false),
     KEEP_ALL_DRAWS("keep_all_draws", CitraSettings.SECTION_RENDERER, false),
+    PRECISE_SHADER_MATH("gp_precise_shader_math", CitraSettings.SECTION_RENDERER, false),
     DISABLE_SPIRV_OPTIMIZER(
         SettingKeys.disable_spirv_optimizer(),
         CitraSettings.SECTION_RENDERER,
@@ -149,6 +150,7 @@ enum class BooleanSetting(
         false
     ),
     USE_FRAME_LIMIT(SettingKeys.use_frame_limit(), CitraSettings.SECTION_RENDERER, true),
+    GP_ATLAS_ISOLATION("gp_atlas_isolation", CitraSettings.SECTION_RENDERER, true),
     DYNAMIC_RESOLUTION(SettingKeys.dynamic_resolution(), CitraSettings.SECTION_RENDERER, false),
     DEBUG_RENDERER(SettingKeys.renderer_debug(), CitraSettings.SECTION_DEBUG, false),
     DISABLE_RIGHT_EYE_RENDER(
@@ -205,11 +207,7 @@ enum class BooleanSetting(
     // On: the releases it looks for are this fork's own (features/updatechecker)
     CHECK_FOR_UPDATES(SettingKeys.check_for_update_on_start(), CitraSettings.SECTION_MISC, true);
 
-    override fun valueFromString(string: String): Boolean? = when (string.trim().lowercase()) {
-        "1", "true" -> true
-        "0", "false" -> false
-        else -> null
-    }
+    override fun valueFromString(string: String): Boolean? = parse(string)
 
     override val isRuntimeEditable: Boolean
         get() {
@@ -222,12 +220,20 @@ enum class BooleanSetting(
         }
 
     companion object {
+        internal fun parse(string: String): Boolean? = when (string.trim().lowercase()) {
+            "1", "true" -> true
+            "0", "false" -> false
+            else -> null
+        }
+
         private val NOT_RUNTIME_EDITABLE = listOf(
             PLUGIN_LOADER,
             ALLOW_PLUGIN_LOADER,
+            GP_ATLAS_ISOLATION,
             ASYNC_SHADERS,
             KEEP_TWIN_DRAWS,
             KEEP_ALL_DRAWS,
+            PRECISE_SHADER_MATH,
             DELAY_START_LLE_MODULES,
             DETERMINISTIC_ASYNC_OPERATIONS,
             REQUIRED_ONLINE_LLE_MODULES,

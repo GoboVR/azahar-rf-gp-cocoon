@@ -11,6 +11,8 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <boost/serialization/export.hpp>
@@ -69,6 +71,30 @@ public:
      * @param server_session ServerSession associated with the connection.
      */
     virtual void ClientDisconnected(std::shared_ptr<ServerSession> server_session);
+
+    /// Run-Ahead checkpoint metadata & host-resource transfer hooks.
+    /// Services with cross-prefix shared modules, background timing events, or live host handles
+    /// override these locally instead of maintaining centralized name tables in SM / Core::System.
+    virtual std::string_view GetRunAheadFamily(std::string_view port_name) const {
+        const auto pos = port_name.find(':');
+        return pos == std::string_view::npos ? port_name : port_name.substr(0, pos);
+    }
+    virtual bool IsAlwaysActiveForRunAhead() const {
+        return false;
+    }
+    virtual bool NeedsRunAheadHostTransfer() const {
+        return false;
+    }
+    virtual const void* GetRunAheadModuleKey() const {
+        return this;
+    }
+    virtual void TransferHostStateFrom(SessionRequestHandler& prev) {}
+
+    /// Called once after a full savestate load (`.cst`) to reopen/restart live host resources
+    /// (e.g. camera capture, microphone stream) that are deferred out of `serialize()`.
+    /// Not called on Run-Ahead rollbacks, which transfer already-open resources via
+    /// `TransferHostStateFrom()`.
+    virtual void ReconcileHostResourcesAfterStateLoad() {}
 
     /// Empty placeholder structure for services with no per-session data. The session data classes
     /// in each service must inherit from this.
@@ -269,6 +295,24 @@ public:
                                              std::shared_ptr<WakeupCallback> callback);
 
 private:
+    template <typename AsyncFunctor>
+    auto MakeAsyncTask(AsyncFunctor async_section) {
+        return [this, work = std::move(async_section)] {
+            s64 delay;
+            try {
+                delay = work(*this);
+            } catch (...) {
+                // Both launchers store exceptions in the future. Its consumer sleeps
+                // indefinitely unless we schedule the wakeup on this path too.
+                thread->WakeAfterDelay(0, true);
+                throw;
+            }
+            thread->WakeAfterDelay(delay, true);
+        };
+    }
+
+    bool CompleteAsync(std::future<void>& future);
+
     template <typename ResultFunctor>
     class AsyncWakeUpCallback : public WakeupCallback {
     public:
@@ -290,10 +334,9 @@ private:
 
         void WakeUp(std::shared_ptr<Kernel::Thread> thread, Kernel::HLERequestContext& ctx,
                     Kernel::ThreadWakeupReason reason) override {
-            if (future.valid()) {
-                future.get();
+            if (!future.valid() || ctx.CompleteAsync(future)) {
+                functor(ctx);
             }
-            functor(ctx);
         }
 
         bool SupportsSerialization() override {
@@ -306,6 +349,17 @@ private:
         std::future<void> future;
         bool guest_memory;
     };
+
+    template <typename AsyncFunctor, typename ResultFunctor>
+    void RunInline(const char* reason, AsyncFunctor& work, ResultFunctor& reply) {
+        const auto delay = std::chrono::nanoseconds(work(*this));
+        if (delay.count() > 0) {
+            SleepClientThread(reason, delay, std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(
+                                                 kernel, reply, std::future<void>{}));
+        } else {
+            reply(*this);
+        }
+    }
 
 public:
     /**
@@ -329,25 +383,14 @@ public:
                   bool really_async = true, bool guest_memory = true) {
 
         if (!Settings::values.deterministic_async_operations && really_async) {
+            auto future = std::async(std::launch::async, MakeAsyncTask(std::move(async_section)));
             this->SleepClientThread(
                 "RunAsync", std::chrono::nanoseconds(-1),
                 std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(
-                    kernel, result_function,
-                    std::move(std::async(std::launch::async, [this, async_section] {
-                        s64 sleep_for = async_section(*this);
-                        this->thread->WakeAfterDelay(sleep_for, true);
-                    })), guest_memory));
+                    kernel, result_function, std::move(future), guest_memory));
 
         } else {
-            s64 sleep_for = async_section(*this);
-            if (sleep_for > 0) {
-                auto parallel_wakeup = std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(
-                    kernel, result_function, std::move(std::future<void>()));
-                this->SleepClientThread("RunAsync", std::chrono::nanoseconds(sleep_for),
-                                        parallel_wakeup);
-            } else {
-                result_function(*this);
-            }
+            RunInline("RunAsync", async_section, result_function);
         }
     }
 
@@ -371,10 +414,8 @@ public:
         if (!Settings::values.deterministic_async_operations && really_async) {
 
             // We use packaged_task so we can retrieve a std::future to pass to AsyncWakeUpCallback
-            auto task = std::make_shared<std::packaged_task<void()>>([this, async_section] {
-                s64 sleep_for = async_section(*this);
-                this->thread->WakeAfterDelay(sleep_for, true);
-            });
+            auto task = std::make_shared<std::packaged_task<void()>>(
+                MakeAsyncTask(std::move(async_section)));
 
             auto future = task->get_future();
 
@@ -385,16 +426,7 @@ public:
                                         kernel, result_function, std::move(future)));
 
         } else {
-            // Synchronous fallback (same logic as original)
-            s64 sleep_for = async_section(*this);
-            if (sleep_for > 0) {
-                auto parallel_wakeup = std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(
-                    kernel, result_function, std::move(std::future<void>()));
-                this->SleepClientThread("RunOnThread", std::chrono::nanoseconds(sleep_for),
-                                        parallel_wakeup);
-            } else {
-                result_function(*this);
-            }
+            RunInline("RunOnThread", async_section, result_function);
         }
     }
 

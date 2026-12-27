@@ -23,6 +23,11 @@ public:
         return current_tick.load(std::memory_order_acquire);
     }
 
+    /// Last successful queue submission. CurrentTick also counts pending worker commands.
+    [[nodiscard]] u64 SubmittedTick() const noexcept {
+        return submitted_tick.load(std::memory_order_relaxed);
+    }
+
     [[nodiscard]] u64 KnownGpuTick() const noexcept {
         return gpu_tick.load(std::memory_order_acquire);
     }
@@ -46,6 +51,7 @@ public:
                             u64 signal_value) = 0;
 
 protected:
+    std::atomic<u64> submitted_tick{0};
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
 };

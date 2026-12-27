@@ -54,6 +54,9 @@ HackManager hack_manager = {
                      0x000400000008F800, // KOR
                      0x000400000008F900, // CHI
 
+                     // Professor Layton vs. Phoenix Wright: Ace Attorney (facial seams)
+                     0x0004000000078B00, // JPN
+
                      // Mario & Luigi: Superstar Saga + Bowsers Minions
                      0x00040000001B8F00, // USA
                      0x00040000001B9000, // EUR

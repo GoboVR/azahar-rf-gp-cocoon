@@ -80,7 +80,9 @@ public:
     }
     Vote OnDraw(DrawFacts& facts) override;
     Vote OnFill(const FillFacts& facts) override;
+    void OnOtherWork(PAddr start, PAddr end) override;
     Vote OnTransfer(const TransferFacts& facts) override;
+    void OnUnseen() override;
     void OnFrameEnd(const FrameFacts& facts) override;
     void Reset() override {
         const bool was_allowed = allowed;
@@ -175,6 +177,9 @@ private:
     /// The place in the second run at which a copy took the image elsewhere than to a buffer of
     /// an eye (NO_COPY: none did)
     u32 copied_at{NO_COPY};
+    /// True only right after OnTransfer set `copied_at` so OnUnseen can undo it if another rule
+    /// left that copy out
+    bool just_set_copied{};
     /// With ExplainScenePasses: the registers each draw of the first run went by, to say which
     /// of them a draw of the second run has differently
     std::vector<std::vector<u32>> first_registers;
@@ -183,7 +188,7 @@ private:
     /// The backdrop last found to cover its viewport, by its registers, and in which frame
     u64 backdrop_state{};
     u32 backdrop_frame{};
-    std::vector<PAddr> sampled;
+    SampledTextures sampled;
     bool too_many_sampled{};
     /// Where the first run's image was transferred to
     PAddr first_went_to{};

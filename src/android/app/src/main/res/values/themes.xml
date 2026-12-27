@@ -15,6 +15,9 @@
         <item name="colorOnErrorContainer">@color/citra_onErrorContainer</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="gpMenuHighlight">@null</item>
+        <item name="gpMenuButtonStroke">@android:color/transparent</item>
+        <item name="gpMenuFilledStroke">@android:color/transparent</item>
         <item name="sliderStyle">@style/CitraSlider</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
     </style>

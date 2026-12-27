@@ -30,6 +30,7 @@ import kotlin.math.min
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
+import org.citra.citra_emu.activities.EmulationActivity
 import org.citra.citra_emu.features.input.Hotkey
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
@@ -53,12 +54,10 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
     private val overlayDpads: MutableSet<InputOverlayDrawableDpad> = HashSet()
     private val overlayJoysticks: MutableSet<InputOverlayDrawableJoystick> = HashSet()
     private var isInEditMode = false
+    private var touchscreenPressed = false
     private var buttonBeingConfigured: InputOverlayDrawableButton? = null
     private var dpadBeingConfigured: InputOverlayDrawableDpad? = null
     private var joystickBeingConfigured: InputOverlayDrawableJoystick? = null
-
-    // Stores the ID of the pointer that interacted with the 3DS touchscreen.
-    private var touchscreenPointerId = -1
 
     // Whether the in-game menu, with the shade behind it, lies over the game's picture.
     private var drawerShowing = false
@@ -67,9 +66,6 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
         if (!preferences.getBoolean("OverlayInit", false)) {
             defaultOverlay()
         }
-
-        // Reset 3ds touchscreen pointer ID
-        touchscreenPointerId = -1
 
         // Load the controls.
         refreshControls()
@@ -120,6 +116,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
      */
     fun setDrawerShowing(showing: Boolean) {
         if (drawerShowing != showing) {
+            if (showing) releaseInputs()
             drawerShowing = showing
             // The window's transparent region is worked out anew after a layout
             requestLayout()
@@ -147,7 +144,66 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
         }
     }
 
+    private val gamepad get() = (context as? EmulationActivity)?.gamepadEventHandler
+
+    private fun sendButton(id: Int, status: Int, pointerId: Int?) {
+        val pressed = status == NativeLibrary.ButtonState.PRESSED
+        if (gamepad?.handleTouchButton(id, pressed, pointerId) != true) {
+            NativeLibrary.onGamePadEvent(NativeLibrary.TOUCHSCREEN_DEVICE, id, status)
+        }
+    }
+
+    private fun sendDpad(dpad: InputOverlayDrawableDpad, pointerId: Int?) {
+        sendButton(dpad.upId, dpad.upStatus, pointerId)
+        sendButton(dpad.downId, dpad.downStatus, pointerId)
+        sendButton(dpad.leftId, dpad.leftStatus, pointerId)
+        sendButton(dpad.rightId, dpad.rightStatus, pointerId)
+    }
+
+    private fun sendStick(stick: InputOverlayDrawableJoystick) {
+        NativeLibrary.onGamePadMoveEvent(
+            NativeLibrary.TOUCHSCREEN_DEVICE, stick.joystickId, stick.xAxis, stick.yAxis
+        )
+    }
+
+    // Cancellation ends every pointer, including controls that were slid onto.
+    fun releaseInputs() {
+        if (NativeLibrary.sEmulationActivity.get() !== context) return
+        for (button in overlayButtons) {
+            if (button.trackId == -1) continue
+            val pressed = button.status == NativeLibrary.ButtonState.PRESSED
+            button.release()
+            if (!pressed) continue
+            if (button.id == Hotkey.COMBO_BUTTON.button) ComboHelper.comboActivate(button.status)
+            sendButton(button.id, button.status, null)
+        }
+        for (dpad in overlayDpads) {
+            if (dpad.trackId == -1) continue
+            dpad.release()
+            sendDpad(dpad, null)
+        }
+        for (stick in overlayJoysticks) {
+            if (stick.trackId == -1) continue
+            stick.release()
+            sendStick(stick)
+        }
+        if (touchscreenPressed) {
+            touchscreenPressed = false
+            NativeLibrary.onTouchEvent(0f, 0f, false)
+        }
+        invalidate()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) releaseInputs()
+    }
+
     override fun onTouch(v: View, event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            releaseInputs()
+            return true
+        }
         if (isInEditMode) {
             return onTouchWhileEditing(event)
         }
@@ -155,6 +211,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
         // Deliver the touch events as they arrive instead of batching them to the next
         // frame.
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            gamepad?.beginTouch()
             requestUnbufferedDispatch(event)
         }
 
@@ -223,6 +280,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                     NativeLibrary.onTouchMoved(xPosition.toFloat(), yPosition.toFloat())
                     continue
                 } else if (isActionUp) {
+                    touchscreenPressed = false
                     NativeLibrary.onTouchEvent(0f, 0f, false)
                     break // Up and down actions shouldn't loop
                 }
@@ -255,11 +313,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                         ComboHelper.comboActivate(button.status)
                     }
 
-                    NativeLibrary.onGamePadEvent(
-                        NativeLibrary.TOUCHSCREEN_DEVICE,
-                        button.id,
-                        button.status
-                    )
+                    sendButton(button.id, button.status, if (isActionDown) pointerId else null)
 
                     shouldUpdateView = true
                 }
@@ -279,26 +333,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                     }
                     anyOverlayStateChanged = true
 
-                    NativeLibrary.onGamePadEvent(
-                        NativeLibrary.TOUCHSCREEN_DEVICE,
-                        dpad.upId,
-                        dpad.upStatus
-                    )
-                    NativeLibrary.onGamePadEvent(
-                        NativeLibrary.TOUCHSCREEN_DEVICE,
-                        dpad.downId,
-                        dpad.downStatus
-                    )
-                    NativeLibrary.onGamePadEvent(
-                        NativeLibrary.TOUCHSCREEN_DEVICE,
-                        dpad.leftId,
-                        dpad.leftStatus
-                    )
-                    NativeLibrary.onGamePadEvent(
-                        NativeLibrary.TOUCHSCREEN_DEVICE,
-                        dpad.rightId,
-                        dpad.rightStatus
-                    )
+                    sendDpad(dpad, if (isActionDown) pointerId else null)
 
                     shouldUpdateView = true
                 }
@@ -317,13 +352,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                     }
                     anyOverlayStateChanged = true
 
-                    val axisID = joystick.joystickId
-                    NativeLibrary.onGamePadMoveEvent(
-                        NativeLibrary.TOUCHSCREEN_DEVICE,
-                        axisID,
-                        joystick.xAxis,
-                        joystick.yAxis
-                    )
+                    sendStick(joystick)
 
                     shouldUpdateView = true
                 }
@@ -357,6 +386,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                 }
 
                 if (!isDpadPressed && !isJoystickPressed) {
+                    touchscreenPressed = true
                     NativeLibrary.onTouchEvent(xPosition.toFloat(), yPosition.toFloat(), true)
                 }
             }
@@ -677,6 +707,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
     }
 
     fun refreshControls() {
+        releaseInputs()
         // Remove all the overlay buttons from the HashSet.
         overlayButtons.clear()
         overlayDpads.clear()

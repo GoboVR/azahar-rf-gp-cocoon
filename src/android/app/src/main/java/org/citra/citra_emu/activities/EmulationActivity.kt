@@ -64,11 +64,11 @@ import org.citra.citra_emu.utils.EmulationSession
 import org.citra.citra_emu.viewmodel.EmulationViewModel
 
 class EmulationActivity : AppCompatActivity() {
-    var isActivityRecreated = false
     val emulationViewModel: EmulationViewModel by viewModels()
     private lateinit var binding: ActivityEmulationBinding
     private lateinit var screenAdjustmentUtil: ScreenAdjustmentUtil
-    private lateinit var gamepadEventHandler: GamepadEventHandler
+    internal lateinit var gamepadEventHandler: GamepadEventHandler
+        private set
     lateinit var secondaryDisplayManager: SecondaryDisplay
 
     private val onShutdown = Runnable {
@@ -103,15 +103,15 @@ class EmulationActivity : AppCompatActivity() {
         deliverResumeLoad()
     }
 
-    private fun deliverResumeLoad() {
+    internal fun deliverResumeLoad() {
         if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
         val session = emulationViewModel.session ?: return
-        val slot = session.takeResumeLoad() ?: return
-        val generation = session.resumeGeneration.takeIf { it != 0L }
+        val request = session.takeResumeLoad() ?: return
+        val generation = request.generation.takeIf { it != 0L }
             ?: NativeLibrary.getStateGeneration()
         val target = processGame?.titleId ?: 0L
         if (generation == 0L || (target != 0L && target != NativeLibrary.getRunningTitleId()) ||
-            !NativeLibrary.loadState(slot, generation)
+            !NativeLibrary.loadState(request.slot, generation, request.token)
         ) {
             Toast.makeText(this, R.string.state_busy, Toast.LENGTH_SHORT).show()
         }
@@ -132,6 +132,7 @@ class EmulationActivity : AppCompatActivity() {
         RefreshRateUtil.enforceRefreshRate(this, sixtyHz = true)
 
         ThemeUtil.setTheme(this)
+        theme.applyStyle(R.style.GpGameMenu, true)
 
         if (!ensureUserDirectoryReady()) {
             super.onCreate(null) // null: don't restore fragments into an activity we're killing
@@ -153,8 +154,7 @@ class EmulationActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         if (sessionForGame().active) NativeLibrary.setEmulationActivity(this)
-        isActivityRecreated = savedInstanceState != null
-        if (!isActivityRecreated) processGame = null
+        if (savedInstanceState == null) processGame = null
 
         processGame = processGame ?: GameHelper.getGameFromIntent(this, intent)
         val game = processGame
@@ -198,9 +198,6 @@ class EmulationActivity : AppCompatActivity() {
         instance = this
 
         applyOrientationSettings() // Check for orientation settings at startup
-
-        // TODO: all 3dsx homebrew will have titleId = 0, so make this use something different
-        if (game != null && game.titleId != 0L) NativeLibrary.playTimeManagerStart(game.titleId)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -216,7 +213,8 @@ class EmulationActivity : AppCompatActivity() {
                 Log.info("[EmulationActivity] Loading save state slot $requestedSlot on running game")
                 // singleTop delivers the intent while the fragment is paused.
                 val generation = NativeLibrary.getStateGeneration()
-                if (!session.queueResumeLoad(requestedSlot, generation)) {
+                val token = intent.getLongExtra("loadStateToken", 0L)
+                if (!session.queueResumeLoad(requestedSlot, generation, token)) {
                     Toast.makeText(this, R.string.state_busy, Toast.LENGTH_SHORT).show()
                 }
                 return
@@ -228,7 +226,6 @@ class EmulationActivity : AppCompatActivity() {
         gamepadEventHandler.reset()
         replaceGameSession()
         setIntent(intent)
-        NativeLibrary.playTimeManagerStop()
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
         emulationViewModel.setEmulationStarted(false)
@@ -237,10 +234,6 @@ class EmulationActivity : AppCompatActivity() {
         val game = processGame
         loadGameSettings(game)
         secondaryDisplayManager.updateDisplay()
-
-        if (game != null && game.titleId != 0L) {
-            NativeLibrary.playTimeManagerStart(game.titleId)
-        }
 
         enableFullscreenImmersive()
 
@@ -264,9 +257,6 @@ class EmulationActivity : AppCompatActivity() {
         if (CitraSettings.activeSettings.getAllGlobal().isEmpty()) {
             SettingsFile.loadGlobalSettings(CitraSettings.activeSettings)
         }
-        // (a game started straight from a launcher never passes the main screen: here too,
-        // before the game's own settings are read and before the core reads any for it)
-        SettingsFile.resetNativeExecutionOnce(CitraSettings.activeSettings)
         val gameId = if (game == null ||
             game.titleId == 0L
         ) {
@@ -304,6 +294,7 @@ class EmulationActivity : AppCompatActivity() {
     // onWindowFocusChanged to prevent the unwanted status bar state.
     override fun onResume() {
         enableFullscreenImmersive()
+        RefreshRateUtil.reportDisplayRefreshInfo(this)
         // The ViewModel survives rotation. A new process waits for its own launch callback.
         if (emulationViewModel.emulationStarted.value) applyOrientationSettings()
         super.onResume()
@@ -351,7 +342,6 @@ class EmulationActivity : AppCompatActivity() {
         if (::gamepadEventHandler.isInitialized) gamepadEventHandler.reset()
         EmulationLifecycleUtil.removeHook(onShutdown)
         val owner = NativeLibrary.sEmulationActivity.get() === this
-        if (owner) NativeLibrary.playTimeManagerStop()
         if (instance === this) instance = null
         secondaryDisplayManager.releasePresentation()
         secondaryDisplayManager.releaseVD()

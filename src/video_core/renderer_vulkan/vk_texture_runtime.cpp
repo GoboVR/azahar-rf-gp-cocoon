@@ -21,7 +21,6 @@
 #include "video_core/heuristics/texture_sampling.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
 #include "video_core/rasterizer_cache/surface_params.h"
-#include "video_core/renderer_vulkan/upload_capacity.h"
 #include "video_core/renderer_vulkan/vk_blit_helper.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
@@ -32,6 +31,7 @@
 #include "common/microprofile.h"
 #include "common/scope_exit.h"
 #include "common/trace_markers.h"
+#include "core/memory.h"
 #include "video_core/custom_textures/material.h"
 #include "video_core/frame_state_dump.h"
 #include "video_core/rasterizer_cache/texture_codec.h"
@@ -232,8 +232,6 @@ vk::ImageSubresourceRange MakeSubresourceRange(vk::ImageAspectFlags aspect, u32 
         .layerCount = VK_REMAINING_ARRAY_LAYERS,
     };
 }
-
-constexpr u64 DOWNLOAD_BUFFER_SIZE = 16_MiB;
 
 /// The colour format a plain image of a depth format's size is measured with, see
 /// ReportCompression
@@ -486,18 +484,18 @@ void Handle::Destroy() {
     allocation = VK_NULL_HANDLE;
 }
 
-TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
-                               RenderManager& renderpass_cache, DescriptorUpdateQueue& update_queue,
-                               u32 num_swapchain_images_)
-    : instance{instance}, scheduler{scheduler}, renderpass_cache{renderpass_cache},
+TextureRuntime::TextureRuntime(Memory::MemorySystem& memory_, const Instance& instance,
+                               Scheduler& scheduler, RenderManager& renderpass_cache,
+                               DescriptorUpdateQueue& update_queue, u32 num_swapchain_images_)
+    : memory{memory_}, instance{instance}, scheduler{scheduler},
+      renderpass_cache{renderpass_cache},
       blit_helper{instance, scheduler, renderpass_cache, update_queue},
       upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc,
-                    UploadCapacity::Resolve(UploadCapacity::initial_mib.load(std::memory_order_relaxed)),
-                    BufferType::Upload},
+                    instance.GetMemoryBudget().upload_buffer_bytes, BufferType::Upload},
       download_buffer{instance, scheduler,
                       vk::BufferUsageFlagBits::eTransferDst |
                           vk::BufferUsageFlagBits::eStorageBuffer,
-                      DOWNLOAD_BUFFER_SIZE, BufferType::Download},
+                      instance.GetMemoryBudget().download_buffer_bytes, BufferType::Download},
       num_swapchain_images{num_swapchain_images_}, etc_block_traits{instance.GetEtcBlockTraits()} {}
 
 TextureRuntime::~TextureRuntime() = default;
@@ -543,7 +541,7 @@ void TextureRuntime::Retire(Handle&& handle) {
 
 void TextureRuntime::FreeRetired() {
 #ifdef __ANDROID__
-    if (retired.empty() && retired_fonts.empty()) {
+    if (retired.empty() && retired_ui.empty()) {
 #else
     if (retired.empty()) {
 #endif
@@ -563,7 +561,7 @@ void TextureRuntime::FreeRetired() {
     };
     release(retired);
 #ifdef __ANDROID__
-    release(retired_fonts);
+    release(retired_ui);
 #endif
 }
 
@@ -630,7 +628,7 @@ bool TextureRuntime::HadCostlySwaps(PAddr addr, u32 width, u32 height) const {
 
 void TextureRuntime::NoteRead(const Surface& surface, const Common::Rectangle<u32>* within,
                               const char* by) {
-    if (surface.type != VideoCore::SurfaceType::DepthStencil) {
+    if (!(surface.Aspect() & vk::ImageAspectFlagBits::eDepth)) {
         return;
     }
     if (!within) {
@@ -655,8 +653,7 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
 
     if (!source.traits.needs_conversion && !dest.traits.needs_conversion &&
         source.type == dest.type) {
-        CopyTextures(source, dest, copy);
-        return true;
+        return CopyTextures(source, dest, copy);
     }
 
     if (src_format == PixelFormat::D24S8 && dst_format == PixelFormat::RGBA8) {
@@ -681,6 +678,21 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
             return false;
         }
         return blit_helper.ConvertD16ToRG8(source, dest, copy);
+    }
+
+    if (src_format == PixelFormat::RG8 && dst_format == PixelFormat::D16 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRG8ToD16(source, dest, copy);
+    }
+
+    if (src_format == PixelFormat::RGBA8 && dst_format == PixelFormat::D24S8 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRGBA8ToDS24S8(source, dest, copy);
+    }
+
+    if (src_format == PixelFormat::RGBA4 && dst_format == PixelFormat::RGB5A1 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRGBA4ToRGB5A1(source, dest, copy);
     }
 
     LOG_WARNING(Render_Vulkan, "Unimplemented reinterpretation {}({}) -> {}({})",
@@ -920,7 +932,7 @@ void RecordCopies(Scheduler& scheduler, const RecordParams& params,
 
 bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
                                   std::span<const VideoCore::TextureCopy> copies) {
-    if (source.type == VideoCore::SurfaceType::DepthStencil) {
+    if (source.Aspect() & vk::ImageAspectFlagBits::eDepth) {
         // (Each copy says what it reads: depth that was left unstored elsewhere is not read)
         for (const VideoCore::TextureCopy& copy : copies) {
             const Common::Rectangle<u32> read{
@@ -950,9 +962,13 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
             return copy.src_level == 0 && copy.dst_level == 0 && copy.src_layer == 0 &&
                    copy.dst_layer == 0;
         });
-        if (into && level_zero && IsOneToOne(into->blit) &&
-            into->src_serial != dest.SerialIfAny() && dest.sample_count == 1 &&
-            dest.Aspect() == vk::ImageAspectFlagBits::eColor && dest.traits.blit_support) {
+        // A reinterpretation copies bits. Replacing it with a format-converting blit
+        // would instead preserve channel values.
+        if (into && level_zero && into->src_format == source.traits.native &&
+            source.traits.native == dest.traits.native && IsOneToOne(into->blit) &&
+            into->src_serial != dest.SerialIfAny() &&
+            dest.sample_count == 1 && dest.Aspect() == vk::ImageAspectFlagBits::eColor &&
+            dest.traits.blit_support) {
             // (a copy of it: the list may change below)
             const PendingBlit from = *into;
             dest.NoteAllWritten();
@@ -1357,7 +1373,8 @@ std::optional<TextureRuntime::ShownSource> TextureRuntime::ShownThroughBlit(
         return std::nullopt;
     }
     const PendingBlit* const into = FindBlitInto(surface.SerialIfAny());
-    if (!into || !into->src_view || !IsOneToOne(into->blit)) {
+    if (!into || !into->src_view || into->src_format != surface.traits.native ||
+        !IsOneToOne(into->blit)) {
         return std::nullopt;
     }
     return ShownSource{
@@ -1691,7 +1708,11 @@ void TextureRuntime::BlitAveraged(Surface& source, Surface& dest,
     const u32 detail_height = blit.detail_height != 0 ? blit.detail_height : height;
     if (width <= detail_width && height <= detail_height) {
         // That is no more than the detail asked for (the console's own scale, or no detail
-        // named): the one halving is all there is to do
+        // named): use the exact truncating PICA200 box-filter & narrow-format shader when it
+        // applies, otherwise fall back to a linear hardware blit.
+        if (blit_helper.BlitDisplayTransferAveraged(source, dest, blit)) {
+            return;
+        }
         step(source.Image(), source.AccessFlags(), blit.src_level, blit.src_rect, dest.Image(),
              dest.AccessFlags(), blit.dst_level, blit.dst_rect);
         return;
@@ -1986,7 +2007,10 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
         // The source waits for a blit itself: this one reads where that one reads
         bool through = false;
         if (const PendingBlit* into = FindBlitInto(source.SerialIfAny())) {
-            if (IsOneToOne(into->blit) && into->src_serial != entry.dst_serial) {
+            // Equal dimensions alone do not make a conversion lossless. A round trip
+            // through RGB565, for example, must lose alpha and quantize the colour.
+            if (into->src_format == source.traits.native && IsOneToOne(into->blit) &&
+                into->src_serial != entry.dst_serial) {
                 entry.src_serial = into->src_serial;
                 entry.src_image = into->src_image;
                 entry.src_access = into->src_access;
@@ -2038,13 +2062,20 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
 
     renderpass_cache.EndRendering();
 
-    // Must resolve images first
-    // Todo(wunk): Add a "dirty" flag for msaa resolves to avoid redundant image resolves
-    if (source.sample_count > 1) {
+    // Only resolve color MSAA surfaces that have unresolved writes in Type::MultiSampled.
+    // MSAA renderpasses (including ClearWithRenderpass) already resolve via pResolveAttachments /
+    // pDepthStencilResolveAttachment at endRenderPass, and vkCmdResolveImage is invalid on
+    // depth/stencil images. Skip resolving dest when the blit completely overwrites it.
+    if (source.NeedsMsaaResolve() && source.Aspect() == vk::ImageAspectFlagBits::eColor) {
         blit_helper.ResolveTexture(source);
     }
-    if (dest.sample_count > 1) {
-        blit_helper.ResolveTexture(dest);
+    const bool dest_overwritten = blit.dst_level == 0 && blit.dst_rect == dest.GetScaledRect();
+    if (dest.NeedsMsaaResolve() && dest.Aspect() == vk::ImageAspectFlagBits::eColor) {
+        if (dest_overwritten) {
+            dest.ClearMsaaDirty();
+        } else {
+            blit_helper.ResolveTexture(dest);
+        }
     }
 
     const RecordParams params = {
@@ -2141,24 +2172,26 @@ bool TextureRuntime::NeedsConversion(const Surface& surface) const {
 }
 
 #ifdef __ANDROID__
-Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& params, FontMask)
+Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& params, UiAtlas)
     : SurfaceBase{params, {}}, runtime{runtime_}, instance{runtime_.GetInstance()},
       scheduler{runtime_.GetScheduler()}, traits{instance.GetTraits(pixel_format)},
       handles{Handle(instance), Handle(instance), Handle(instance), Handle(instance),
               Handle(instance)} {
     using Swizzle = vk::ComponentSwizzle;
     // DecodeA4/DecodeA8 return black with coverage in alpha. Store only coverage.
-    traits.native = vk::Format::eR8Unorm;
+    const bool mask = pixel_format == VideoCore::PixelFormat::A8;
+    traits.native = mask ? vk::Format::eR8Unorm : vk::Format::eR8G8B8A8Unorm;
+    const vk::ComponentMapping alpha{Swizzle::eZero, Swizzle::eZero, Swizzle::eZero, Swizzle::eR};
     current = Type::Base;
     handles[current].Create(width, height, 1, texture_type, traits.native,
                             vk::SampleCountFlagBits::e1,
                             vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
-                            {}, traits.aspect, false, "HD font mask", true,
-                            {Swizzle::eZero, Swizzle::eZero, Swizzle::eZero, Swizzle::eR},
+                            {}, traits.aspect, false, mask ? "HD font mask" : "CNN sprite sheet", true,
+                            mask ? alpha : vk::ComponentMapping{},
                             Handle::Allocation::Optional);
 }
 
-std::unique_ptr<Surface> Surface::TryCreateFontMask(TextureRuntime& runtime,
+std::unique_ptr<Surface> Surface::TryCreateUiAtlas(TextureRuntime& runtime,
                                                     const VideoCore::SurfaceParams& params) {
     // Do not grow the shared staging buffer for an enhancement. Account for the
     // possible non-coherent padding used by StreamBuffer::Map.
@@ -2171,7 +2204,7 @@ std::unique_ptr<Surface> Surface::TryCreateFontMask(TextureRuntime& runtime,
     // Let device loss and all non-allocation errors reach the regular GPU guard.
     std::unique_ptr<Surface> mask;
     try {
-        mask = std::make_unique<Surface>(runtime, params, FontMask{});
+        mask = std::make_unique<Surface>(runtime, params, UiAtlas{});
     } catch (const std::bad_alloc&) {
         return {};
     } catch (const vk::OutOfHostMemoryError&) {
@@ -2208,12 +2241,25 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
 
     // An ETC1 texture at the console's size keeps its blocks for the GPU to decode. Not a cube
     // (its faces are copied in as they are, the other way up to the cube's own) and not one that
-    // is enlarged or filtered (a filter writes pixels).
+    // is enlarged or filtered (a filter writes pixels). If any block uses differential mode with
+    // 5-bit mod-32 channel wrap, decode on CPU instead so we preserve full 5-bit PICA200 precision
+    // (hardware ETC2 would reinterpret overflowing diff blocks as T/H/Planar mode, and transcoding
+    // to 4-bit individual mode loses 1 bit).
     if (pixel_format == VideoCore::PixelFormat::ETC1 && runtime.EtcBlockTraits() &&
         texture_type == VideoCore::TextureType::Texture2D && !IsScaled() && sample_count == 1 &&
         False(flags & VideoCore::SurfaceFlagBits::ShadowSource)) {
-        traits = *runtime.EtcBlockTraits();
-        keeps_etc_blocks = true;
+        bool has_overflowing_etc1 = false;
+        const u32 check_size = end > addr ? (end - addr) : 0u;
+        if (check_size > 0 && runtime.GetMemory().PhysicalBytesFrom(addr) >= check_size) {
+            if (const u8* guest_ptr = runtime.GetMemory().GpuRead(addr, check_size)) {
+                has_overflowing_etc1 =
+                    VideoCore::HasOverflowingETC1Block(std::span<const u8>{guest_ptr, check_size});
+            }
+        }
+        if (!has_overflowing_etc1) {
+            traits = *runtime.EtcBlockTraits();
+            keeps_etc_blocks = true;
+        }
     }
 
     // A shadow map is read through an R32 view and written as a storage image. An image
@@ -2254,6 +2300,14 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
         (traits.aspect & vk::ImageAspectFlagBits::eColor) != vk::ImageAspectFlags{};
     if (is_color && !keeps_etc_blocks) {
         usage |= vk::ImageUsageFlagBits::eColorAttachment;
+        // Avoid remaking both images when a recently read colour target is recreated.
+        if (runtime.input_attachments.Wants(
+                runtime.InputKey(params),
+                levels == 1 && sample_count == 1 &&
+                    texture_type == VideoCore::TextureType::Texture2D && !is_mutable &&
+                    !is_written_as_storage)) {
+            usage |= vk::ImageUsageFlagBits::eInputAttachment;
+        }
     }
     if ((is_mutable || is_written_as_storage) && traits.storage_support) {
         usage |= vk::ImageUsageFlagBits::eStorage;
@@ -2366,6 +2420,85 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceBase& surface
     material = mat;
 }
 
+namespace {
+void CopyUploadRegions(vk::CommandBuffer cmdbuf, vk::Buffer buffer, const RecordParams& params,
+                       u32 level, const vk::ArrayProxy<const vk::BufferImageCopy>& copies) {
+    const vk::ImageMemoryBarrier read_barrier = {
+        .srcAccessMask = params.src_access,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eGeneral,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = params.src_image,
+        .subresourceRange = MakeSubresourceRange(params.aspect, level),
+    };
+    const vk::ImageMemoryBarrier write_barrier = {
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = params.src_access,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = params.src_image,
+        .subresourceRange = MakeSubresourceRange(params.aspect, level),
+    };
+
+    cmdbuf.pipelineBarrier(params.pipeline_flags, vk::PipelineStageFlagBits::eTransfer,
+                           vk::DependencyFlagBits::eByRegion, {}, {}, read_barrier);
+
+    cmdbuf.copyBufferToImage(buffer, params.src_image, vk::ImageLayout::eTransferDstOptimal,
+                             copies);
+
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, params.pipeline_flags,
+                           vk::DependencyFlagBits::eByRegion, {}, {}, write_barrier);
+}
+} // namespace
+
+#ifdef __ANDROID__
+void Surface::UploadUiCells(const VideoCore::CnnAtlasPolicy::Batch& cells,
+                            const VideoCore::StagingData& staging) {
+    using Policy = VideoCore::CnnAtlasPolicy;
+    constexpr u32 scale = Policy::Thresholds::SCALE;
+    // The policy emits only disjoint, tightly packed 2x RGBA8 cells. Keep the
+    // original single-region command small for individual sprites.
+    if (cells.size == 1) {
+        const auto& c = cells.cells[0];
+        const Common::Rectangle<u32> rect{c.left, c.top, c.right, c.bottom};
+        Upload({staging.offset, staging.size, rect * scale, 0}, staging);
+        return;
+    }
+    NoteAllWritten();
+    runtime.renderpass_cache.EndRendering();
+    const RecordParams params{
+        .aspect = Aspect(),
+        .pipeline_flags = PipelineStageFlags(),
+        .src_access = AccessFlags(),
+        .src_image = Image(Type::Base),
+    };
+    // Recording may run after Poll returns. Capture the compact cell list by
+    // value and build the Vulkan regions on the command thread.
+    scheduler.Record([buffer = runtime.upload_buffer.Handle(), params, cells,
+                      offset = staging.offset](vk::CommandBuffer cmdbuf) {
+        std::array<vk::BufferImageCopy, Policy::Batch{}.cells.size()> copies;
+        u32 index = 0;
+        u32 cursor = offset;
+        for (const auto& c : cells.View()) {
+            copies[index++] = vk::BufferImageCopy{
+                .bufferOffset = cursor,
+                .imageSubresource{.aspectMask = params.aspect, .layerCount = 1},
+                .imageOffset = {static_cast<s32>(c.left * scale),
+                                static_cast<s32>(c.bottom * scale), 0},
+                .imageExtent = {(c.right - c.left) * scale, (c.top - c.bottom) * scale, 1},
+            };
+            cursor += c.UploadBytes();
+        }
+        CopyUploadRegions(cmdbuf, buffer, params, 0, {index, copies.data()});
+    });
+    runtime.upload_buffer.Commit(staging.size);
+}
+#endif
+
 void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
                      const VideoCore::StagingData& staging) {
     NoteAllWritten();
@@ -2412,35 +2545,7 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
             stencil_copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
         }
 
-        const vk::ImageMemoryBarrier read_barrier = {
-            .srcAccessMask = params.src_access,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eTransferDstOptimal,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = params.src_image,
-            .subresourceRange = MakeSubresourceRange(params.aspect, upload.texture_level),
-        };
-        const vk::ImageMemoryBarrier write_barrier = {
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = params.src_access,
-            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = params.src_image,
-            .subresourceRange = MakeSubresourceRange(params.aspect, upload.texture_level),
-        };
-
-        cmdbuf.pipelineBarrier(params.pipeline_flags, vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, read_barrier);
-
-        cmdbuf.copyBufferToImage(buffer, params.src_image, vk::ImageLayout::eTransferDstOptimal,
-                                 buffer_image_copies);
-
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, params.pipeline_flags,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, write_barrier);
+        CopyUploadRegions(cmdbuf, buffer, params, upload.texture_level, buffer_image_copies);
     });
 
     runtime.upload_buffer.Commit(staging.size);
@@ -2706,6 +2811,7 @@ void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
 
     if ((res_scale_modified || sample_count != new_sample_count) && new_sample_count > 1) {
         sample_count = new_sample_count;
+        msaa_resolve_dirty = false;
         RetireForNewImages(Type::MultiSampled);
         image_generation++;
         handles[Type::MultiSampled].Create(

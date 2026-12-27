@@ -1,0 +1,10 @@
+<resources>
+    <string name="license_acnet" translatable="false">ACNet F8B4</string>
+    <string name="license_acnet_description" translatable="false">ACNetGLSL · MIT</string>
+    <string name="license_acnet_link" translatable="false">https://github.com/TianZerL/ACNetGLSL/blob/c7d2d8dbb5364c550e5bfb738860fc9bcc0ea424/glsl/acnet/acnet_f8b4.glsl</string>
+    <string name="license_acnet_copyright" translatable="false">Copyright © 2020 TianZer. GP uses the pretrained model for 2D textures.</string>
+    <string name="license_cunny" translatable="false">CuNNy veryfast NVL</string>
+    <string name="license_cunny_description" translatable="false">CuNNy · LGPL-3.0</string>
+    <string name="license_cunny_link" translatable="false">https://github.com/funnyplanter/CuNNy/blob/906031bb00c15dd6a6bbbaa21c0eb0b724ca8437/pretrained/veryfast-NVL.pickle</string>
+    <string name="license_cunny_copyright" translatable="false">© 2024 funnyplanter. GP uses the pretrained model for 2D textures.</string>
+</resources>

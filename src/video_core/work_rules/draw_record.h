@@ -13,9 +13,83 @@
 #include <vector>
 #include <fmt/format.h>
 #include "video_core/pica/regs_internal.h"
+#include "video_core/texture/texture_decode.h"
 #include "video_core/work_rules.h"
 
 namespace VideoCore {
+
+/// The same texture address may be rebound with more levels during the pass.
+class SampledTextures {
+public:
+    void Clear() {
+        ranges.clear();
+        bits.fill(0);
+    }
+
+    bool Record(const Pica::TexturingRegs& regs, std::size_t capacity) {
+        using Type = Pica::TexturingRegs::TextureConfig::TextureType;
+        const auto textures = regs.GetTextures();
+        for (std::size_t unit = 0; unit < textures.size(); ++unit) {
+            const auto& texture = textures[unit];
+            if (!texture.enabled) {
+                continue;
+            }
+            const u32 size = Pica::Texture::TextureBytes(texture);
+            const auto type = unit == 0 ? texture.config.type.Value() : Type::Texture2D;
+            if (type == Type::TextureCube || type == Type::ShadowCube) {
+                for (u32 face = 0; face < 6; ++face) {
+                    const auto addr = regs.GetCubePhysicalAddress(
+                        static_cast<Pica::TexturingRegs::CubeFace>(face));
+                    if (!Add(addr, size, capacity)) {
+                        return false;
+                    }
+                }
+            } else if (!Add(texture.config.GetPhysicalAddress(), size, capacity)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool Overlaps(PAddr start, PAddr end) const {
+        return std::ranges::any_of(ranges, [start, end](const Range& range) {
+            return range.start < end && start < range.end;
+        });
+    }
+
+private:
+    struct Range {
+        PAddr start;
+        PAddr end;
+    };
+
+    bool Add(PAddr start, u32 size, std::size_t capacity) {
+        const PAddr end = start + size;
+        if (end <= start) {
+            return false;
+        }
+        // A clear bit avoids scanning the existing ranges for a new address.
+        const u32 bit = ((start >> 3) * 0x9E3779B1u) >> 22;
+        u64& word = bits[bit / 64];
+        const u64 mask = u64{1} << (bit % 64);
+        if ((word & mask) != 0) {
+            const auto found = std::ranges::find(ranges, start, &Range::start);
+            if (found != ranges.end()) {
+                found->end = std::max(found->end, end);
+                return true;
+            }
+        }
+        if (ranges.size() >= capacity) {
+            return false;
+        }
+        word |= mask;
+        ranges.push_back({start, end});
+        return true;
+    }
+
+    std::vector<Range> ranges;
+    std::array<u64, 16> bits{};
+};
 
 /// A draw as a rule keeps it to compare a later one against: the hash over its registers and
 /// vertex shader, and the float uniforms as they were

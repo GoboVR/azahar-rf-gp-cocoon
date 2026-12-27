@@ -43,52 +43,6 @@ layout(location = 0) out vec4 frag_color;
 
 layout(binding = 0) uniform sampler2D input_texture;
 
-vec2 tex_size;
-vec2 inv_tex_size;
-
-vec4 cubic(float v) {
-    vec3 n = vec3(1.0, 2.0, 3.0) - v;
-    vec3 s = n * n * n;
-    float x = s.x;
-    float y = s.y - 4.0 * s.x;
-    float z = s.z - 4.0 * s.y + 6.0 * s.x;
-    float w = 6.0 - x - y - z;
-    return vec4(x, y, z, w) / 6.0;
-}
-
-// Bicubic interpolation
-vec4 textureBicubic(vec2 tex_coords) {
-    tex_coords = tex_coords * tex_size - 0.5;
-
-    vec2 fxy = fract(tex_coords);
-    tex_coords = floor(tex_coords);
-
-    vec4 xcubic = cubic(fxy.x);
-    vec4 ycubic = cubic(fxy.y);
-
-    vec4 c = tex_coords.xxyy + vec2(-0.5, +1.5).xyxy;
-
-    vec4 s = vec4(xcubic.xz + xcubic.yw, ycubic.xz + ycubic.yw);
-    vec4 offset = c + vec4(xcubic.yw, ycubic.yw) / s;
-
-    offset *= inv_tex_size.xxyy;
-#ifdef VULKAN
-    vec2 lo = src_origin + 0.5 * inv_tex_size;
-    vec2 hi = max(lo, src_origin + src_span - 0.5 * inv_tex_size);
-    offset = clamp(offset, lo.xxyy, hi.xxyy);
-#endif
-
-    vec4 sample0 = textureLod(input_texture, offset.xz, 0.0);
-    vec4 sample1 = textureLod(input_texture, offset.yz, 0.0);
-    vec4 sample2 = textureLod(input_texture, offset.xw, 0.0);
-    vec4 sample3 = textureLod(input_texture, offset.yw, 0.0);
-
-    float sx = s.x / (s.x + s.y);
-    float sy = s.z / (s.z + s.w);
-
-    return mix(mix(sample3, sample2, sx), mix(sample1, sample0, sx), sy);
-}
-
 mat4x3 center_matrix;
 vec4 center_alpha;
 
@@ -102,17 +56,19 @@ vec4 ColorDist(vec4 A, vec4 B, vec4 C, vec4 D) {
              -.5 * K.g / (1.0 - K.r), -.5 * K.b / (1.0 - K.r));
 
     mat4x3 colors = mat4x3(A.rgb, B.rgb, C.rgb, D.rgb) - center_matrix;
-    mat4x3 YCbCr = YCBCR_MATRIX * colors;
-    vec4 color_dist = vec3(1.0) * YCbCr;
-    color_dist *= color_dist;
+    // Columns of the transform are the Y, Cb and Cr basis vectors.
+    // Accumulate their squared magnitudes before combining with coverage.
+    mat4x3 diff = transpose(YCBCR_MATRIX) * colors;
+    vec4 color_dist = vec4(dot(diff[0], diff[0]), dot(diff[1], diff[1]),
+                           dot(diff[2], diff[2]), dot(diff[3], diff[3]));
     vec4 alpha = vec4(A.a, B.a, C.a, D.a);
 
-    return sqrt((color_dist + abs(center_alpha - alpha)) * alpha * center_alpha);
+    vec4 coverage = center_alpha - alpha;
+    return sqrt(color_dist * alpha * center_alpha + coverage * coverage);
 }
 
 void main() {
-    tex_size = vec2(textureSize(input_texture, 0));
-    inv_tex_size = 1.0 / tex_size;
+    vec2 inv_tex_size = 1.0 / vec2(textureSize(input_texture, 0));
 #ifdef VULKAN
     vec2 lo = src_origin + 0.5 * inv_tex_size;
     vec2 hi = max(lo, src_origin + src_span - 0.5 * inv_tex_size);
@@ -144,17 +100,14 @@ void main() {
     vec2 total_offset = tmp.wy + tmp.zz + vec2(-tmp.x, tmp.x);
 
     if (total_dist == 0.0) {
-        // Doing bicubic filtering just past the edges where the offset is 0 causes black floaters
-        // and it doesn't really matter which filter is used when the colors aren't changing.
         frag_color = cc;
-    } else {
-        // When the image has thin points, they tend to split apart.
-        // This is because the texels all around are different
-        // and total_offset reaches into clear areas.
-        // This works pretty well to keep the offset in bounds for these cases.
-        float clamp_val = length(total_offset) / total_dist;
-        vec2 final_offset = clamp(total_offset, -clamp_val, clamp_val) * inv_tex_size;
-
-        frag_color = textureBicubic(tex_coord - final_offset);
+        return;
     }
+    // Each component of the signed sum is bounded by total_dist. A single
+    // linear lookup follows the edge without a second cubic smoothing pass.
+    vec2 uv = tex_coord - (total_offset / total_dist) * inv_tex_size;
+#ifdef VULKAN
+    uv = clamp(uv, lo, hi);
+#endif
+    frag_color = textureLod(input_texture, uv, 0.0);
 }

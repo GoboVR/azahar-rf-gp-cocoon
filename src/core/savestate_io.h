@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "common/file_util.h"
 #include "common/logging/log.h"
@@ -44,13 +47,24 @@ struct PayloadInfo {
     std::array<u8, 4> tail{};
 };
 
+// Filled only when the caller asks for it; the timing never changes a transaction outcome.
+struct CommitTiming {
+    std::int64_t write_ms{};
+    std::int64_t verify_ms{};
+    std::int64_t publish_ms{};
+};
+
 // Validate before touching guest state. Reuse small compressed payloads instead of
 // fetching them twice. Larger files retain the bounded-memory streaming path.
+template <class OnChunk = std::nullptr_t>
 inline std::vector<u8> Preflight(FileUtil::IOFile& file, std::size_t offset,
-                                 PayloadInfo* info = nullptr) {
+                                 PayloadInfo* info = nullptr, OnChunk on_chunk = nullptr) {
     constexpr std::size_t cache_limit = 8 * 1024 * 1024;
     const auto size = file.GetSize();
-    if (size <= offset || size - offset <= ZstdMagic.size() || file.Tell() != offset) {
+    if (size == offset) {
+        throw std::runtime_error("Empty ZSTD stream");
+    }
+    if (size < offset || size - offset <= ZstdMagic.size() || file.Tell() != offset) {
         throw std::runtime_error("Missing or invalid savestate payload");
     }
     const auto payload_size = size - offset;
@@ -66,6 +80,9 @@ inline std::vector<u8> Preflight(FileUtil::IOFile& file, std::size_t offset,
     bool first = true;
     Common::Compression::ZstdIStreamBuf input{[&, read = Reader(file)](u8* dst, std::size_t len) {
         const auto n = read(dst, len);
+        if constexpr (!std::is_same_v<OnChunk, std::nullptr_t>) {
+            on_chunk(dst, n, n == remaining);
+        }
         if (first) {
             if (n < ZstdMagic.size() || !std::equal(ZstdMagic.begin(), ZstdMagic.end(), dst)) {
                 throw std::runtime_error("Missing or invalid savestate payload");
@@ -128,8 +145,14 @@ inline bool Matches(const std::string& path, std::span<const u8> header, std::sp
 }
 
 template <typename CheckTarget>
-inline void Commit(const std::string& path, std::span<const u8> header, std::span<const u8> data,
-                   CheckTarget check_target) {
+inline CommitTiming Commit(const std::string& path, std::span<const u8> header,
+                           std::span<const u8> data, CheckTarget check_target) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    CommitTiming timing;
+    const auto elapsed_ms = [](Clock::time_point from, Clock::time_point to) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+    };
     const auto stage = path + ".gp-tmp";
     const bool atomic = FileUtil::CanAtomicRename();
 
@@ -145,10 +168,14 @@ inline void Commit(const std::string& path, std::span<const u8> header, std::spa
             throw std::runtime_error("Failed writing temporary savestate");
         }
     }
+    const auto write_done = Clock::now();
+    timing.write_ms = elapsed_ms(start, write_done);
     if (!Matches(stage, header, data)) {
         FileUtil::Delete(stage);
         throw std::runtime_error("Temporary savestate failed verification");
     }
+    const auto verify_done = Clock::now();
+    timing.verify_ms = elapsed_ms(write_done, verify_done);
 
     std::scoped_lock lock{slot_mutex};
     bool old;
@@ -166,7 +193,8 @@ inline void Commit(const std::string& path, std::span<const u8> header, std::spa
         if (!FileUtil::SyncDirectory(std::string(FileUtil::GetParentPath(path)))) {
             LOG_WARNING(Core, "[SaveFix1] Directory sync unavailable after savestate rename");
         }
-        return;
+        timing.publish_ms = elapsed_ms(verify_done, Clock::now());
+        return timing;
     }
 
     // SAF cannot replace an existing document atomically. Keep the old document until
@@ -200,6 +228,8 @@ inline void Commit(const std::string& path, std::span<const u8> header, std::spa
     if (old && !FileUtil::Delete(backup)) {
         LOG_WARNING(Core, "[SaveFix1] Could not remove previous savestate backup");
     }
+    timing.publish_ms = elapsed_ms(verify_done, Clock::now());
+    return timing;
 }
 
 } // namespace Core::StateIO

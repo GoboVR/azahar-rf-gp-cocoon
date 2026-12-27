@@ -73,13 +73,7 @@ public:
     /// Returns true when the emulator crashed the last time it loaded the caches of the title
     bool LoadCacheCrashed(u64 title_id) const;
 
-    /// Binds a pipeline using the provided information
-    /// `vertices` is for the log only: what a draw that had to wait was
-    bool BindPipeline(PipelineInfo& info, bool wait_built = false, u32 vertices = 0);
-
-    /// The two halves of BindPipeline, for a draw that is recorded later than it is put
-    /// together (RasterizerVulkan::HeldDraw). What a draw is bound with besides its pipeline:
-    /// the descriptor sets and the offsets into the uniform buffers.
+    /// Descriptor sets and uniform offsets retained until a deferred draw is recorded.
     struct Bindings {
         std::array<vk::DescriptorSet, NumRasterizerSets> sets;
         std::array<u32, NumDynamicOffsets> offsets;
@@ -306,6 +300,9 @@ public:
     /// renews the state of every stage and loads the shaders' code again.
     struct SwitchCounts {
         u32 draws{};
+        u32 depth_pre_draws{};
+        u32 blend_enabled{};
+        u32 stencil_enabled{};
         u32 switches{};
         /// Of the switches: both shaders the same (only fixed state differs), only the
         /// fragment shader new, only the vertex shader new, both new
@@ -336,6 +333,8 @@ private:
     std::vector<std::shared_ptr<ShaderDiskCache>> disk_caches;
     std::shared_ptr<ShaderDiskCache> curr_disk_cache{};
 
+    bool disk_enabled{};
+    bool rebuilding_pipelines{};
     std::unordered_set<u64> load_flag_titles;
 };
 

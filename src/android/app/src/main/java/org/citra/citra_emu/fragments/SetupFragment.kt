@@ -90,6 +90,9 @@ class SetupFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         mainActivity = requireActivity() as MainActivity
 
+        mainActivity.supportFragmentManager.setFragmentResultListener(
+            CitraDirectoryHelper.DIRECTORY_SELECTED, viewLifecycleOwner
+        ) { _, _ -> checkForButtonState() }
         homeViewModel.selectedCitraDirectoryLiveData.observe(viewLifecycleOwner) { uri ->
             if (uri == null) {
                 return@observe
@@ -627,11 +630,7 @@ class SetupFragment : Fragment() {
             }
         }
 
-        CitraDirectoryHelper(requireActivity(), true).showCitraDirectoryDialog(
-            result,
-            null,
-            checkForButtonState
-        )
+        CitraDirectoryHelper(requireActivity(), true).showCitraDirectoryDialog(result)
     }
 
     private fun onGetGamesDirectory(result: Uri) {

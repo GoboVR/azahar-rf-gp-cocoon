@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -46,6 +47,21 @@ public:
     /// keeps what it holds elsewhere. Not for multisampled images.
     bool ConvertD16ToRG8(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
 
+    /// Inverse of ConvertD16ToRG8: writes a 2-byte RG8 color image into a 16-bit depth surface.
+    bool ConvertRG8ToD16(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+
+    /// Inverse of ConvertDS24S8ToRGBA8: writes an RGBA8 color image into a D24S8 depth-stencil
+    /// surface (requires VK_EXT_shader_stencil_export).
+    bool ConvertRGBA8ToDS24S8(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+
+    /// Reinterprets a 16-bit RGBA4 surface as RGB5A1 on the GPU when either format is emulated.
+    bool ConvertRGBA4ToRGB5A1(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+
+    /// Truncating PICA200 GX_DisplayTransfer 2x1/1x2/2x2 box-filter downsample and narrow-format
+    /// bit truncation (RGBA8/RGB8 -> RGBA8/RGB8/RGB565/RGB5A1/RGBA4).
+    bool BlitDisplayTransferAveraged(Surface& source, Surface& dest,
+                                     const VideoCore::TextureBlit& blit);
+
     /// Fills part of dest from source, which holds the same guest bytes with another layout
     bool Relayout(Surface& source, Surface& dest, const VideoCore::TextureRelayout& relayout);
 
@@ -63,16 +79,14 @@ private:
 
     vk::Pipeline MakeComputePipeline(vk::ShaderModule shader, vk::PipelineLayout layout);
     vk::Pipeline MakeDepthStencilBlitPipeline(vk::ShaderModule fragment_shader);
-    vk::Pipeline MakeFilterPipeline(
-        vk::ShaderModule fragment_shader, vk::PipelineLayout layout,
-        VideoCore::PixelFormat color_format = VideoCore::PixelFormat::RGBA8);
-
-    void FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& blit);
-    void FilterBicubic(Surface& surface, const VideoCore::TextureBlit& blit);
-    void FilterScaleForce(Surface& surface, const VideoCore::TextureBlit& blit);
-    void FilterXbrz(Surface& surface, const VideoCore::TextureBlit& blit);
-    void FilterMMPX(Surface& surface, const VideoCore::TextureBlit& blit);
-
+    vk::Pipeline MakeDepthReinterpretPipeline(vk::ShaderModule fragment_shader,
+                                              VideoCore::PixelFormat depth_format,
+                                              bool write_stencil);
+    bool ReinterpretColorPass(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy,
+                              vk::Pipeline pipeline, vk::RenderPass renderpass);
+    vk::Pipeline MakeFilterPipeline(u32 index, VideoCore::PixelFormat format);
+    vk::Pipeline SingleTexturePipeline(u32 index, VideoCore::PixelFormat format,
+                                       vk::ShaderModule& shader, std::string_view source);
     void FilterPass(Surface& surface, vk::Pipeline pipeline, vk::PipelineLayout layout,
                     const VideoCore::TextureBlit& blit);
 
@@ -103,11 +117,7 @@ private:
     vk::ShaderModule relayout_depth_comp;
     vk::ShaderModule relayout_rgb_comp;
     vk::ShaderModule blit_depth_stencil_frag;
-    vk::ShaderModule bicubic_frag;
-    vk::ShaderModule scale_force_frag;
-    vk::ShaderModule xbrz_frag;
-    vk::ShaderModule mmpx_frag;
-    vk::ShaderModule refine_frag;
+    std::array<vk::ShaderModule, 5> filter_shaders{};
 
     vk::Pipeline d24s8_to_rgba8_pipeline;
     vk::Pipeline d24s8_to_rgba8_ms_pipeline;
@@ -136,6 +146,14 @@ private:
     /// A 16-bit depth image written into a texture of two bytes a texel (ConvertD16ToRG8)
     vk::ShaderModule d16_to_rg8_comp;
     vk::Pipeline d16_to_rg8_pipeline;
+
+    /// Lazily compiled fragment shaders/pipelines for color->depth and RGBA4->RGB5A1 reinterprets
+    vk::ShaderModule rg8_to_d16_frag{};
+    vk::Pipeline rg8_to_d16_pipeline{};
+    vk::ShaderModule rgba8_to_d24s8_frag{};
+    vk::Pipeline rgba8_to_d24s8_pipeline{};
+    vk::ShaderModule rgba4_to_rgb5a1_frag{};
+    vk::ShaderModule display_transfer_avg_frag{};
 
     /// Cache of texture filter pipelines (keyed by shader+layout+format hash)
     std::unordered_map<std::uint64_t, vk::Pipeline> filter_pipeline_cache;

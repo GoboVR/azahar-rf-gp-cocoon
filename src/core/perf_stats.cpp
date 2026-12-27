@@ -13,6 +13,7 @@
 #include <fmt/format.h>
 #include "common/file_util.h"
 #include "common/hitch_tracker.h"
+#include "common/logging/log.h"
 #include "common/settings.h"
 #include "common/trace_markers.h"
 #include "core/core_timing.h"
@@ -51,17 +52,21 @@ constexpr std::size_t IgnoreFrames = 5;
 
 namespace Core {
 
-PerfStats::PerfStats(u64 title_id) : title_id(title_id) {}
+PerfStats::PerfStats(u64 title_id) : title_id(title_id) {
+    // The frontends load the debug recording preference when starting a session.
+    if (title_id != 0 && Settings::values.record_frame_times) {
+        perf_history.reserve(HistoryLimit);
+    }
+}
 
 PerfStats::~PerfStats() {
-    if (!Settings::values.record_frame_times || title_id == 0) {
+    if (!Settings::values.record_frame_times || perf_history.capacity() == 0) {
         return;
     }
 
     const std::time_t t = std::time(nullptr);
     std::ostringstream stream;
-    const auto start = std::min(IgnoreFrames, current_index);
-    std::copy(perf_history.begin() + start, perf_history.begin() + current_index,
+    std::copy(perf_history.begin(), perf_history.end(),
               std::ostream_iterator<double>(stream, "\n"));
     const std::string& path = FileUtil::GetUserPath(FileUtil::UserPath::LogDir);
     // %F Date format expanded is "%Y-%m-%d"
@@ -132,13 +137,19 @@ void PerfStats::BeginSystemFrame() {
 }
 
 void PerfStats::EndSystemFrame(microseconds system_time) {
-    std::scoped_lock lock{object_mutex};
+    std::unique_lock lock{object_mutex};
 
     auto frame_end = Clock::now();
     const auto frame_time = frame_end - frame_begin;
-    if (current_index < perf_history.size()) {
-        perf_history[current_index++] =
-            std::chrono::duration<double, std::milli>(frame_time).count();
+    if (frame_count < HistoryLimit) {
+        ++frame_count;
+        if (frame_count > IgnoreFrames) {
+            const double ms = std::chrono::duration<double, std::milli>(frame_time).count();
+            frame_sum_ms += ms;
+            if (perf_history.capacity() != 0) {
+                perf_history.push_back(ms);
+            }
+        }
     }
     published_time = system_time;
     accumulated_svc_time += pending.svc;
@@ -152,6 +163,19 @@ void PerfStats::EndSystemFrame(microseconds system_time) {
 
     previous_frame_length = frame_end - previous_frame_end;
     previous_frame_end = frame_end;
+    if (game_window.Observe(frame_end, total_game_frames)) {
+        const auto report = game_window;
+        game_window.Next(frame_end);
+        lock.unlock();
+        const double seconds = DoubleSecs(frame_end - report.start).count();
+        const auto swaps = report.last_count - report.first_count;
+        LOG_INFO(Core,
+                 "[GP-Frames] vblanks={} wall_s={:.3f} swaps={} game_fps={:.2f} "
+                 "longest_swap_ms={:.2f} gap_vblanks={} end_vblank={} pending_vblanks={}",
+                 report.periods, seconds, swaps, seconds > 0 ? swaps / seconds : 0.0,
+                 DoubleSecs(report.longest).count() * 1000, report.longest_periods,
+                 report.longest_end, report.since_swap);
+    }
 }
 
 void PerfStats::EndGameFrame() {
@@ -161,16 +185,17 @@ void PerfStats::EndGameFrame() {
     total_game_frames += 1;
 }
 
+void PerfStats::EndRunAheadReplayFrame() {
+    std::scoped_lock lock{object_mutex};
+
+    run_ahead_replay_frames += 1;
+}
+
 double PerfStats::GetMeanFrametime() const {
     std::scoped_lock lock{object_mutex};
 
-    if (current_index <= IgnoreFrames) {
-        return 0;
-    }
-
-    const double sum = std::accumulate(perf_history.begin() + IgnoreFrames,
-                                       perf_history.begin() + current_index, 0.0);
-    return sum / static_cast<double>(current_index - IgnoreFrames);
+    return frame_count > IgnoreFrames ? frame_sum_ms / static_cast<double>(frame_count - IgnoreFrames)
+                                      : 0.0;
 }
 
 PerfStats::Clock::duration PerfStats::GetLastSystemFrameTime() const {
@@ -199,6 +224,7 @@ PerfStats::Results PerfStats::GetAndResetStats(std::optional<microseconds> resta
 
     last_stats.system_fps = static_cast<double>(system_frames) / interval;
     last_stats.game_fps = static_cast<double>(game_frames) / interval;
+    last_stats.run_ahead_replay_fps = static_cast<double>(run_ahead_replay_frames) / interval;
     const auto per_frame = [frames = system_frames](Clock::duration time) {
         return frames ? duration_cast<DoubleSecs>(time).count() / static_cast<double>(frames) : 0.0;
     };
@@ -216,7 +242,7 @@ PerfStats::Results PerfStats::GetAndResetStats(std::optional<microseconds> resta
     last_stats.time_gpu = per_frame(accumulated_gpu_time);
     last_stats.time_swap = per_frame(accumulated_swap_time);
     last_stats.time_remaining = per_frame(accumulated_frametime - svc_time - accumulated_swap_time);
-    last_stats.emulation_speed = system_us_per_second.count() / 1'000'000.0;
+    last_stats.emulation_speed = std::max(0.0, system_us_per_second.count() / 1'000'000.0);
     last_stats.artic_transmitted = static_cast<double>(artic_transmitted) / interval;
     last_stats.artic_events.raw = artic_events.raw | prev_artic_event.raw;
 
@@ -230,10 +256,12 @@ PerfStats::Results PerfStats::GetAndResetStats(std::optional<microseconds> resta
     accumulated_gpu_time = Clock::duration::zero();
     accumulated_gpu_time_in_timed_svc = Clock::duration::zero();
     game_frames = 0;
+    run_ahead_replay_frames = 0;
     artic_transmitted = 0;
     prev_artic_event.raw &= artic_events.raw;
     if (restart) {
         last_stats = {};
+        game_window.Reset(now, total_game_frames);
         previous_frame_end = now;
         previous_frame_length = Clock::duration::zero();
     }
@@ -270,10 +298,64 @@ void FrameLimiter::SetWaitCallback(WaitCallback callback) {
 }
 
 void FrameLimiter::WaitOnce() {
+    last_handover_align_us = microseconds::zero();
     if (frame_advancing_enabled) {
         // Frame advancing is enabled: wait on event instead of doing framelimiting
         WaitForFrameAdvance();
     }
+}
+
+void FrameLimiter::ResetTiming(microseconds system_time) {
+    previous_system_time_us = system_time;
+    previous_walltime = Clock::now();
+    previous_cpu_time = {};
+    last_interval_emulated = {};
+    last_interval_work = {};
+    last_interval_cpu = {};
+    frame_limiting_delta_err = {};
+
+    speed_stretch_start = {};
+    speed_frame_times = {};
+    speed_frame_count = 0;
+    speed_stretch_count = 0;
+    emulation_speed.store(1.0, std::memory_order_relaxed);
+    auto_frame_delay.Reset();
+    last_handover_align_us = {};
+}
+
+void FrameLimiter::AlignRunAheadHandover() {
+    last_handover_align_us = microseconds::zero();
+    if (frame_advancing_enabled || Settings::GetFrameLimit() == 0 ||
+        !Settings::IsLowLatencyPacingEnabled()) {
+        return;
+    }
+    if (run_ahead_work_budget_us.load(std::memory_order_relaxed) <= 0) {
+        return;
+    }
+    const auto now = Clock::now();
+    const s64 elapsed_work_us =
+        std::max<s64>(0, duration_cast<microseconds>(now - previous_walltime).count());
+    const s64 align_us = auto_frame_delay.ComputeHandoverAlignUs(
+        duration_cast<microseconds>(now.time_since_epoch()).count(), elapsed_work_us);
+    if (align_us <= 0) {
+        return;
+    }
+    CITRA_TRACE_SCOPE("RunAheadHandoverAlign");
+    CITRA_HITCH_SCOPE_ABSORB(Limiter);
+    const microseconds wanted{align_us};
+    if (wait_callback) {
+        wait_callback(std::chrono::steady_clock::now() + wanted);
+    } else {
+        std::this_thread::sleep_for(wanted);
+    }
+    const auto now_after = Clock::now();
+    const auto elapsed = duration_cast<microseconds>(now_after - now);
+    if (now_after - now > wanted) {
+        Common::Hitches::MoveTime(Common::Hitches::Category::Limiter,
+                                  Common::Hitches::Category::LimiterOvershoot,
+                                  now_after - now - wanted);
+    }
+    last_handover_align_us = std::max(microseconds::zero(), elapsed);
 }
 
 void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
@@ -294,13 +376,16 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
 
     if (frame_advancing_enabled) {
         // Frame advancing is enabled: wait on event instead of doing framelimiting
+        auto_frame_delay.Reset();
         WaitForFrameAdvance();
         return;
     }
 
     auto now = Clock::now();
     last_interval_emulated = current_system_time_us - previous_system_time_us;
-    last_interval_work = duration_cast<microseconds>(now - previous_walltime);
+    const microseconds raw_work = duration_cast<microseconds>(now - previous_walltime);
+    last_interval_work = std::max(microseconds::zero(), raw_work - last_handover_align_us);
+    last_handover_align_us = microseconds::zero();
     // Of that, what the thread spent running: the rest it waited (for the GPU, for a file)
     const microseconds cpu_time = ThreadCpuTime();
     last_interval_cpu = previous_cpu_time > microseconds::zero() && cpu_time > previous_cpu_time
@@ -308,33 +393,83 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
                             : microseconds::zero();
     previous_cpu_time = cpu_time;
     const double limit = Settings::GetFrameLimit();
-    const double sleep_scale = limit / 100.0 * pacing_scale.load(std::memory_order_relaxed);
     if (limit == 0) {
-        // Unlimited frames still advance both clocks. Don't carry sleep debt across the switch.
+        auto_frame_delay.Reset();
         frame_limiting_delta_err = {};
-    } else {
-        const auto max_lag = duration_cast<microseconds>(25ms / sleep_scale);
-        frame_limiting_delta_err += duration_cast<microseconds>(last_interval_emulated / sleep_scale);
-        frame_limiting_delta_err -= last_interval_work;
-        frame_limiting_delta_err = std::clamp(frame_limiting_delta_err, -max_lag, max_lag);
+        MeasureSpeed(now, current_system_time_us, false, 0.0);
+        previous_system_time_us = current_system_time_us;
+        previous_walltime = now;
+        return;
     }
 
-    const bool on_schedule = frame_limiting_delta_err > microseconds::zero();
-    if (on_schedule) {
-        const microseconds wanted = frame_limiting_delta_err;
-        if (wait_callback) {
-            wait_callback(std::chrono::steady_clock::now() + frame_limiting_delta_err);
-        } else {
-            std::this_thread::sleep_for(frame_limiting_delta_err);
+    const double sleep_scale = limit / 100.0 * pacing_scale.load(std::memory_order_relaxed);
+    // Max lag caused by slow frames. Shouldn't be more than the length of a frame at the current
+    // speed percent or it will clamp too much and prevent this from properly limiting to that
+    // percent. High values means it'll take longer after a slow frame to recover and start limiting
+    const microseconds max_lag_time_us = duration_cast<microseconds>(
+        std::chrono::duration<double, std::chrono::microseconds::period>(25ms / sleep_scale));
+
+    const bool low_latency = Settings::IsLowLatencyPacingEnabled();
+    if (low_latency != low_latency_was_enabled) {
+        low_latency_was_enabled = low_latency;
+        auto_frame_delay.Reset();
+        frame_limiting_delta_err = microseconds::zero();
+    }
+
+    bool on_schedule = false;
+    if (low_latency) {
+        const auto decision = auto_frame_delay.ComputeSleep(AutoFrameDelayPolicy::Input{
+            .now_us = duration_cast<microseconds>(now.time_since_epoch()).count(),
+            .emulated_dt_us = last_interval_emulated.count(),
+            .sleep_scale = sleep_scale,
+            .actual_work_us = last_interval_work.count(),
+            .actual_cpu_us = last_interval_cpu.count(),
+            .max_lag_us = max_lag_time_us.count(),
+            .vsync_enabled = Settings::values.use_vsync.GetValue(),
+            .pacing_active = pacing_active.load(std::memory_order_relaxed),
+            .min_work_budget_us = run_ahead_work_budget_us.load(std::memory_order_relaxed),
+        });
+        on_schedule = decision.on_schedule;
+        if (decision.sleep_us > 0) {
+            const microseconds wanted{decision.sleep_us};
+            if (wait_callback) {
+                wait_callback(std::chrono::steady_clock::now() + wanted);
+            } else {
+                std::this_thread::sleep_for(wanted);
+            }
+            auto now_after_sleep = Clock::now();
+            if (now_after_sleep - now > wanted) {
+                Common::Hitches::MoveTime(Common::Hitches::Category::Limiter,
+                                          Common::Hitches::Category::LimiterOvershoot,
+                                          now_after_sleep - now - wanted);
+            }
+            now = now_after_sleep;
         }
-        auto now_after_sleep = Clock::now();
-        frame_limiting_delta_err -= duration_cast<microseconds>(now_after_sleep - now);
-        if (now_after_sleep - now > wanted) {
-            Common::Hitches::MoveTime(Common::Hitches::Category::Limiter,
-                                      Common::Hitches::Category::LimiterOvershoot,
-                                      now_after_sleep - now - wanted);
+    } else {
+        frame_limiting_delta_err += duration_cast<microseconds>(
+            std::chrono::duration<double, std::chrono::microseconds::period>(
+                (current_system_time_us - previous_system_time_us) / sleep_scale));
+        frame_limiting_delta_err -= duration_cast<microseconds>(now - previous_walltime);
+        frame_limiting_delta_err =
+            std::clamp(frame_limiting_delta_err, -max_lag_time_us, max_lag_time_us);
+
+        on_schedule = frame_limiting_delta_err > microseconds::zero();
+        if (on_schedule) {
+            const microseconds wanted = frame_limiting_delta_err;
+            if (wait_callback) {
+                wait_callback(std::chrono::steady_clock::now() + frame_limiting_delta_err);
+            } else {
+                std::this_thread::sleep_for(frame_limiting_delta_err);
+            }
+            auto now_after_sleep = Clock::now();
+            frame_limiting_delta_err -= duration_cast<microseconds>(now_after_sleep - now);
+            if (now_after_sleep - now > wanted) {
+                Common::Hitches::MoveTime(Common::Hitches::Category::Limiter,
+                                          Common::Hitches::Category::LimiterOvershoot,
+                                          now_after_sleep - now - wanted);
+            }
+            now = now_after_sleep;
         }
-        now = now_after_sleep;
     }
     MeasureSpeed(now, current_system_time_us, on_schedule, sleep_scale);
 

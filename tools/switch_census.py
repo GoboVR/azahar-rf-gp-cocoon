@@ -9,9 +9,11 @@ them can go, with their old paths.
     python tools/switch_census.py [--releases SHA,SHA,...] [--tsv]
 
 Releases are given newest last. Without --releases the last two tags reachable from HEAD are
-taken, and if there are no tags that column is left out.
+taken, and if there are no tags that column is left out. Missing Git history is reported as
+unknown. Source usage counts are independent of the history lookup.
 """
 import argparse
+from functools import lru_cache
 import os
 import re
 import subprocess
@@ -26,9 +28,31 @@ SOURCES = ('.cpp', '.h', '.kt', '.S', '.c')
 DIAGNOSTIC = ('No', 'Skip', 'Dump', 'Log', 'Measure', 'Verify')
 
 
+def run_git(*args):
+    try:
+        return subprocess.run(['git', *args], cwd=ROOT, env=ENV, capture_output=True)
+    except OSError as error:
+        print(f'warning: cannot start git {args[0]}: {error}', file=sys.stderr)
+        return None
+
+
 def git(*args):
-    return subprocess.run(['git', *args], cwd=ROOT, env=ENV, capture_output=True).stdout.decode(
-        'utf-8', 'replace')
+    proc = run_git(*args)
+    if proc is None:
+        return None
+    if proc.returncode:
+        print(f'warning: git {args[0]} failed (exit {proc.returncode}), '
+              'check repository history', file=sys.stderr)
+        return None
+    return proc.stdout.decode('utf-8', 'replace')
+
+
+@lru_cache()
+def in_release(commit, release):
+    proc = run_git('merge-base', '--is-ancestor', commit, release)
+    if proc is None or proc.returncode not in (0, 1):
+        return None
+    return proc.returncode == 0
 
 
 def switches():
@@ -53,10 +77,12 @@ def switches():
 
 def committed():
     """name -> (commit, time) of the line that declares it in HEAD"""
-    lines = git('blame', '--line-porcelain', 'HEAD', '--', HEADER).split('\n')
+    blame = git('blame', '--line-porcelain', 'HEAD', '--', HEADER)
+    if blame is None:
+        return None
     result = {}
     commit, when = None, 0
-    for line in lines:
+    for line in blame.splitlines():
         head = re.match(r'([0-9a-f]{40}) \d+ \d+', line)
         if head:
             commit = head.group(1)
@@ -104,7 +130,8 @@ def main():
 
     releases = [r for r in args.releases.split(',') if r]
     if not releases:
-        releases = [t for t in git('tag', '--merged', 'HEAD', '--sort=creatordate').split() if t][-2:]
+        tags = git('tag', '--merged', 'HEAD', '--sort=creatordate')
+        releases = (tags or '').split()[-2:]
 
     found = switches()
     declared = committed()
@@ -112,25 +139,26 @@ def main():
 
     rows = []
     for group, name, value, _ in found:
-        commit, when = declared.get(name, (None, 0))
+        commit, when = (declared or {}).get(name, (None, 0))
+        added = 'unknown' if declared is None else 'uncommitted'
+        if commit:
+            added = time.strftime('%Y-%m-%d', time.gmtime(when))
         carried = ''
         if releases:
-            if commit is None:
+            if declared is None:
+                carried = 'unknown'
+            elif commit is None:
                 carried = '0'
             else:
-                # (a release tag named after its commit makes git warn of an ambiguous name:
-                # its output is not wanted, only whether the commit is in the release)
-                carried = str(sum(
-                    subprocess.run(['git', 'merge-base', '--is-ancestor', commit, release],
-                                   cwd=ROOT, env=ENV, capture_output=True).returncode == 0
-                    for release in releases))
+                membership = [in_release(commit, release) for release in releases]
+                carried = 'unknown' if None in membership else str(sum(membership))
         files = sorted(set(used[name]))
         rows.append({
             'set': group,
             'bit': value.bit_length() - 1,
             'name': name,
             'kind': kind(name),
-            'added': time.strftime('%Y-%m-%d', time.gmtime(when)) if commit else 'uncommitted',
+            'added': added,
             'releases': carried,
             'sites': len(used[name]),
             'files': ', '.join(os.path.basename(f) for f in files[:4]) +
@@ -155,7 +183,9 @@ def main():
         print(f'  {what}: {sum(r["kind"] == what for r in rows)}', file=out)
     unused = [r['name'] for r in rows if r['sites'] == 0]
     print(f'  asked for nowhere: {len(unused)} {" ".join(unused)}', file=out)
-    if releases:
+    if releases and any(r['releases'] == 'unknown' for r in rows):
+        print('  incomplete Git history, release coverage unknown', file=out)
+    elif releases:
         ripe = [r for r in rows if r['kind'] == 'old path' and r['releases'] == str(len(releases))]
         print(f'  old-path switches carried by all of {", ".join(releases)}: {len(ripe)}', file=out)
 

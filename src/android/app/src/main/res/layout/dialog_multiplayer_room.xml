@@ -1,4 +1,5 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent">
 
@@ -114,6 +115,7 @@
 
             <com.google.android.material.slider.Slider
                 android:id="@+id/max_players"
+                android:foreground="?attr/gpMenuHighlight"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_margin="8dp"
@@ -132,6 +134,8 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_confirm"
+            app:strokeWidth="3dp"
+            app:strokeColor="?attr/gpMenuFilledStroke"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="@android:string/ok"

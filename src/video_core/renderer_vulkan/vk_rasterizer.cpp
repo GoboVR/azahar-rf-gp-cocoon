@@ -21,12 +21,17 @@
 #include "core/memory.h"
 #include "video_core/frame_state_dump.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/heuristics/sprite_policy.h"
+#include "video_core/shader/generator/ravu_lite.h"
 #include "video_core/heuristics/texture_sampling.h"
 #include "video_core/renderer_vulkan/vk_depth_first_policy.h"
 #include "video_core/renderer_vulkan/vk_resource_pool_policy.h"
+#include "video_core/pica/texture_usage_policy.h"
+#include "video_core/pica/used_of_light.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
+#include "video_core/renderer_vulkan/vk_cnn_atlas.h"
 #include "video_core/renderer_vulkan/vk_font_atlas.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first.h"
@@ -52,8 +57,6 @@ using VideoCore::SurfaceType;
 using namespace Common::Literals;
 using namespace Pica::Shader::Generator;
 
-constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
-constexpr u64 UNIFORM_BUFFER_SIZE = 8_MiB;
 constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
 
 constexpr vk::BufferUsageFlags BUFFER_USAGE =
@@ -85,11 +88,12 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     : RasterizerAccelerated{memory, pica}, instance{instance}, scheduler{scheduler},
       renderpass_cache{renderpass_cache}, update_queue{update_queue_},
       pipeline_cache{instance, scheduler, renderpass_cache, update_queue},
-      runtime{instance, scheduler, renderpass_cache, update_queue, image_count},
+      runtime{memory, instance, scheduler, renderpass_cache, update_queue, image_count},
       res_cache{memory, custom_tex_manager, runtime, regs, renderer},
-      stream_buffer{instance, scheduler, BUFFER_USAGE, STREAM_BUFFER_SIZE},
+      stream_buffer{instance, scheduler, BUFFER_USAGE,
+                    instance.GetMemoryBudget().stream_buffer_bytes},
       uniform_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformBuffer,
-                     UNIFORM_BUFFER_SIZE},
+                     instance.GetMemoryBudget().uniform_buffer_bytes},
       texture_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
                      TextureBufferSize(instance)},
       texture_lf_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
@@ -135,6 +139,15 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     pipeline_info.state.vertex_layout = software_layout;
 
     const vk::Device device = instance.GetDevice();
+    // The RGBA texel view already exists for procedural textures. Its buffer
+    // is written only here and in SyncAndUploadLUTs. Reserve the model once.
+    if (UiHd::mode.load(std::memory_order_relaxed).sprite == UiHd::Sprite::Ravu) {
+        constexpr auto bytes = sizeof(VideoCore::RavuLite::Weights);
+        ravu_prefix = Common::AlignUp<u32>(bytes, instance.NonCoherentAtomSize());
+        auto* dst = std::get<0>(texture_buffer.Map(ravu_prefix, sizeof(Common::Vec4f)));
+        std::memcpy(dst, VideoCore::RavuLite::Weights, bytes);
+        texture_buffer.Commit(ravu_prefix);
+    }
     texture_lf_view = device.createBufferViewUnique({
         .buffer = texture_lf_buffer.Handle(),
         .format = vk::Format::eR32G32Sfloat,
@@ -265,9 +278,12 @@ void RasterizerVulkan::TickFrame() {
 #endif
     // The save deadline is measured in seconds. Poll it once per frame, not once per draw.
     pipeline_cache.SaveDriverPipelineDiskCacheWhenDue();
+    runtime.input_attachments.TickFrame();
     res_cache.TickFrame();
     runtime.FreeRetired();
 #ifdef __ANDROID__
+    if (cnn)
+        cnn->Poll(runtime, frame_count);
     if (fonts) {
         if (!fonts_disabled) {
             fonts->Poll(runtime, frame_count);
@@ -276,6 +292,7 @@ void RasterizerVulkan::TickFrame() {
         }
     }
 #endif
+    renderpass_cache.DepthTrials().EndFrame(frame_count);
     ++frame_count;
     stand_in_cpu_vertices = 0;
     stand_in_cpu_worst_frame_ms = std::max(stand_in_cpu_worst_frame_ms, stand_in_cpu_frame_ms);
@@ -423,7 +440,7 @@ void RasterizerVulkan::SyncDrawState() {
     pipeline_info.state.depth_stencil.depth_write_enable.Assign(write_enable);
 }
 
-void RasterizerVulkan::SetupVertexArray() {
+void RasterizerVulkan::SetupVertexArray(bool is_indexed) {
     const auto [vs_input_index_min, vs_input_index_max, vs_input_size] = vertex_info;
     auto [array_ptr, array_offset, invalidate] = stream_buffer.Map(vs_input_size, 16);
 
@@ -487,10 +504,15 @@ void RasterizerVulkan::SetupVertexArray() {
             offset += vertex_attributes.GetStride(attribute_index);
         }
 
+        // Real PICA200 streams DrawArrays sequentially at the mapped attribute byte sum,
+        // ignoring trailing loader.byte_count slack, while DrawElements steps by byte_count.
+        const u32 stride =
+            (!is_indexed && offset > 0) ? offset : static_cast<u32>(loader.byte_count);
+
         const PAddr data_addr =
-            base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
+            base_address + loader.data_offset + (vs_input_index_min * stride);
         const u32 vertex_num = vs_input_index_max - vs_input_index_min + 1;
-        u32 data_size = loader.byte_count * vertex_num;
+        const u32 data_size = stride * vertex_num;
         memory.NoteGpuReference(data_addr, data_size, Memory::GpuReference::VertexData);
         res_cache.FlushRegion(data_addr, data_size);
 
@@ -506,18 +528,18 @@ void RasterizerVulkan::SetupVertexArray() {
         binding.binding.Assign(layout.binding_count);
         binding.fixed.Assign(0);
         // Will be adjusted on pipeline build, to keep the info transferable.
-        binding.byte_count.Assign(loader.byte_count);
+        binding.byte_count.Assign(stride);
 
         // Align stride up if required by Vulkan implementation.
-        const u32 aligned_stride =
-            Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
+        const u32 aligned_stride = Common::AlignUp(stride, stride_alignment);
+        const u32 tail_pad = (stride % 4 != 0) ? 4u : 0u;
 
         if (src_ptr == nullptr) {
             // Memory the game has not mapped (an array set up from stale state): zeros, not a
             // read through a null pointer
-            std::memset(dst_ptr, 0, aligned_stride * vertex_num);
+            std::memset(dst_ptr, 0, aligned_stride * vertex_num + tail_pad);
             binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
-            buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+            buffer_offset += Common::AlignUp(aligned_stride * vertex_num + tail_pad, 4);
             continue;
         }
 
@@ -526,7 +548,7 @@ void RasterizerVulkan::SetupVertexArray() {
         // address the copy below would not put it at either: one that is no multiple of four,
         // which a device may refuse for an attribute of that size.
         std::optional<u32> in_place;
-        if (aligned_stride == loader.byte_count) {
+        if (aligned_stride == stride && stride % 4 == 0) {
             in_place = guest_memory.Offset(src_ptr, data_size);
             // And only what the game leaves alone: the GPU reads it later than now
             if (in_place && (*in_place % 4 != 0 || !MayReadInPlace(data_addr, data_size))) {
@@ -543,18 +565,20 @@ void RasterizerVulkan::SetupVertexArray() {
             continue;
         }
 
-        if (aligned_stride == loader.byte_count) {
+        if (aligned_stride == stride) {
             std::memcpy(dst_ptr, src_ptr, data_size);
         } else {
             for (std::size_t vertex = 0; vertex < vertex_num; vertex++) {
-                std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * loader.byte_count,
-                            loader.byte_count);
+                std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * stride, stride);
             }
+        }
+        if (tail_pad != 0) {
+            std::memset(dst_ptr + aligned_stride * vertex_num, 0, tail_pad);
         }
 
         // Keep track of the binding offsets so we can bind the vertex buffer later
         binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
-        buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+        buffer_offset += Common::AlignUp(aligned_stride * vertex_num + tail_pad, 4);
     }
 
     stream_buffer.Commit(buffer_offset);
@@ -635,15 +659,17 @@ void RasterizerVulkan::LookUpDrawSite() {
     const u64 swizzle_hash = pica.vs_setup.GetSwizzleDataHash();
     const void* const shader_cache = pipeline_cache.DiskCacheIdentity();
     const bool wide = pica.DrawsWide();
-    const u64 slot =
-        (shaping ^ (code_hash * 0x9E3779B97F4A7C15ull) ^ (swizzle_hash * 0xC2B2AE3D27D4EB4Full)) *
-        0xD6E8FEB86659FD93ull;
+    const u32 light_zero_mask = Pica::LightColorZeroMask(regs.lighting);
+    const u64 slot = (shaping ^ (code_hash * 0x9E3779B97F4A7C15ull) ^
+                      (swizzle_hash * 0xC2B2AE3D27D4EB4Full) ^
+                      (u64{light_zero_mask} * 0x94D049BB133111EBull)) *
+                     0xD6E8FEB86659FD93ull;
     DrawSite& entry = draw_sites[slot >> (64 - DRAW_SITE_BITS)];
     site = &entry;
 
     if (entry.filled && entry.shaping == shaping && entry.vs_code_hash == code_hash &&
         entry.vs_swizzle_hash == swizzle_hash && entry.shader_cache == shader_cache &&
-        entry.wide == wide &&
+        entry.wide == wide && entry.light_zero_mask == light_zero_mask &&
         std::memcmp(&entry.user_config, &user_config, sizeof(user_config)) == 0) {
         site_matches = true;
         return;
@@ -655,6 +681,7 @@ void RasterizerVulkan::LookUpDrawSite() {
     entry.vs_swizzle_hash = swizzle_hash;
     entry.shader_cache = shader_cache;
     entry.wide = wide;
+    entry.light_zero_mask = light_zero_mask;
     entry.user_config = user_config;
 }
 
@@ -772,7 +799,7 @@ bool RasterizerVulkan::SetupGeometryShader() {
 
 bool RasterizerVulkan::UsesAnisotropyForLinear(u32 unit) const {
     return instance.IsAnisotropicFilteringSupported() &&
-           (unit != 0 || !UiHd::mode.load(std::memory_order_relaxed));
+           (unit != 0 || !UiHd::mode.load(std::memory_order_relaxed).Active());
 }
 
 bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
@@ -825,7 +852,7 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
         res_cache.FlushRegion(index_addr, index_size);
         if (site->index_generation == in_place_data.Generation()) {
             vertex_info = MakeVertexArrayInfo(site->index_min, site->index_max,
-                                              instance.GetMinVertexStrideAlignment());
+                                              instance.GetMinVertexStrideAlignment(), true);
             scan = false;
         }
     }
@@ -855,7 +882,7 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
         site_matches = false;
         return false; // Use the existing CPU vertex path.
     }
-    SetupVertexArray();
+    SetupVertexArray(is_indexed);
 
     if (!SetupVertexShader() || !SetupGeometryShader()) {
         site = nullptr;
@@ -1354,21 +1381,26 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     // colour buffer held there, unless it reads the buffer it goes into: a texture unit that
     // takes its memory (a filter over the picture, done in place) reads it before it is
     // written. What the cache makes of that: GetFramebufferSurfaces.
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const bool color_overwritten = hints.overwrites_color && needs_color_fb &&
                                    !shadow_rendering && [&] {
+        if (sampled_units == 0) {
+            return true;
+        }
         const auto textures = regs.texturing.GetTextures();
         using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
-        if (textures[0].enabled && (textures[0].config.type == TextureType::ShadowCube ||
-                                    textures[0].config.type == TextureType::TextureCube)) {
+        if (((sampled_units & 1u) != 0) && (textures[0].config.type == TextureType::ShadowCube ||
+                                            textures[0].config.type == TextureType::TextureCube)) {
             return false;
         }
         // (At the most four bytes a pixel, of the buffer and of a texture)
         const u64 begin = target.color_addr;
         const u64 end = begin + u64{target.width} * target.height * 4;
-        for (const auto& texture : textures) {
-            if (!texture.enabled) {
+        for (u32 unit = 0; unit < textures.size(); ++unit) {
+            if (((sampled_units >> unit) & 1u) == 0) {
                 continue;
             }
+            const auto& texture = textures[unit];
             const u64 first = texture.config.GetPhysicalAddress();
             const u64 bytes = static_cast<u64>(texture.config.width.Value()) *
                               static_cast<u64>(texture.config.height.Value()) * 4;
@@ -1569,11 +1601,15 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
                          "framebuffer from here on",
                          color_target.addr);
             }
+            if (!color_target.read_in_place || color_target.read_in_place_frame != frame) {
+                runtime.input_attachments.Note(runtime.InputKey(color_target));
+            }
             color_target.read_in_place = true;
             color_target.read_in_place_frame = frame;
             own_pixel_units = hints.own_pixel_units;
         } else if (color_target.read_in_place &&
-                   frame - color_target.read_in_place_frame > READ_IN_PLACE_FRAMES) {
+                   frame - color_target.read_in_place_frame >
+                       InputAttachmentPolicy::Thresholds::LIFETIME) {
             color_target.read_in_place = false;
         }
         // (For the target as it is now: other images, or passes of the other kind)
@@ -1605,7 +1641,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     // Sync and bind the texture surfaces
     bool overwrites_color = hints.overwrites_color && write_color_fb && !shadow_rendering;
     const bool overwrites_depth = hints.overwrites_depth && write_depth_fb && !shadow_rendering;
-    SyncTextureUnits(framebuffer, draw_rect, overwrites_color, own_pixel_units, hints.texel_bounds);
+    SyncTextureUnits(framebuffer, draw_rect, overwrites_color, own_pixel_units, hints.texel_bounds,
+                     !accelerate);
     framebuffer = fb_helper.Refresh();
     draw_framebuffer = framebuffer;
     if (own_pixel != 0) {
@@ -1708,11 +1745,21 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         }
     }
 
-    // A mandatory CPU fallback already has its final static state. Overlap
+    // Snap squeezed 16:9 flat-2D Y coordinates to whole host pixel boundaries so integer guest
+    // quad edges cannot land on Vulkan half-integer pixel centers (N + 0.5).
+    const auto draw_viewport = fb_helper.Viewport();
+    const f32 flat_snap = Pica::WideScreenPolicy::FlatSnapHalfHeight(
+        pica.GetWideScales(), draw_viewport.y, draw_viewport.height);
+    if (vs_data.wide.w != flat_snap) {
+        vs_data.wide.w = flat_snap;
+        vs_data_dirty = true;
+    }
+
+    // CPU triangle batches already have their final static state. Overlap
     // compilation with LUT, uniform and vertex uploads. Still prefer a ready
     // stand-in and keep the normal wait if neither pipeline is ready.
     GraphicsPipeline* early_pipeline = nullptr;
-    if (!accelerate && waiting_cpu_batch && !stand_in_cpu_draw) {
+    if (!accelerate && !stand_in_cpu_draw && (waiting_cpu_batch || !stand_in)) {
         early_pipeline = pipeline_cache.FindPipeline(pipeline_info, !stand_in, !stand_in);
     }
 
@@ -1956,10 +2003,71 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     return succeeded;
 }
 
+bool RasterizerVulkan::NeedsUiBounds() const {
+    const auto mode = UiHd::mode.load(std::memory_order_relaxed);
+    return mode.Active() && IsUpscaled() &&
+           (!regs.framebuffer.output_merger.depth_write_enable || mode.Sprites());
+}
+
+#ifdef __ANDROID__
+Surface* RasterizerVulkan::LookupCnnAtlas(Surface& surface, u8 mode,
+                                         const VideoCore::DrawTexelBounds* texel_bounds) {
+    using Key = Pica::Shader::TextureConfig;
+    using CnnPolicy = VideoCore::CnnAtlasPolicy;
+    CnnPolicy::Batch batch;
+    if (ui_hd == Key::EdgeBatch) {
+        for (std::size_t i = 0; i < vertex_batch.size(); i += 6) {
+            const auto& v = vertex_batch[i];
+            batch.cells[batch.size++] = {
+                static_cast<u32>(v.tex_coord1.x), static_cast<u32>(v.tex_coord1.y),
+                static_cast<u32>(v.tex_coord2.x) + 1, static_cast<u32>(v.tex_coord2.y) + 1};
+        }
+    } else {
+        const auto& b = *texel_bounds;
+        batch.cells[batch.size++] = {
+            static_cast<u32>(std::round(b.x0[0])), static_cast<u32>(std::round(b.y0[0])),
+            static_cast<u32>(std::round(b.x1[0])), static_cast<u32>(std::round(b.y1[0]))};
+    }
+    Surface* redrawn;
+    try {
+        if (!cnn)
+            cnn = std::make_unique<CnnAtlasCache>();
+        // Conditional on the actual draw, since a game can use the same sheet
+        // both as a straight-alpha sprite and as separate colour/mask data.
+        const bool straight = regs.framebuffer.output_merger.alpha_blending.factor_source_rgb ==
+                                  Pica::FramebufferRegs::BlendFactor::SourceAlpha &&
+                              CnnPolicy::UsesCoverage(regs.texturing.GetTevStages());
+        redrawn = cnn->Lookup(surface, memory, frame_count, mode, straight, batch.View());
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+    if (redrawn) {
+        constexpr auto scale = CnnPolicy::Thresholds::SCALE;
+        if (ui_hd == Key::EdgeBatch) {
+            // The shader expects inclusive texel indices in the bound image.
+            for (auto& v : vertex_batch) {
+                v.tex_coord1 *= static_cast<float>(scale);
+                v.tex_coord2 = (v.tex_coord2 + Common::Vec2f{1, 1}) * static_cast<float>(scale) -
+                               Common::Vec2f{1, 1};
+            }
+        } else {
+            const auto& c = batch.cells[0];
+            fs_data.tex_size[1] = {(c.left * scale + .5f) / redrawn->width,
+                                   (c.bottom * scale + .5f) / redrawn->height,
+                                   (c.right * scale - .5f) / redrawn->width,
+                                   (c.top * scale - .5f) / redrawn->height};
+            fs_data_dirty = true;
+        }
+    }
+    return redrawn;
+}
+#endif
+
 void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                         const Common::Rectangle<u32>& draw_rect,
                                         bool overwrites_color, u32 own_pixel_units,
-                                        const VideoCore::DrawTexelBounds* texel_bounds) {
+                                        const VideoCore::DrawTexelBounds* texel_bounds,
+                                        bool cpu_vertices) {
     using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
     // The view the colour surface is drawn to through, before and after it changed images
     const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
@@ -1998,7 +2106,8 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     const auto is_cube = [](TextureType type) {
         return type == TextureType::TextureCube || type == TextureType::ShadowCube;
     };
-    const bool cube = pica_textures[0].enabled && is_cube(pica_textures[0].config.type.Value());
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
+    const bool cube = (sampled_units & 1u) && is_cube(pica_textures[0].config.type.Value());
     std::array<TextureBinding, 4> wanted{};
     bool reusable = !cube;
     draw_reads_known = !cube;
@@ -2023,14 +2132,15 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
         const auto& texture = pica_textures[texture_index];
 
-        // If the texture unit is disabled bind a null surface to it. (With the null sampler: a
-        // surface id is no sampler id, though both are slot ids. The cube's, 1, named a sampler
-        // a fresh cache has not made yet, and what its slot held went to the driver as one,
-        // right after a save state was loaded: Fire Emblem Awakening, which leaves a cube in
-        // a unit it switches off.)
-        if (!texture.enabled) {
-            if (texture_index == 1 && ui_hd == Pica::Shader::TextureConfig::FilteredSprite) {
-                continue; // Already bound to the sprite's unfiltered edges.
+        // If the texture unit is disabled or unreferenced by TEV/bump/shadow, bind a null surface
+        // to it without touching the rasterizer cache. (With the null sampler: a surface id is no
+        // sampler id, though both are slot ids. The cube's, 1, named a sampler a fresh cache has
+        // not made yet, and what its slot held went to the driver as one, right after a save state
+        // was loaded: Fire Emblem Awakening, which leaves a cube in a unit it switches off.)
+        if (((sampled_units >> texture_index) & 1u) == 0) {
+            // Unit 0 already bound the unfiltered atlas here for edge sampling.
+            if (texture_index == 1 && Pica::Shader::TextureConfig::UsesBaseEdges(ui_hd)) {
+                continue;
             }
             const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
             const auto view = empty_view(is_cube(texture.config.type.Value()));
@@ -2081,10 +2191,44 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         Surface& surface = res_cache.GetTextureSurface(texture);
         using Format = VideoCore::PixelFormat;
         const auto fmt = surface.pixel_format;
-        const u8 hd_mode = texture_index == 0 ? UiHd::mode.load(std::memory_order_relaxed) : 0;
+        using Key = Pica::Shader::TextureConfig;
+        using UpscaleFilter = Settings::TextureFilter;
+        const auto filter = Settings::values.texture_filter.GetValue();
+        const bool filtered = filter != UpscaleFilter::NoFilter;
+        const auto enhancement = texture_index == 0 && !filtered
+                                     ? UiHd::mode.load(std::memory_order_relaxed)
+                                     : UiHd::Mode{};
+        const bool alpha_only = fmt == Format::A4 || fmt == Format::A8;
+        const u8 detail = alpha_only ? enhancement.font : enhancement.Sprites() ? 6 : 0;
+        // The guest may reference a disabled unit in its combiner. Never lend
+        // that binding to the unfiltered atlas in that case.
+        const auto can_bind_base = [&] {
+            const auto stages = regs.texturing.GetTevStages();
+            return std::none_of(stages.begin(), stages.end(), [](const auto& stage) {
+                using Source = Pica::TexturingRegs::TevStageConfig::Source;
+                return stage.color_source1 == Source::Texture1 ||
+                       stage.color_source2 == Source::Texture1 ||
+                       stage.color_source3 == Source::Texture1 ||
+                       stage.alpha_source1 == Source::Texture1 ||
+                       stage.alpha_source2 == Source::Texture1 ||
+                       stage.alpha_source3 == Source::Texture1;
+            });
+        };
         Surface* redrawn = nullptr;
         bool color_ui = false;
-        if (hd_mode) [[unlikely]] {
+        bool rebuild_cell = false;
+        const bool ravu = !alpha_only && ravu_prefix && enhancement.sprite == UiHd::Sprite::Ravu;
+        using Mode = Settings::TextureSampling;
+        const auto mode = Settings::values.texture_sampling.GetValue();
+        const bool filtered_batch = filtered && cpu_vertices && texture_index == 0 &&
+                                    surface.IsScaled() && surface.HasCompleteBase();
+        const bool sample_batch = cpu_vertices && texture_index == 0 && !native_blur_dst &&
+                                  (filtered_batch || mode == Mode::Smart ||
+                                   mode == Mode::SharpBilinear ||
+                                   (mode == Mode::Linear && enhancement.isolate));
+        bool smooth_sprite = false;
+        bool bounded = false;
+        if (detail || sample_batch) {
             using Flags = VideoCore::SurfaceFlagBits;
             using Config = Pica::TexturingRegs::TextureConfig;
             using FB = Pica::FramebufferRegs;
@@ -2093,9 +2237,11 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             const auto& m = regs.framebuffer.output_merger;
             const auto& blend = m.alpha_blending;
             const auto scale = framebuffer->Scaling();
-            const bool alpha_only = fmt == Format::A4 || fmt == Format::A8;
+            const bool stencil = m.stencil_test.enable && regs.framebuffer.HasStencil();
+            const bool discard = m.alpha_test.enable && m.alpha_test.func != FB::CompareFunc::Always;
             const bool unlit = regs.lighting.disable &&
                                m.fragment_operation_mode == FB::FragmentOperationMode::Default;
+            const bool repeat = config.wrap_s == Config::Repeat && config.wrap_t == Config::Repeat;
             const UiHd::Draw draw{
                 .width = surface.width,
                 .height = surface.height,
@@ -2108,32 +2254,34 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                            config.wrap_t <= Config::ClampToBorder,
                 .alpha_mask = alpha_only || fmt == Format::IA4 || fmt == Format::IA8,
                 .color_with_alpha = fmt == Format::RGBA4 || fmt == Format::RGBA8 ||
-                                    fmt == Format::RGB5A1,
+                                    fmt == Format::RGB5A1 || fmt == Format::ETC1A4,
                 .source_over = m.alphablend_enable && blend.blend_equation_rgb == FB::BlendEquation::Add &&
                                (blend.factor_source_rgb == Factor::SourceAlpha ||
                                 blend.factor_source_rgb == Factor::One) &&
                                blend.factor_dest_rgb == Factor::OneMinusSourceAlpha,
-                .flat = unlit && !m.depth_write_enable &&
-                        (!m.depth_test_enable || m.depth_test_func == FB::CompareFunc::Always),
-                .original = !surface.IsScaled() && !surface.IsCustom() &&
+                .flat = unlit && VideoCore::SpritePolicy::FlatDepth(
+                                     m.depth_write_enable, m.depth_test_enable,
+                                     m.depth_test_func == FB::CompareFunc::Always, stencil),
+                .original = (filtered_batch || (!filtered && !surface.IsScaled() &&
+                                                mode != Mode::NearestNeighbor)) &&
+                            !surface.IsCustom() &&
                             !True(surface.flags & (Flags::RenderTarget | Flags::ShadowSource)) &&
                             !surface.HasPartsLeftBehind() && surface.FramebufferView() != color_view &&
                             surface.addr != 0 && surface.addr == config.GetPhysicalAddress() &&
-                            surface.width == config.width && surface.height == config.height &&
-                            Settings::values.texture_filter.GetValue() == Settings::TextureFilter::NoFilter &&
-                            Settings::values.texture_sampling.GetValue() != Settings::TextureSampling::NearestNeighbor,
+                            surface.width == config.width && surface.height == config.height,
                 .alpha_only = alpha_only,
+                .overlay_candidate = enhancement.Sprites() && unlit && !alpha_only &&
+                    VideoCore::SpritePolicy::OverlayCandidate(
+                        m.depth_write_enable, m.depth_test_enable,
+                        regs.framebuffer.framebuffer.allow_depth_stencil_write != 0, discard, stencil),
             };
-            ui_hd = UiHd::Select(hd_mode, draw);
-            color_ui = ui_hd && draw.color_with_alpha;
 #ifdef __ANDROID__
-            // Repeat and depth-tested draws are never sent through ordinary UI sharpening.
-            // Only a positively identified font can supply a replacement for such a draw.
-            if (!fonts_disabled && surface.font_source_hash &&
-                surface.font_source_tick == surface.ModificationTick() &&
+            // Font identity is independent of the sprite geometry.
+            if (detail && alpha_only && !fonts_disabled && surface.ui_source_hash &&
+                surface.ui_source_tick == surface.ModificationTick() &&
                 VideoCore::FontAtlasPolicy::MayProbe(
-                    hd_mode, draw, config.wrap_s == Config::Repeat && config.wrap_t == Config::Repeat,
-                    unlit && m.depth_test_enable &&
+                    enhancement.font, draw, repeat,
+                    unlit && !stencil && m.depth_test_enable &&
                         m.depth_test_func == FB::CompareFunc::LessThanOrEqual)) {
                 try {
                     if (!fonts)
@@ -2149,19 +2297,74 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 }
             }
 #endif
+            using Policy = VideoCore::SpritePolicy;
+            if (redrawn) {
+                if (Policy::MagnifiesAtlas(draw.scale_x_eighths, draw.scale_y_eighths,
+                                           VideoCore::FontAtlasPolicy::Thresholds::SCALE))
+                    ui_hd = UiHd::Adaptive;
+            } else {
+                const bool reconstruct = !alpha_only && enhancement.Sprites();
+                bool atlas = false;
+                bool verified = !cpu_vertices && texel_bounds && texel_bounds->sprite;
+                const bool isolate = sample_batch && Policy::SampleBatch(
+                    draw, unlit, discard, stencil, filtered_batch || mode == Mode::Linear);
+                const bool check_hd = detail && Policy::RequiresGeometry(draw) &&
+                                      UiHd::Eligible(draw, true);
+                if (cpu_vertices && (repeat || draw.clamped) && (isolate || check_hd) &&
+                    !regs.texturing.main_config.texture3_enable && !config.lod.min_level) {
+                    verified = VideoCore::Sampling::IsSpriteBatch(
+                        vertex_batch.size(), surface.width, surface.height, [&](std::size_t i) {
+                            const auto& v = vertex_batch[i];
+                            const auto& p = v.position;
+                            return VideoCore::Sampling::Vertex{p.x, p.y, p.z, p.w,
+                                                               v.tex_coord0.x * surface.width,
+                                                               v.tex_coord0.y * surface.height};
+                        },
+                        [&](std::size_t base, float x0, float y0, float x1, float y1) {
+                            // Both other texture units are disabled. Carry a constant cell
+                            // through their unused vertex attributes without splitting draws.
+                            if (!reconstruct && !isolate)
+                                return;
+                            atlas |= x0 > 0 || y0 > 0 || x1 + 1 < surface.width ||
+                                     y1 + 1 < surface.height;
+                            for (std::size_t i = base; i < base + 6; ++i) {
+                                vertex_batch[i].tex_coord1 = {x0, y0};
+                                vertex_batch[i].tex_coord2 = {x1, y1};
+                            }
+                        });
+                }
+                ui_hd = UiHd::Select(detail, draw, verified);
+                if (ui_hd && Policy::SharpenText(draw)) {
+                    ui_hd = Key::SharpText;
+                } else if (ui_hd && verified && reconstruct) {
+                    if (cpu_vertices)
+                        ui_hd = ravu ? Key::RavuBatch : Key::EdgeBatch;
+                    else
+                        rebuild_cell = !surface.keeps_etc_blocks && !native_blur_dst;
+                } else if (ui_hd && repeat && cpu_vertices) {
+                    ui_hd = Key::PixelCoverage;
+                }
+                color_ui = ui_hd && draw.color_with_alpha;
+                if (verified && isolate && filtered_batch && atlas) {
+                    ui_hd = Key::FilteredBatch;
+                    bounded = true;
+                    smooth_sprite = mode == Mode::Smart || mode == Mode::SharpBilinear;
+                } else if (!ui_hd && verified && isolate && !filtered_batch) {
+                    const bool sharp = mode == Mode::SharpBilinear;
+                    ui_hd = enhancement.isolate ? (sharp ? Key::SharpBatch : Key::LinearBatch)
+                                                : (sharp ? UiHd::Adaptive : 0);
+                    smooth_sprite = true;
+                }
+            }
         }
-        // For a single verified sprite, the two disabled units leave room in
-        // tex_size for the atlas cell and the part untouched by filter spill.
-        using Key = Pica::Shader::TextureConfig;
-        // A colour icon can pass the HD UI heuristic. For a verified atlas cell,
-        // keep sharpening inside that cell. Masks and actual glyph replacements
-        // still use the font path.
-        bool font = texture_index == 0 && (ui_hd || redrawn);
-        bool native_atlas = false;
-        bool smooth_sprite = false;
-        bool bounded = false;
-        if (texture_index == 0 && texel_bounds && texel_bounds->sprite &&
-            (!font || (color_ui && !redrawn)) &&
+        // Single sprites carry their texel centres in a uniform. Batches
+        // already supply the same rectangle through tc1/tc2 per quad.
+        const bool sharp_ui = VideoCore::SpritePolicy::BoundAsSprite(
+            color_ui, ui_hd == UiHd::Adaptive || ui_hd == Key::SharpText, redrawn != nullptr,
+            enhancement.Sprites() && rebuild_cell);
+        bool font = texture_index == 0 && !smooth_sprite && !bounded && (ui_hd || redrawn);
+        if (texture_index == 0 && !smooth_sprite && !bounded && texel_bounds && texel_bounds->sprite &&
+            (sharp_ui || (!font && !texel_bounds->hd_only)) &&
             !native_blur_dst && !surface.IsCustom() && !surface.keeps_etc_blocks &&
             !surface.HasPartsLeftBehind() && surface.levels == 1 && surface.addr != 0 &&
             surface.addr == texture.config.GetPhysicalAddress() &&
@@ -2169,10 +2372,6 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             surface.FramebufferView() != color_view &&
             !True(surface.flags & (VideoCore::SurfaceFlagBits::RenderTarget |
                                    VideoCore::SurfaceFlagBits::ShadowSource))) {
-            using Mode = Settings::TextureSampling;
-            using Filter = Settings::TextureFilter;
-            const auto mode = Settings::values.texture_sampling.GetValue();
-            const auto filter = Settings::values.texture_filter.GetValue();
             const bool adaptive = mode == Mode::Smart || mode == Mode::SharpBilinear;
             const auto& box = *texel_bounds;
             const float w = static_cast<float>(surface.width);
@@ -2180,48 +2379,59 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             const float x0 = std::round(box.x0[0]), y0 = std::round(box.y0[0]);
             const float x1 = std::round(box.x1[0]), y1 = std::round(box.y1[0]);
             const bool atlas = x0 > 0 || y0 > 0 || x1 < w || y1 < h;
-            const bool clean = atlas && surface.IsScaled() && surface.HasCompleteBase();
-            native_atlas = adaptive && clean;
             smooth_sprite = adaptive || mode == Mode::Linear;
-            bounded = atlas || (!font && mode == Mode::SharpBilinear);
+            using Config = Pica::TexturingRegs::TextureConfig;
+            const bool repeat = texture.config.wrap_s == Config::Repeat &&
+                                texture.config.wrap_t == Config::Repeat;
+            // Reconstruction always stays within its cell. Isolation is optional
+            // only for the base sampler, never for a reconstructed sprite.
+            bounded = rebuild_cell || ((enhancement.isolate || sharp_ui) &&
+                                       (atlas || repeat || (!font && mode == Mode::SharpBilinear)));
+            if (!bounded && !font && mode == Mode::SharpBilinear)
+                ui_hd = UiHd::Adaptive;
             if (bounded) {
-                const auto set_box = [&](u32 unit, float margin) {
-                    const Common::Vec4f limits{(x0 == 0 ? .5f : x0 + margin) / w,
-                                               (y0 == 0 ? .5f : y0 + margin) / h,
-                                               (x1 == w ? w - .5f : x1 - margin) / w,
-                                               (y1 == h ? h - .5f : y1 - margin) / h};
-                    if (fs_data.tex_size[unit] != limits) {
-                        fs_data.tex_size[unit] = limits;
-                        fs_data_dirty = true;
-                    }
-                };
-                set_box(1, .5f);
-                ui_hd = color_ui || mode == Mode::SharpBilinear ? Key::SharpSprite : Key::BoundedSprite;
-                smooth_sprite |= color_ui;
-                font = false;
-                // A full upload can bake neighbours into a filtered atlas before the
-                // draw. Preserve the filtered interior, using the base only at inner
-                // edges. Never replace a unit the guest combiner actually references.
-                const bool interpolating = filter == Filter::Bicubic ||
-                                           filter == Filter::ScaleForce || filter == Filter::Anime4K;
-                if (!adaptive && clean && interpolating) {
-                    const auto stages = regs.texturing.GetTevStages();
-                    const bool uses_one = std::any_of(stages.begin(), stages.end(), [](const auto& stage) {
-                        using Source = Pica::TexturingRegs::TevStageConfig::Source;
-                        return stage.color_source1 == Source::Texture1 ||
-                               stage.color_source2 == Source::Texture1 ||
-                               stage.color_source3 == Source::Texture1 ||
-                               stage.alpha_source1 == Source::Texture1 ||
-                               stage.alpha_source2 == Source::Texture1 ||
-                               stage.alpha_source3 == Source::Texture1;
-                    });
-                    if (!uses_one) {
-                        set_box(2, filter == Filter::Bicubic ? 2.f : 3.f);
-                        ui_hd = Key::FilteredSprite;
-                    }
+                const Common::Vec4f limits{(x0 + .5f) / w, (y0 + .5f) / h,
+                                           (x1 - .5f) / w, (y1 - .5f) / h};
+                if (fs_data.tex_size[1] != limits) {
+                    fs_data.tex_size[1] = limits;
+                    fs_data_dirty = true;
                 }
+                if (filtered && atlas && surface.IsScaled() && surface.HasCompleteBase())
+                    ui_hd = Key::FilteredSprite;
+                else if (ui_hd == Key::SharpText)
+                    ui_hd = Key::BoundedText;
+                else if (rebuild_cell)
+                    ui_hd = ravu ? Key::RavuSprite : Key::EdgeSprite;
+                else
+                    ui_hd = sharp_ui || mode == Mode::SharpBilinear ? Key::SharpSprite : Key::BoundedSprite;
+                smooth_sprite |= sharp_ui;
+                font = false;
             }
         }
+        using AtlasSource = VideoCore::SpritePolicy::AtlasSource;
+        const bool filtered_atlas = texture_index == 0 && Key::UsesBaseEdges(ui_hd);
+        const auto source = VideoCore::SpritePolicy::SelectAtlas(
+            filtered_atlas, filtered_atlas && can_bind_base());
+        if (source == AtlasSource::NativeOnly) {
+            const bool sharp = mode == Mode::SharpBilinear;
+            ui_hd = ui_hd == Key::FilteredBatch ? (sharp ? Key::SharpBatch : Key::LinearBatch)
+                                                : (sharp ? Key::SharpSprite : Key::BoundedSprite);
+        }
+#ifdef __ANDROID__
+        if (enhancement.UsesAtlas() && (ui_hd == Key::EdgeBatch || ui_hd == Key::EdgeSprite) &&
+            surface.ui_source_hash && VideoCore::CnnAtlasPolicy::Eligible(
+                fmt == Format::A4 || fmt == Format::A8, surface.ui_source_tick,
+                surface.ModificationTick())) {
+            redrawn = LookupCnnAtlas(surface, static_cast<u8>(enhancement.sprite), texel_bounds);
+        }
+#endif
+        const auto linear_sampler = [&]() -> Sampler& {
+            auto linear = texture.config;
+            using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
+            linear.mag_filter.Assign(Filter::Linear);
+            linear.min_filter.Assign(Filter::Linear);
+            return res_cache.GetSampler(linear, false, true);
+        };
         Sampler& sampler = [&]() -> Sampler& {
             if (font || smooth_sprite) {
                 if (font && ui_hd && !(ui_hd_reported & (1u << ui_hd))) {
@@ -2230,16 +2440,26 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                              VideoCore::PixelFormatAsString(surface.pixel_format), ui_hd);
                     ui_hd_reported |= 1u << ui_hd;
                 }
-                auto linear = texture.config;
-                using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
-                linear.mag_filter.Assign(Filter::Linear);
-                linear.min_filter.Assign(Filter::Linear);
-                return res_cache.GetSampler(linear, false, true);
+                return linear_sampler();
             }
             return res_cache.GetSampler(texture.config, false, bounded);
         }();
-        if (texture_index == 0 && ui_hd == Key::FilteredSprite) {
-            bind(1, surface.ImageView(ViewType::Sample, Type::Base), sampler.Handle());
+        if (source == AtlasSource::FilteredEdges) {
+            const Common::Vec4f info{
+                static_cast<float>(surface.width), static_cast<float>(surface.height),
+                static_cast<float>(VideoCore::SpritePolicy::FilterRadius(filter == UpscaleFilter::Bicubic)),
+                mode == Mode::SharpBilinear ? 1.f : 0.f};
+            if (fs_data.tex_size[2] != info) {
+                fs_data.tex_size[2] = info;
+                fs_data_dirty = true;
+            }
+            const bool interpolating = filter == UpscaleFilter::Anime4K ||
+                                       filter == UpscaleFilter::Bicubic ||
+                                       filter == UpscaleFilter::ScaleForce;
+            const bool smooth = VideoCore::SpritePolicy::SmoothBaseEdges(
+                mode == Mode::GameControlled, interpolating);
+            const auto edge_sampler = smooth ? linear_sampler().Handle() : sampler.Handle();
+            bind(1, surface.ImageView(ViewType::Sample, Type::Base), edge_sampler);
             reads_image(surface.Image(Type::Base));
         }
         if (Common::Hitches::IsEnabled()) [[unlikely]] {
@@ -2257,13 +2477,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 pixels * VideoCore::GetFormatBpp(surface.pixel_format) / 8, first);
         }
         if (redrawn) {
-            ui_hd = 0; // Already rasterized at display scale. Keep the linear sampler.
             set_size(redrawn->width, redrawn->height);
             bind(texture_index, redrawn->ImageView(), sampler.Handle());
             reads(*redrawn);
             continue;
         }
-        if (native_atlas) {
+        if (source == AtlasSource::NativeOnly) {
             set_size(surface.width, surface.height);
             bind(texture_index, surface.ImageView(ViewType::Sample, Type::Base), sampler.Handle());
             reads_image(surface.Image(Type::Base));
@@ -2560,7 +2779,7 @@ void RasterizerVulkan::FlushAndInvalidateRegion(PAddr addr, u32 size) {
 #ifdef __ANDROID__
 bool RasterizerVulkan::FontInspectionDue(bool busy) {
     return font_schedule.Due(font_scan_pending.load(std::memory_order_acquire) &&
-                                 UiHd::mode.load(std::memory_order_relaxed) == 7,
+                                 UiHd::mode.load(std::memory_order_relaxed).font == 7,
                              busy, font_refresh.load(std::memory_order_relaxed));
 }
 
@@ -2582,17 +2801,23 @@ void RasterizerVulkan::ClearAll(bool flush) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ClearAll");
     renderpass_cache.ResetForStateLoad();
     bound_target.valid = false;
+    runtime.input_attachments.Reset();
     res_cache.ClearAll(flush);
     in_place_data.Reset();
 }
 
-void RasterizerVulkan::ResetHeuristics([[maybe_unused]] bool preserve_fonts) {
+void RasterizerVulkan::ResetHeuristics([[maybe_unused]] bool preserve_ui_atlases) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ResetHeuristics");
+    runtime.input_attachments.Reset();
     if (auto* images = instance.Images()) {
         images->ResetReuse();
     }
 #ifdef __ANDROID__
-    if (!preserve_fonts) {
+    // Saving state leaves the active game and its content-addressed pages
+    // intact. Loading state or switching titles discards both caches.
+    if (!preserve_ui_atlases) {
+        if (cnn)
+            cnn->Reset();
         fonts.reset();
         fonts_disabled = false;
         font_scan_pending.store(false, std::memory_order_relaxed);
@@ -2600,9 +2825,7 @@ void RasterizerVulkan::ResetHeuristics([[maybe_unused]] bool preserve_fonts) {
         font_refresh.store(false, std::memory_order_relaxed);
     }
 #endif
-    if (depth_first) {
-        depth_first->policy.Reset();
-    }
+    renderpass_cache.DepthTrials().Reset();
     for (DrawSite& entry : draw_sites) {
         entry.filled = false;
     }
@@ -2983,9 +3206,12 @@ void RasterizerVulkan::SyncAndUploadLUTs() {
     }
 
     std::size_t bytes_used = 0;
-    auto [buffer, offset, invalidate] = texture_buffer.Map(max_size, sizeof(Common::Vec4f));
+    auto [buffer, offset, invalidate] =
+        texture_buffer.Map(max_size + ravu_prefix, sizeof(Common::Vec4f));
 
     if (invalidate) {
+        // A wrap starts at byte zero. Leave the immutable model untouched.
+        bytes_used = ravu_prefix;
         pica.proctex.table_dirty = pica.proctex.TableAllDirty;
     }
 

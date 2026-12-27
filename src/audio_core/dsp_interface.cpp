@@ -38,6 +38,9 @@ namespace {
 constexpr u32 CsndFramesBeforeDspIdle = 2;
 /// Max amount of CSND pending samples.
 constexpr std::size_t MaxCsndPendingSamples = samples_per_frame * 4;
+/// Samples (~1 ms at 32728 Hz) over which live audio crossfades back in when unmuting after a
+/// Run-Ahead rollback replay so any non-identical SFX seam never produces an audible click.
+constexpr u32 RunAheadUnmuteCrossfadeSamples = 32;
 
 #ifdef CITRA_AUDIO_RECORDER
 /// Keeps what is handed to the audio device for a while, to look at it afterwards. Setting
@@ -153,6 +156,28 @@ void DspInterface::EnableStretching(bool enable) {
     enable_time_stretching = enable;
 }
 
+void DspInterface::SetRunAheadAudioMuted(bool muted) {
+    std::scoped_lock lock{production_mutex, csnd_mutex};
+    if (muted) {
+        run_ahead_audio_muted.store(true, std::memory_order_release);
+        csnd_pending.clear();
+    } else {
+        const bool was_muted = run_ahead_audio_muted.exchange(false, std::memory_order_acq_rel);
+        if (was_muted) {
+            unmute_crossfade_remaining = RunAheadUnmuteCrossfadeSamples;
+        }
+    }
+}
+
+void DspInterface::SetRunAheadAudioMode(u32 depth) {
+    run_ahead_audio_depth.store(depth, std::memory_order_release);
+    if (depth > 0) {
+        spare_frames.store(0, std::memory_order_relaxed);
+    } else {
+        unmute_crossfade_remaining = 0;
+    }
+}
+
 void DspInterface::OutputFrame(StereoFrame16 frame) {
     std::scoped_lock lock{production_mutex};
     OutputFrameLocked(std::move(frame));
@@ -172,7 +197,9 @@ void DspInterface::OutputSample(std::array<s16, 2> sample) {
 
 bool DspInterface::QueueFrameAhead() {
     if ((Common::TraceMarkers::Experiments2() & Common::TraceMarkers::NoAudioAhead) != 0 ||
-        !ahead_allowed.load(std::memory_order_relaxed)) {
+        !ahead_allowed.load(std::memory_order_relaxed) ||
+        run_ahead_audio_depth.load(std::memory_order_acquire) > 0 ||
+        run_ahead_audio_muted.load(std::memory_order_acquire)) {
         return false;
     }
     // The emulation thread holds this for as long as it takes to mix one frame, so it is worth
@@ -191,6 +218,9 @@ bool DspInterface::QueueFrameAhead() {
 }
 
 bool DspInterface::TakeSpareFrame() {
+    if (run_ahead_audio_depth.load(std::memory_order_acquire) > 0) {
+        return false;
+    }
     u32 spare = spare_frames.load(std::memory_order_relaxed);
     while (spare != 0) {
         if (spare_frames.compare_exchange_weak(spare, spare - 1, std::memory_order_relaxed)) {
@@ -202,6 +232,10 @@ bool DspInterface::TakeSpareFrame() {
 
 void DspInterface::OutputCsndFrame(const StereoFrame16& frame) {
     std::scoped_lock lock{production_mutex, csnd_mutex};
+    if (run_ahead_audio_muted.load(std::memory_order_relaxed)) [[unlikely]] {
+        csnd_pending.clear();
+        return;
+    }
 
     if (dsp_samples_since_csnd_frame == 0) {
         csnd_frames_without_dsp++;
@@ -242,14 +276,52 @@ void DspInterface::MixCsnd(std::span<std::array<s16, 2>> samples) {
 }
 
 void DspInterface::PushSamples(std::span<const std::array<s16, 2>> samples, bool ahead) {
-    if (!sink) {
+    if (!ahead && run_ahead_audio_muted.load(std::memory_order_relaxed)) [[unlikely]] {
+        return;
+    }
+    if (!sink || samples.empty()) {
         return;
     }
 
-    if (sink->ImmediateSubmission()) {
-        sink->PushSamples(samples.data(), samples.size());
+    const auto emit_span = [&](const std::array<s16, 2>* data, std::size_t count) {
+        if (count == 0) {
+            return;
+        }
+        if (sink->ImmediateSubmission()) {
+            sink->PushSamples(data, count);
+        } else {
+            fifo.Push(data, count);
+        }
+    };
+
+    if (!ahead && unmute_crossfade_remaining > 0) [[unlikely]] {
+        std::array<std::array<s16, 2>, RunAheadUnmuteCrossfadeSamples> blended{};
+        const std::size_t n =
+            std::min<std::size_t>(unmute_crossfade_remaining, samples.size());
+        const u32 done = RunAheadUnmuteCrossfadeSamples - unmute_crossfade_remaining;
+        for (std::size_t i = 0; i < n; ++i) {
+            const s32 w_in = static_cast<s32>(done + i + 1);
+            const s32 w_prev = static_cast<s32>(RunAheadUnmuteCrossfadeSamples) - w_in;
+            blended[i][0] = static_cast<s16>(
+                (static_cast<s32>(last_emitted_sample[0]) * w_prev +
+                 static_cast<s32>(samples[i][0]) * w_in) /
+                static_cast<s32>(RunAheadUnmuteCrossfadeSamples));
+            blended[i][1] = static_cast<s16>(
+                (static_cast<s32>(last_emitted_sample[1]) * w_prev +
+                 static_cast<s32>(samples[i][1]) * w_in) /
+                static_cast<s32>(RunAheadUnmuteCrossfadeSamples));
+        }
+        unmute_crossfade_remaining -= static_cast<u32>(n);
+        emit_span(blended.data(), n);
+        if (n < samples.size()) {
+            emit_span(samples.data() + n, samples.size() - n);
+        }
+        last_emitted_sample = samples.back();
     } else {
-        fifo.Push(samples.data(), samples.size());
+        emit_span(samples.data(), samples.size());
+        if (!ahead && run_ahead_audio_depth.load(std::memory_order_relaxed) > 0) [[unlikely]] {
+            last_emitted_sample = samples.back();
+        }
     }
     if (ahead) {
         // On the audio thread: the rest is the emulation thread's
@@ -278,84 +350,12 @@ void DspInterface::PushSamples(std::span<const std::array<s16, 2>> samples, bool
     ahead_allowed.store(!dumping && !replayed, std::memory_order_relaxed);
 }
 
-std::size_t DspInterface::DrainFifoBacklog(std::size_t num_frames) {
-    // The emulation thread produces a video frame of audio at a time, so the FIFO only needs enough
-    // headroom to smooth those bursts. Audio that stays in the FIFO for a whole window without
-    // being needed remains queued during a stall or at stream start. That extra data delays all
-    // later audio by its length, for the entire session.
-    constexpr std::size_t window_frames = native_sample_rate;
-    constexpr std::size_t kept_frames = native_sample_rate / 100;
-
-    fifo_low_fill = std::min(fifo_low_fill, fifo.Size());
-    backlog_window_frames += num_frames;
-    if (backlog_window_frames < window_frames) {
-        return 0;
-    }
-    std::size_t excess = 0;
-    if (fifo_low_fill > 2 * kept_frames) {
-        excess = fifo_low_fill - kept_frames;
-        fifo.Pop(excess);
-        LOG_DEBUG(Audio, "Dropped {} frames of audio backlog", excess);
-    }
-    fifo_low_fill = std::numeric_limits<std::size_t>::max();
-    backlog_window_frames = 0;
-    return excess;
-}
-
-std::size_t DspInterface::PopResampled(s16* buffer, std::size_t num_frames, double ratio) {
-    // Output frame n lies at input position n * ratio. Four input frames around that position
-    // are kept, and the output is a cubic through them, between the middle two.
-    if (!resampling) {
-        resample_window.fill(last_frame);
-        resample_position = 0.0;
-        resampling = true;
-    }
-
-    const std::size_t wanted = static_cast<std::size_t>(resample_position + ratio * num_frames);
-    fifo_input.resize(wanted * 2);
-    const std::size_t available = fifo.Pop(fifo_input.data(), wanted);
-    std::size_t next_input = 0;
-
-    const auto advance = [&]() -> bool {
-        while (resample_position >= 1.0) {
-            if (next_input == available) {
-                return false;
-            }
-            std::copy(resample_window.begin() + 1, resample_window.end(), resample_window.begin());
-            resample_window[3] = {fifo_input[2 * next_input],
-                                  fifo_input[2 * next_input + 1]};
-            next_input++;
-            resample_position -= 1.0;
-        }
-        return true;
-    };
-
-    std::size_t written = 0;
-    for (; written < num_frames; written++) {
-        if (!advance()) {
-            // Ran out of input: the caller holds the last frame
-            return written;
-        }
-        const double t = resample_position;
-        for (std::size_t channel = 0; channel < 2; channel++) {
-            const double y0 = resample_window[0][channel];
-            const double y1 = resample_window[1][channel];
-            const double y2 = resample_window[2][channel];
-            const double y3 = resample_window[3][channel];
-            const double c1 = 0.5 * (y2 - y0);
-            const double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-            const double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-            const double value = ((c3 * t + c2) * t + c1) * t + y1;
-            buffer[2 * written + channel] = static_cast<s16>(std::clamp(value, -32768.0, 32767.0));
-        }
-        resample_position += ratio;
-    }
-    // Take in what was popped for the position reached
-    advance();
-    return written;
-}
-
 void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
+    // Keep the device open, but freeze the FIFO and stretcher with the guest.
+    if (output_paused.load(std::memory_order_relaxed)) {
+        std::fill_n(buffer, num_frames * 2, 0);
+        return;
+    }
     // Determine if we should stretch based on the current emulation speed.
     // TODO: Only activate audio stretching when emulation speed goes below 95% threshold
     //       (see #2487) -OS
@@ -396,8 +396,9 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
             // held at what the emulation is meant to run at: full speed but for what keeps it
             // in step with the display. Not while it is told to run at another speed: sound
             // that kept its own pace then would hold up a game that waits for it to end.
+            const u32 run_ahead_depth = run_ahead_audio_depth.load(std::memory_order_acquire);
             const bool steady =
-                ahead_allowed.load(std::memory_order_relaxed) &&
+                run_ahead_depth == 0 && ahead_allowed.load(std::memory_order_relaxed) &&
                 Settings::GetFrameLimit() == 100.0 &&
                 (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::NoAudioAhead) == 0;
             const double production_speed =
@@ -408,7 +409,7 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
             const OutputPacer::Refill refill{steady ? +queue_frame : nullptr, this};
             const OutputPacer::Result result =
                 output_pacer.Render(fifo, buffer + 2 * frames_written, num_frames - frames_written,
-                                    production_speed, refill);
+                                    production_speed, refill, run_ahead_depth);
             paced = true;
             ahead = result.ahead_frames;
             if (result.spare_frames != 0) {
@@ -426,7 +427,6 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
             margin = result.margin;
             buffered = result.waiting;
             frames_written = num_frames;
-            resampling = false;
         }
     }
 

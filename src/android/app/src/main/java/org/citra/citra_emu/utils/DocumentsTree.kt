@@ -21,7 +21,7 @@ import org.citra.citra_emu.utils.BuildUtil
  * A cached document tree for Citra user directory.
  * For every filepath which is not startsWith "content://" will need to use this class to traverse.
  * For example:
- * C++ Citra log file directory will be /log/azahar_log.txt.
+ * The native log files live under /log/ in the selected tree.
  * After DocumentsTree.resolvePath() it will become content URI.
  */
 class DocumentsTree {
@@ -129,6 +129,13 @@ class DocumentsTree {
                 try {
                     val createdDir =
                         FileUtil.createDir(current.uri.toString(), component) ?: return null
+                    if (!createdDir.name.equals(component, ignoreCase = true)) {
+                        // SAF auto-suffixed the name (e.g. "config (1)") because `component`
+                        // already exists on disk despite child enumeration missing it. Clean up
+                        // the accidental duplicate instead of writing into a shadow folder.
+                        createdDir.delete()
+                        return null
+                    }
                     child = DocumentsNode(createdDir, true).apply {
                         parent = current
                     }

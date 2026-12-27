@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include <boost/container/static_vector.hpp>
+#include "video_core/heuristics/cnn_atlas_policy.h"
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
 #include "video_core/rasterizer_cache/surface_base.h"
@@ -22,6 +23,10 @@
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
 
 VK_DEFINE_HANDLE(VmaAllocation)
+
+namespace Memory {
+class MemorySystem;
+}
 
 namespace VideoCore {
 struct Material;
@@ -142,10 +147,14 @@ class TextureRuntime {
     friend class Surface;
 
 public:
-    explicit TextureRuntime(const Instance& instance, Scheduler& scheduler,
-                            RenderManager& renderpass_cache, DescriptorUpdateQueue& update_queue,
-                            u32 num_swapchain_images);
+    explicit TextureRuntime(Memory::MemorySystem& memory, const Instance& instance,
+                            Scheduler& scheduler, RenderManager& renderpass_cache,
+                            DescriptorUpdateQueue& update_queue, u32 num_swapchain_images);
     ~TextureRuntime();
+
+    Memory::MemorySystem& GetMemory() const {
+        return memory;
+    }
 
     const Instance& GetInstance() const {
         return instance;
@@ -177,18 +186,24 @@ public:
     /// to the GPU. It is destroyed by FreeRetired once the GPU is past them.
     void Retire(Handle&& handle);
 #ifdef __ANDROID__
-    // Reserve before uploading. All resident masks can then be retired even
+    // Reserve before uploading. All resident masks and CNN pages can then be retired even
     // from a destructor under memory pressure, without allocating.
-    void ReserveFontRetirement(std::size_t slots) {
-        retired_fonts.reserve(retired_fonts.size() + slots);
+    void ReserveUiRetirement(std::size_t slots) {
+        retired_ui.reserve(retired_ui.size() + slots + VideoCore::CnnAtlasPolicy::Thresholds::PAGES);
     }
-    void RetireFont(Handle&& handle) {
-        retired_fonts.emplace_back(std::move(handle), GetResourceTick());
+    void RetireUiAtlas(Handle&& handle) {
+        retired_ui.emplace_back(std::move(handle), GetResourceTick());
     }
 #endif
 
     /// Destroys the retired images the GPU is done with. Called once a frame.
     void FreeRetired();
+
+    InputAttachmentPolicy input_attachments;
+    static InputAttachmentPolicy::Key InputKey(const VideoCore::SurfaceParams& params) {
+        return {params.addr, params.width, params.height, params.stride,
+                static_cast<unsigned>(params.pixel_format), params.is_tiled};
+    }
 
     /// What a surface's images are asked for beyond being drawn to and sampled: nothing, to be
     /// written as storage images in their own format (the output of a conversion done in a
@@ -381,6 +396,7 @@ private:
                            std::span<const VideoCore::TextureCopy> copies);
 
 private:
+    Memory::MemorySystem& memory;
     const Instance& instance;
     Scheduler& scheduler;
     RenderManager& renderpass_cache;
@@ -392,7 +408,7 @@ private:
     /// Replaced images and the tick they were last used in, see Retire
     std::vector<std::pair<Handle, u64>> retired;
 #ifdef __ANDROID__
-    std::vector<std::pair<Handle, u64>> retired_fonts;
+    std::vector<std::pair<Handle, u64>> retired_ui;
 #endif
     /// For BlitAveraged: an image with all its levels that a picture is halved down in, level
     /// by level, and the small images a picture gets its final size in, by that size (a few)
@@ -491,9 +507,9 @@ public:
 
 #ifdef __ANDROID__
     // Sample-only, not registered in the guest cache or used as an attachment.
-    struct FontMask {};
-    Surface(TextureRuntime& runtime, const VideoCore::SurfaceParams& params, FontMask);
-    static std::unique_ptr<Surface> TryCreateFontMask(TextureRuntime& runtime,
+    struct UiAtlas {};
+    Surface(TextureRuntime& runtime, const VideoCore::SurfaceParams& params, UiAtlas);
+    static std::unique_ptr<Surface> TryCreateUiAtlas(TextureRuntime& runtime,
                                                       const VideoCore::SurfaceParams& params);
 #endif
     Surface(const Surface&) = delete;
@@ -753,9 +769,11 @@ public:
     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
 
 #ifdef __ANDROID__
-    void NoteFontUpload(std::span<const u8> data, bool complete);
-    u64 font_source_hash{};
-    u64 font_source_tick{};
+    void UploadUiCells(const VideoCore::CnnAtlasPolicy::Batch& cells,
+                       const VideoCore::StagingData& staging);
+    void NoteUiUpload(std::span<const u8> data, bool complete);
+    u64 ui_source_hash{};
+    u64 ui_source_tick{};
 #endif
 
     bool CompletingBaseUpload() const {
@@ -773,6 +791,18 @@ public:
 
     /// Scales up the surface to match the new resolution scale and sample-count.
     void ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count);
+
+    void MarkMsaaDirty() noexcept {
+        msaa_resolve_dirty = (sample_count > 1);
+    }
+
+    void ClearMsaaDirty() noexcept {
+        msaa_resolve_dirty = false;
+    }
+
+    bool NeedsMsaaResolve() const noexcept {
+        return sample_count > 1 && msaa_resolve_dirty;
+    }
 
     /// Returns the bpp of the internal surface format
     u32 GetInternalBytesPerPixel() const;
@@ -810,6 +840,8 @@ public:
     vk::UniqueImageView storage_view;
     bool is_framebuffer{};
     bool is_storage{};
+    /// True when Type::MultiSampled holds unresolved writes not yet reflected in Type::Current.
+    bool msaa_resolve_dirty{false};
     /// What the images of the surface were created with, for a second one of the same kind
     vk::ImageUsageFlags image_usage{};
     vk::ImageCreateFlags image_flags{};

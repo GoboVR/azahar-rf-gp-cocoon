@@ -14,7 +14,9 @@ object BuildUtil {
     }
 
     val isGpStandalone = BuildConfig.APPLICATION_ID.startsWith("io.github.baruabee.azahar.gp")
-    val supportsGpUpdates get() = !isGooglePlayBuild && !BuildConfig.DEBUG
+    val isGpRc = BuildConfig.APPLICATION_ID.endsWith(".rc")
+    val storageProfile = if (isGpStandalone || isGpRc) BuildConfig.APPLICATION_ID else ""
+    val supportsGpUpdates get() = !isGooglePlayBuild && !BuildConfig.DEBUG && !isGpRc
 
     fun assertNotGooglePlay() {
         if (isGooglePlayBuild) {

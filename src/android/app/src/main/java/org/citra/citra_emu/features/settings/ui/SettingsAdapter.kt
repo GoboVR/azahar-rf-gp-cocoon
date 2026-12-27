@@ -34,12 +34,14 @@ import java.lang.NumberFormatException
 import java.text.SimpleDateFormat
 import kotlin.math.roundToInt
 import org.citra.citra_emu.R
+import org.citra.citra_emu.activities.EmulationActivity
 import org.citra.citra_emu.databinding.DialogSliderBinding
 import org.citra.citra_emu.databinding.DialogSoftwareKeyboardBinding
 import org.citra.citra_emu.databinding.ListItemSettingBinding
 import org.citra.citra_emu.databinding.ListItemSettingSwitchBinding
 import org.citra.citra_emu.databinding.ListItemSettingsHeaderBinding
 import org.citra.citra_emu.features.settings.model.AbstractSetting
+import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.FloatSetting
 import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.model.InputMappingSetting
@@ -191,7 +193,9 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
                     }
 
                     SettingsItem.TYPE_SINGLE_CHOICE -> {
-                        (oldItem as SingleChoiceSetting).isEnabled ==
+                        // A filter change can also change the inherited legacy sampler.
+                        oldItem.setting != IntSetting.TEXTURE_SAMPLING &&
+                            (oldItem as SingleChoiceSetting).isEnabled ==
                             (newItem as SingleChoiceSetting).isEnabled
                     }
 
@@ -244,7 +248,7 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
         val value = getSelectionForSingleChoiceValue(item)
         dialog = MaterialAlertDialogBuilder(context)
             .setTitle(item.nameId)
-            .setSingleChoiceItems(item.choices(context.resources), value, this)
+            .setChoicesWithHints(item.nameId, item.choices(context.resources), value, this)
             .show()
     }
 
@@ -477,18 +481,27 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
             .show()
     }
 
+    // A per-game choice can explicitly pin a value currently inherited from global settings.
+    private fun CitraSettings.pinsGraphicsValue(setting: AbstractSetting<*>?): Boolean =
+        when (setting) {
+            IntSetting.TEXTURE_SAMPLING -> hasLegacySampling() || isPerApp() && !hasOverride(setting)
+            IntSetting.SHARED_FONT_SOURCE, IntSetting.RESOLUTION_FACTOR,
+            IntSetting.GP_BASE_SAMPLING, IntSetting.GP_FONT_MODE,
+            IntSetting.GP_SPRITE_MODE, IntSetting.GP_AI_MODE,
+            IntSetting.TEXTURE_FILTER,
+            IntSetting.BOTTOM_RESOLUTION_FACTOR, IntSetting.SCREEN_UPSCALING,
+            IntSetting.SCREEN_UPSCALING_SHARPNESS, IntSetting.OUTPUT_RESOLUTION ->
+                isPerApp() && !hasOverride(setting)
+            else -> false
+        }
+
     override fun onClick(dialog: DialogInterface, which: Int) {
         when (clickedItem) {
             is SingleChoiceSetting -> {
                 val scSetting = clickedItem as? SingleChoiceSetting
                 scSetting?.let {
                     val value = getValueForSingleChoiceSelection(it, which)
-                    // Per-game font choices can explicitly pin even the inherited value.
-                    val font = it.setting
-                    val pinFont = font != null && (font == IntSetting.SHARED_FONT_SOURCE ||
-                        font == IntSetting.UI_HD_LEVEL) && it.settings.isPerApp() &&
-                        !it.settings.hasOverride(font)
-                    if (it.selectedValue != value || pinFont) {
+                    if (it.selectedValue != value || it.settings.pinsGraphicsValue(it.setting)) {
                         fragmentView?.onSettingChanged()
                     }
                     it.setSelectedValue(value)
@@ -514,10 +527,9 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
                 val sliderSetting = clickedItem as? SliderSetting
                 sliderSetting?.let {
                     val sliderval = it.roundedFloat(sliderProgress)
-                    if (sliderval != it.selectedFloat) {
+                    if (sliderval != it.selectedFloat || it.settings.pinsGraphicsValue(it.setting)) {
                         fragmentView.onSettingChanged()
                     }
-                    val s = it.setting
                     when {
                         it.setting?.defaultValue is Int -> it.setSelectedValue(
                             sliderProgress.roundToInt()
@@ -569,15 +581,26 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
         }
     }
 
+    internal fun resetBlockedWhileRunning(settings: CitraSettings, setting: AbstractSetting<*>): Boolean =
+        setting == IntSetting.TEXTURE_SAMPLING && settings.isPerApp() &&
+            settings.inheritedSampling() == IntSetting.GP_ENHANCED &&
+            EmulationActivity.isRunning()
+
     fun onLongClick(setting: AbstractSetting<*>, position: Int): Boolean {
         val settings = fragmentView.activityView?.editingSettings ?: return false
+        val legacy = setting == IntSetting.TEXTURE_SAMPLING && settings.hasLegacySampling()
+        if (settings.isPerApp() && !legacy && !settings.hasOverride(setting)) return true
+        if (resetBlockedWhileRunning(settings, setting)) {
+            onClickDisabledSetting(true, R.string.setting_not_editable_description)
+            return true
+        }
 
         MaterialAlertDialogBuilder(context)
             .setMessage(
-                if (settings.isPerApp()) {
-                    R.string.reset_setting_global_confirmation
-                } else {
-                    R.string.reset_setting_confirmation
+                when {
+                    !settings.isPerApp() -> R.string.reset_setting_confirmation
+                    legacy -> R.string.gp_reset_legacy_confirmation
+                    else -> R.string.reset_setting_global_confirmation
                 }
             )
             .setPositiveButton(android.R.string.ok) { _: DialogInterface, _: Int ->

@@ -13,12 +13,14 @@
 #include "common/gp_driver_status.h"
 #endif
 #include "common/diagnostics.h"
+#include "common/memory_detect.h"
 #include "common/settings.h"
 #include "common/trace_markers.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/custom_textures/custom_format.h"
 #include "video_core/renderer_vulkan/vk_image_memory.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/upload_capacity.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #include <vk_mem_alloc.h>
@@ -489,7 +491,7 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 25> enabled_extensions;
+    boost::container::static_vector<const char*, 32> enabled_extensions;
     const auto add_extension = [&](std::string_view extension, bool blacklist = false,
                                    std::string_view reason = "") -> bool {
         const auto result =
@@ -537,6 +539,10 @@ bool Instance::CreateDevice() {
     vk_without = without;
 
     add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef ANDROID
+    add_extension("VK_ANDROID_external_memory_android_hardware_buffer");
+    add_extension(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+#endif
     image_format_list = add_extension(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
     separate_stencil_usage = add_extension(VK_EXT_SEPARATE_STENCIL_USAGE_EXTENSION_NAME);
     display_timing = add_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
@@ -846,6 +852,25 @@ VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
 } // Anonymous namespace
 
 void Instance::CreateAllocator() {
+    const u64 total_physical_ram = Common::GetMemInfo().total_physical_memory;
+    memory_budget = VulkanMemoryBudgetPolicy::Evaluate({
+        .total_physical_memory_bytes = total_physical_ram,
+    });
+    // Use the GP transfer ring for every tier. Report the same capacity we allocate.
+    memory_budget.upload_buffer_bytes =
+        UploadCapacity::Resolve(UploadCapacity::initial_mib.load(std::memory_order_relaxed));
+    if (memory_budget.tier != VulkanMemoryBudgetPolicy::Tier::Standard) {
+        LOG_INFO(Render_Vulkan,
+                 "Vulkan memory budget ({} tier, {:.1f} GiB host RAM): upload {} MiB, download {} "
+                 "MiB, stream {} MiB, uniform {} MiB, image block {} MiB, VMA block {} MiB",
+                 VulkanMemoryBudgetPolicy::TierName(memory_budget.tier),
+                 static_cast<double>(total_physical_ram) / (1024.0 * 1024.0 * 1024.0),
+                 memory_budget.upload_buffer_bytes >> 20, memory_budget.download_buffer_bytes >> 20,
+                 memory_budget.stream_buffer_bytes >> 20, memory_budget.uniform_buffer_bytes >> 20,
+                 memory_budget.image_memory_block_bytes >> 20,
+                 memory_budget.vma_preferred_large_heap_block_bytes >> 20);
+    }
+
     const VmaVulkanFunctions functions = {
         .vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
@@ -855,6 +880,7 @@ void Instance::CreateAllocator() {
     const VmaAllocatorCreateInfo allocator_info = {
         .physicalDevice = physical_device,
         .device = GetDevice(),
+        .preferredLargeHeapBlockSize = memory_budget.vma_preferred_large_heap_block_bytes,
         .pVulkanFunctions = &functions,
         .instance = GetInstance(),
         .vulkanApiVersion = TargetVulkanApiVersion,
@@ -867,7 +893,8 @@ void Instance::CreateAllocator() {
                               "Failed to initialize VMA");
     }
     allocator = created;
-    image_memory = new ImageMemory(*this);
+
+    image_memory = new ImageMemory(*this, memory_budget.image_memory_block_bytes);
 }
 
 void Instance::CollectToolingInfo() {

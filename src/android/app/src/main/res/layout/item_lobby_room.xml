@@ -15,6 +15,8 @@
     <androidx.constraintlayout.widget.ConstraintLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:duplicateParentState="true"
+        android:foreground="?attr/gpMenuHighlight"
         android:padding="12dp">
 
         <ImageView

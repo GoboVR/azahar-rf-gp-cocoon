@@ -193,10 +193,11 @@ public:
 };
 
 PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> debug_context_)
-    : memory{memory_}, debug_context{std::move(debug_context_)},
+    : list_repeat{std::make_unique<ListRepeat>()}, memory{memory_},
+      debug_context{std::move(debug_context_)},
       geometry_pipeline{regs.internal, gs_unit, gs_setup},
       shader_engine{CreateEngine(Settings::values.use_shader_jit.GetValue())},
-      few_vertices_engine{CreateEngine(false)}, list_repeat{std::make_unique<ListRepeat>()} {
+      few_vertices_engine{CreateEngine(false)} {
     InitializeRegs();
     dirty_regs.SetAllDirty();
 
@@ -390,7 +391,8 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
     // A list sent again unchanged need not be drawn again: see ListRepeat
     ListRepeat& repeat = *list_repeat;
     repeat.record = nullptr;
-    const bool followed = head != nullptr && !debug_context && rasterizer->KeepsListResults()
+    const bool followed = head != nullptr && !debug_context && !run_ahead_suppressed &&
+                          rasterizer->KeepsListResults()
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                           && !VideoCore::FrameStateDump::IsActive()
 #endif
@@ -1575,6 +1577,12 @@ void PicaCore::DrawArrays(bool is_indexed) {
     // usual.
     Facts facts{*this, is_indexed, false};
     if (work_rules != nullptr && work_rules->LeavesOutDraw(facts)) {
+        // A skipped draw can leave the entire first pass in place, including draws beyond
+        // this prefix. Stop keying before it can become a saved image or a prior result.
+        if (ListRepeat& repeat = *list_repeat; repeat.record && repeat.repeatable) {
+            repeat.repeatable = false;
+            repeat.why = DrawLeftOut;
+        }
         CITRA_FRAME_DUMP("draw left out: {}", work_rules->LastWhy());
         return;
     }
@@ -1685,16 +1693,17 @@ void PicaCore::DrawArrays(bool is_indexed) {
 
     VideoCore::DrawTexelBounds texel_bounds;
     if (accelerate_draw) {
+        DrawVertices vertices;
         if (rasterizer->IsUpscaled()) {
-            const auto cull = SubpixelCullFlatDraw(is_indexed);
+            const auto cull = SubpixelCullFlatDraw(is_indexed, vertices);
             if (cull.any_culled) {
                 hints.subpixel_all_culled = cull.all_culled;
                 hints.subpixel_cull_mask = cull.culled_triangle_mask;
             }
         }
-        hints.texel_step_units = TexelStepUnitsOfDraw(is_indexed);
+        hints.texel_step_units = TexelStepUnitsOfDraw(is_indexed, vertices);
         if (hints.texel_step_units == 0) {
-            const u32 multi_units = MultiDrawTexelStepUnits(is_indexed);
+            const u32 multi_units = MultiDrawTexelStepUnits(is_indexed, vertices);
             if (multi_units != 0) {
                 hints.texel_step_units = multi_units;
                 hints.native_blur_target = true;
@@ -1702,7 +1711,7 @@ void PicaCore::DrawArrays(bool is_indexed) {
         } else {
             blur_tap_detector.Reset();
         }
-        if (TexelBoundsOfDraw(is_indexed, texel_bounds)) {
+        if (TexelBoundsOfDraw(is_indexed, vertices, texel_bounds)) {
             hints.texel_bounds = &texel_bounds;
         }
         // A draw over all of its area whose colour comes from its vertices can be a clear in all
@@ -1780,7 +1789,7 @@ void PicaCore::LoadVertices(bool is_indexed) {
     // Read and validate vertex information from the loaders
     const auto& pipeline = regs.internal.pipeline;
     const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
-    const auto loader = VertexLoader(memory, pipeline);
+    const auto loader = VertexLoader(memory, pipeline, is_indexed);
     regs.internal.rasterizer.ValidateSemantics();
 
     // Locate index buffer.
@@ -1812,11 +1821,13 @@ void PicaCore::LoadVertices(bool is_indexed) {
                 highest = std::max(highest, vertex);
             }
         }
-        for (const auto& attribute_loader : pipeline.vertex_attributes.attribute_loaders) {
+        for (std::size_t i = 0; i < std::size(pipeline.vertex_attributes.attribute_loaders); ++i) {
+            const auto& attribute_loader = pipeline.vertex_attributes.attribute_loaders[i];
             if (attribute_loader.component_count != 0 && attribute_loader.byte_count != 0) {
+                const u32 stride = pipeline.vertex_attributes.GetLoaderStride(i, is_indexed);
                 memory.NoteGpuReference(base_address + attribute_loader.data_offset +
-                                            lowest * attribute_loader.byte_count,
-                                        (highest - lowest + 1) * attribute_loader.byte_count,
+                                            lowest * stride,
+                                        (highest - lowest + 1) * stride,
                                         Memory::GpuReference::VertexData);
             }
         }
@@ -1973,6 +1984,15 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
     }
 
     return find_info;
+}
+
+bool PicaCore::CommandList::LoadRunAhead(Core::RunAheadReader& r, Memory::MemorySystem& mem) {
+    if (!r.ReadPod(addr) || !r.ReadPod(length) || !r.ReadPod(current_index)) {
+        return false;
+    }
+    const u8* ptr = mem.GetPhysicalPointer(addr);
+    head = reinterpret_cast<const u32*>(ptr);
+    return true;
 }
 
 template <class Archive>

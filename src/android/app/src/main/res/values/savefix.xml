@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="state_restore_failed">The emulator could not finish restoring this state. This session must end. Restart the game and try another slot or an in-game save.</string>
+    <string name="state_restore_failed">The emulator could not finish restoring this state. This session must end. The state was not overwritten. Restart the game and try an in-game save or another slot. After an update, back up your user folder before uninstalling or clearing data.</string>
     <string name="state_busy">Request declined. Wait for the previous save or load to finish and try again.</string>
     <string name="state_backup_available">A backup is available in the Load State menu.</string>
-    <string name="state_backup_label">Backup · %1$s (load only)</string>
-    <string name="state_previous_label">Recovery copy · %1$s (load only)</string>
-    <string name="state_legacy_label">Legacy · %1$s (load only)</string>
+    <string name="state_backup_label">Backup · %1$s</string>
+    <string name="state_previous_label">Recovery copy · %1$s</string>
+    <string name="state_legacy_label">Legacy · %1$s</string>
     <string name="state_slot_unavailable">Slot %1$d · Unreadable (protected)</string>
     <string name="state_slot_changed">The slot changed, is unreadable, or belongs to an incompatible build. Nothing was overwritten. Reopen the menu or save to a different slot.</string>
     <string name="state_model_mismatch">This state uses a different 3DS model. Select the original Old 3DS or New 3DS setting and restart the game before loading.</string>
-    <string name="state_resume_first">Resume emulation before saving or loading.</string>
+    <string name="state_resume_first">Resume emulation before loading a state.</string>
+    <string name="state_paused_busy">The game has unfinished operations. Resume briefly, then pause and save again.</string>
     <string name="state_slot_incompatible">Slot %1$d · Incompatible version (protected)</string>
 </resources>

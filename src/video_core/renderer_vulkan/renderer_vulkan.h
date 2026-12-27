@@ -18,6 +18,8 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_present_window.h"
 #endif
+#include "video_core/renderer_vulkan/vk_display_policy.h"
+#include "video_core/renderer_vulkan/vk_present_scale_policy.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_render_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -46,9 +48,6 @@ class GPU;
 namespace Vulkan {
 
 struct TextureInfo {
-    u32 width;
-    u32 height;
-    Pica::PixelFormat format;
     vk::Image image;
     vk::ImageView image_view;
     VmaAllocation allocation;
@@ -67,6 +66,7 @@ struct ScreenInfo {
     /// Whether the image is already the way the screen is shown, at the size it is shown at (a
     /// shader preset's)
     bool upright{};
+    bool preset_portrait{};
 };
 
 struct PresentUniformData {
@@ -91,7 +91,7 @@ static_assert(sizeof(PresentUniformData) == 124,
               "PresentUniformData does not structure in shader!");
 
 class RendererVulkan : public VideoCore::RendererBase {
-    static constexpr std::size_t PRESENT_PIPELINES = 10;
+    static constexpr std::size_t PRESENT_PIPELINES = 11;
     /// Of those, the ones that enlarge a screen with Snapdragon Game Super Resolution
     static constexpr u32 SGSR_PIPELINE = 3;
     static constexpr u32 SGSR_EDGE_PIPELINE = 4;
@@ -101,11 +101,12 @@ class RendererVulkan : public VideoCore::RendererBase {
     /// The one for a screen shown smaller than its image: every pixel of the display the average
     /// of the image's pixels it covers (Settings::screen_supersampling)
     static constexpr u32 AREA_PIPELINE = 7;
+    static constexpr u32 SMOOTH_PIPELINE = 8;
     /// The post-processing shader of the user's choice, and the one for anaglyph 3D (from the
     /// "shaders" folder of the user directory, see VideoCore::GetPostProcessingShaderList). Without
     /// one, or where it does not compile, their pipelines are null.
-    static constexpr u32 CUSTOM_PIPELINE = 8;
-    static constexpr u32 CUSTOM_ANAGLYPH_PIPELINE = 9;
+    static constexpr u32 CUSTOM_PIPELINE = 9;
+    static constexpr u32 CUSTOM_ANAGLYPH_PIPELINE = 10;
 
 public:
     explicit RendererVulkan(Core::System& system, Pica::PicaCore& pica, Frontend::EmuWindow& window,
@@ -144,8 +145,7 @@ private:
     /// Scaling and custom shaders may fall back to the default display pipeline.
     bool BuildPresentPair(u32 index);
     vk::Pipeline BuildPresentPipeline(u32 index, bool blends) const;
-    void ConfigureFramebufferTexture(TextureInfo& texture,
-                                     const Pica::FramebufferConfig& framebuffer);
+    void CreateFillTexture(TextureInfo& texture);
     void ConfigureRenderPipeline();
     /// Tells the rasterizer which shape the top screen is shown in, for the game's picture to be
     /// drawn for it (Pica::PicaCore::WideScales)
@@ -181,16 +181,11 @@ private:
 
     void DrawTopScreen(const Layout::FramebufferLayout& layout,
                        const Common::Rectangle<u32>& top_screen);
-    /// The pipeline a screen is drawn with that is shown `width` pixels along its 240 and `height`
-    /// along its length, with what that one wants to know
-    u32 ChoosePresentPipeline(u32 screen_id, float width, float height);
-    /// Whether a screen drawn `width` by `height` pixels of the layout (either way round) is shown
-    /// smaller than the part of its image that is the screen, and is to be averaged for it
-    bool Supersamples(u32 screen_id, float width, float height) const;
+    /// A null set means the previous draw already bound this sampler.
+    vk::DescriptorSet PresentSet(bool linear);
+    u32 ChoosePresentPipeline(u32 screen_id, PresentScalePolicy::Decision& decision) const;
     void DrawSingleScreen(u32 screen_id, float x, float y, float w, float h,
-                          Layout::DisplayOrientation orientation);
-    void DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, float x, float y, float w,
-                                float h, Layout::DisplayOrientation orientation);
+                          Layout::DisplayOrientation orientation, std::optional<u32> right_eye = {});
 
     void ApplySecondLayerOpacity(float alpha);
 
@@ -210,9 +205,8 @@ private:
     /// are drawn at, and puts those in the screens' place (restored after drawing)
     void RunShaderPresets(const Frame& frame, const Layout::FramebufferLayout& layout);
 
-    void LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer, ScreenInfo& screen_info,
-                            bool right_eye);
-    void FillScreen(Common::Vec3<u8> color, const TextureInfo& texture);
+    void LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer, u32 index);
+    void FillScreen(Common::Vec3<u8> color, ScreenInfo& screen);
 
 private:
     Memory::MemorySystem& memory;
@@ -237,8 +231,11 @@ private:
     std::array<vk::Pipeline, PRESENT_PIPELINES> opaque_present_pipelines{};
     /// Whether what is drawn now lets through what is below it
     bool layer_blends{};
-    /// Pixels of the frame being drawn for one of the layout
-    float output_scale = 1.0f;
+    /// Rebuilt for each window. Most frames need only one set for all drawn screens.
+    std::array<vk::DescriptorSet, 2> present_sets{};
+    vk::DescriptorSet bound_present_set{};
+    Common::Vec2f output_scale{};
+    PresentScalePolicy present_scale;
     /// Pipeline switches since the last report
     PipelineCache::SwitchCounts report_switches{};
     RasterizerVulkan::LightingLookups report_lookups{};
@@ -250,6 +247,14 @@ private:
     std::array<GpuSpanMeter::Sum, 2> reported_copies{};
     u32 report_vblanks{};
     std::chrono::steady_clock::time_point report_start{};
+    std::chrono::steady_clock::time_point last_composition{};
+    std::chrono::steady_clock::duration longest_interval{};
+    PipelineCache::SwitchCounts interval_counts{};
+    u32 interval_end{};
+    u64 interval_queued{};
+    u64 interval_submitted{};
+    u64 interval_completed{};
+    u32 retired_timed_passes{};
     std::array<vk::ShaderModule, PRESENT_PIPELINES> present_shaders{};
     std::array<vk::Sampler, 2> present_samplers{};
     vk::ShaderModule present_vertex_shader{};
@@ -262,6 +267,7 @@ private:
     std::unique_ptr<ShaderPresetRunner> preset_runner;
 
     std::array<ScreenInfo, 3> screen_infos{};
+    std::array<DisplayPolicy, 3> display_policies{};
     PresentUniformData draw_info{};
     vk::ClearColorValue clear_color{};
 

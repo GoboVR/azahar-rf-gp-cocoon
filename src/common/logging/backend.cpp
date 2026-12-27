@@ -158,6 +158,9 @@ private:
 class FileBackend final : public Backend {
 public:
     explicit FileBackend(const std::string& filename) {
+#ifndef ANDROID
+        // Android selects the inactive per-application slot before opening the
+        // file. A launch that only visits the library must not age out a game.
         auto old_filename = filename;
         boost::replace_all(old_filename, ".txt", ".old.txt");
 
@@ -165,6 +168,7 @@ public:
         // We don't particularly care if these succeed or not.
         static_cast<void>(FileUtil::Delete(old_filename));
         static_cast<void>(FileUtil::Rename(filename, old_filename));
+#endif
 
         // _SH_DENYWR allows read only access to the file for other programs.
         // It is #defined to 0 on other platforms

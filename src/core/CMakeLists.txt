@@ -38,7 +38,17 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     core.h
     core_timing.cpp
     core_timing.h
+    heuristics/auto_frame_delay_policy.h
     heuristics/clock_governor_policy.h
+    heuristics/run_ahead_policy.h
+    heuristics/savestate_compatibility_policy.h
+    run_ahead_archive.h
+    run_ahead_checkpoint_context.cpp
+    run_ahead_checkpoint_context.h
+    run_ahead_controller.cpp
+    run_ahead_controller.h
+    run_ahead_ram.cpp
+    run_ahead_ram.h
     file_sys/archive_artic.cpp
     file_sys/archive_artic.h
     file_sys/archive_backend.cpp
@@ -449,6 +459,7 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     hle/service/qtm/qtm_u.h
     hle/service/service.cpp
     hle/service/service.h
+    hle/service/system_save.h
     hle/service/sm/sm.cpp
     hle/service/sm/sm.h
     hle/service/sm/srv.cpp

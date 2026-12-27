@@ -870,7 +870,7 @@ handle_Usada8: {
     bool ok = false;                                                                                \
     if (exclusive_.valid && exclusive_.addr == addr && exclusive_.size == bits / 8) {               \
         const memtype expected = static_cast<memtype>(exclusive_.value);                            \
-        if (u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS]) {                             \
+        if (u8* page = store_page_ptrs[addr >> FASTINTERP_PAGE_BITS]) {                             \
             ok = Common::AtomicCompareAndSwap(                                                      \
                 reinterpret_cast<volatile memtype*>(&page[addr & FASTINTERP_PAGE_MASK]), (srcval),  \
                 expected);                                                                          \

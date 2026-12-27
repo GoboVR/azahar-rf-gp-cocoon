@@ -44,7 +44,6 @@ struct RasterizerVulkan::DepthFirst {
     using Target = DepthFirstPolicy::Target;
     static constexpr u32 MIN_ELIGIBLE = DepthFirstPolicy::Thresholds::MIN_ELIGIBLE;
 
-    DepthFirstPolicy policy{};
     std::vector<HeldDraw> held;
     bool holding{};
     /// Checking aid (DepthFirstOrderLog): draws of the pass under way, a letter each.

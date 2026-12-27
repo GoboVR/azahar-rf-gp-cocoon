@@ -17,7 +17,9 @@
 #include "video_core/frame_liveness.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_impl.h"
+#include "video_core/pica/texture_usage_policy.h"
 #include "video_core/pica_types.h"
+#include "video_core/rasterizer_cache/utils.h"
 
 namespace VideoCore {
 
@@ -68,15 +70,38 @@ FrameLiveness::~FrameLiveness() = default;
 void FrameLiveness::UpdateActive() {
     // Only with one eye on display is there an image nobody sees for certain. The setting is
     // the one that used to leave out the right eye by the order things are rendered in.
+    // When Run-Ahead is enabled, keep FrameLiveness active to feed RunAheadGpuSkipPolicy even if
+    // right-eye omission is disabled or stereoscopic 3D is active.
     const bool stereo_shown =
         Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Off &&
         Settings::values.render_3d_which_display.GetValue() != Settings::StereoWhichDisplay::None;
-    const bool wanted = allowed && !RFCompat::KeepDraws() &&
-                        Settings::values.disable_right_eye_render.GetValue() && !stereo_shown;
+    const bool prev_run_ahead = run_ahead_active;
+    right_eye_active =
+        allowed && !RFCompat::KeepDraws() && Settings::values.disable_right_eye_render.GetValue() && !stereo_shown;
+    run_ahead_active = Settings::values.run_ahead_frames.GetValue() > 0;
+    const bool wanted = right_eye_active || run_ahead_active;
     if (wanted != active) {
         active = wanted;
         Forget();
+    } else if (prev_run_ahead && !run_ahead_active) {
+        ResetRunAheadSkip();
     }
+}
+
+void FrameLiveness::SetRunAheadSuppressed(bool suppressed) noexcept {
+    if (run_ahead_suppressed != suppressed) {
+        run_ahead_suppressed = suppressed;
+        events++;
+    }
+}
+
+void FrameLiveness::ResetRunAheadSkip() {
+    replay_stale.Clear();
+    replay_stale_before.Clear();
+    just_left_out_replay = false;
+    swapped_top_this_vblank = false;
+    run_ahead_skip_policy.Reset();
+    skip_suppressed_handover.store(false, std::memory_order_release);
 }
 
 void FrameLiveness::Forget() {
@@ -95,6 +120,7 @@ void FrameLiveness::Forget() {
     written.Clear();
     written_coarse.fill(0);
     stale.Clear();
+    ResetRunAheadSkip();
     shown_places.clear();
     unseen_places.clear();
     column_use_tracker.Clear();
@@ -225,10 +251,14 @@ bool FrameLiveness::WantsTextureRows(const Pica::RegsInternal& regs) const {
     if (!active || regs.pipeline.num_vertices > 6) {
         return false;
     }
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
+    if (sampled_units == 0) {
+        return false;
+    }
     const auto textures = regs.texturing.GetTextures();
     for (std::size_t unit = 0; unit < textures.size(); unit++) {
         const auto& texture = textures[unit];
-        if (!texture.enabled || texture.config.lod.max_level != 0 ||
+        if (((sampled_units >> unit) & 1u) == 0 || texture.config.lod.max_level != 0 ||
             (unit == 0 && texture.config.type.Value() != TexturingRegs::TextureConfig::Texture2D)) {
             continue;
         }
@@ -280,10 +310,8 @@ bool FrameLiveness::SamplesWritten(const Pica::RegsInternal& regs) const {
         if (type == TexturingRegs::TextureConfig::Disabled) {
             return false;
         }
-        u32 size = config.width * config.height * TextureBitsPerPixel(format) / 8;
-        if (config.lod.max_level != 0) {
-            size += size / 3 + 1;
-        }
+        const u32 size = TextureByteSize(config.width, config.height, TextureBitsPerPixel(format),
+                                         config.lod.max_level);
         if (type == TexturingRegs::TextureConfig::TextureCube ||
             type == TexturingRegs::TextureConfig::ShadowCube) {
             for (u32 face = 0; face < 6; face++) {
@@ -298,18 +326,23 @@ bool FrameLiveness::SamplesWritten(const Pica::RegsInternal& regs) const {
         const PAddr address = config.GetPhysicalAddress();
         return WrittenIntersects(MemoryRange{address, address + size});
     };
-    return samples(texturing.main_config.texture0_enable != 0, texturing.texture0,
-                   texturing.texture0_format, true) ||
-           samples(texturing.main_config.texture1_enable != 0, texturing.texture1,
-                   texturing.texture1_format, false) ||
-           samples(texturing.main_config.texture2_enable != 0, texturing.texture2,
-                   texturing.texture2_format, false);
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
+    if (sampled_units == 0) {
+        return false;
+    }
+    return samples((sampled_units & (1u << 0)) != 0, texturing.texture0, texturing.texture0_format,
+                   true) ||
+           samples((sampled_units & (1u << 1)) != 0, texturing.texture1, texturing.texture1_format,
+                   false) ||
+           samples((sampled_units & (1u << 2)) != 0, texturing.texture2, texturing.texture2_format,
+                   false);
 }
 
 FrameLiveness::DrawSignature FrameLiveness::SignatureOf(const Pica::RegsInternal& regs,
                                                         bool replaces_target, bool may_leave_out,
                                                         bool overwrites_colour,
-                                                        bool overwrites_depth, bool by_rows) {
+                                                        bool overwrites_depth,
+                                                        bool overwrites_stencil, bool by_rows) {
     // Everything ShouldAllowDraw reads that is not a texture. What is read there and missing
     // here would make two different draws one: the comparison that is made now and then (see
     // there) is what would show it.
@@ -335,22 +368,30 @@ FrameLiveness::DrawSignature FrameLiveness::SignatureOf(const Pica::RegsInternal
                       (merger.alpha_enable ? 128u : 0u) | (merger.depth_write_enable ? 256u : 0u) |
                       (merger.depth_test_enable ? 512u : 0u) | (replaces_target ? 1024u : 0u) |
                       (may_leave_out ? 2048u : 0u) | (overwrites_colour ? 4096u : 0u) |
-                      (overwrites_depth ? 8192u : 0u) | (by_rows ? 16384u : 0u);
+                      (overwrites_depth ? 8192u : 0u) | (by_rows ? 16384u : 0u) |
+                      (overwrites_stencil ? 32768u : 0u);
     return signature;
 }
 
 void FrameLiveness::OnDone() {
-    if (!active || !just_left_out || too_many_steps || current.empty()) {
+    if (!active || (!just_left_out && !just_left_out_replay) || too_many_steps || current.empty()) {
         return;
     }
-    just_left_out = false;
-    stale = stale_before;
+    if (just_left_out) {
+        just_left_out = false;
+        stale = stale_before;
+    }
+    if (just_left_out_replay) {
+        just_left_out_replay = false;
+        replay_stale = replay_stale_before;
+    }
     last_carried_out = true;
     CarryOut(current.back());
 }
 
 Vote FrameLiveness::OnDraw(DrawFacts& facts) {
     just_left_out = false;
+    just_left_out_replay = false;
     if (!active) {
         return Vote::Carry;
     }
@@ -368,7 +409,7 @@ Vote FrameLiveness::OnDraw(DrawFacts& facts) {
     // two eyes of a game, and a backdrop resets the depth before each: asked there only.
     // (Kirby: Planet Robobot draws its flat layers as meshes of a few hundred vertices with
     // the depth test off, twice a frame, for one eye.)
-    const bool may_ask = !facts.CoverTestIsCostly() || shared_depth;
+    const bool may_ask = !facts.CoverTestIsCostly() || shared_depth || facts.MayOverwriteColour();
     const auto covers = [&] { return may_ask && facts.CoversViewport(); };
     const bool replaces_target = MayReplaceTarget(regs) && covers();
     DrawTextureRows texture_rows;
@@ -378,14 +419,16 @@ Vote FrameLiveness::OnDraw(DrawFacts& facts) {
     const bool overwrites_colour =
         facts.MayOverwriteColour() &&
         (facts.ViewportSpansTarget() || ViewportSpansColumnsInUse(regs)) && covers();
-    // Depth and stencil are one buffer. A draw that renews the depth of every pixel but
-    // leaves the stencil renews the buffer as far as anything goes that work left out could
-    // have changed, as long as the game draws nothing with the stencil test on: only such
-    // draws write stencil. (Star Fox 64 3D resets the depth its two eyes share with a
-    // backdrop before each eye, in a buffer whose stencil bits it never uses.)
-    const bool renews_depth =
-        facts.MayOverwriteDepth() || (facts.MayOverwriteDepthValues() && !StencilInUse());
-    const bool overwrites_depth = renews_depth && facts.ViewportSpansTarget() && covers();
+    // Depth and stencil are tracked as separate layouts (MemoryLayout::Depth and
+    // MemoryLayout::Stencil) over the shared depth/stencil buffer. A draw that overwrites depth
+    // values without touching stencil replaces only the Depth channel while preserving any live
+    // Stencil (or raw Bytes/Texture) dependencies; a draw that overwrites both (or targets a
+    // format without stencil) replaces the entire depth/stencil buffer.
+    const bool depth_spans =
+        facts.ViewportSpansTarget() || DepthViewportSpansColumnsInUse(regs);
+    const bool overwrites_depth =
+        (facts.MayOverwriteDepth() || facts.MayOverwriteDepthValues()) && depth_spans && covers();
+    const bool overwrites_stencil = facts.MayOverwriteDepth() && depth_spans && covers();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     // For the log of builds that say more: why a draw that gives every pixel it covers a new
     // depth is not taken to renew a depth buffer two targets share
@@ -401,15 +444,14 @@ Vote FrameLiveness::OnDraw(DrawFacts& facts) {
         LOG_INFO(HW_GPU,
                  "Unseen work: a draw of {} vertices that writes depth with the test at always "
                  "is not taken to renew the depth buffer at {:08X}: writes all of depth and "
-                 "stencil {}, stencil in use {}, viewport spans the target {}, covers its "
-                 "viewport {}",
+                 "stencil {}, viewport spans the target {}, covers its viewport {}",
                  static_cast<u32>(regs.pipeline.num_vertices),
                  regs.framebuffer.framebuffer.GetDepthBufferPhysicalAddress(),
-                 facts.MayOverwriteDepth(), StencilInUse(), facts.ViewportSpansTarget(), covers());
+                 facts.MayOverwriteDepth(), facts.ViewportSpansTarget(), covers());
     }
 #endif
     return ShouldAllowDraw(regs, replaces_target, true, rows_known ? &texture_rows : nullptr,
-                           overwrites_colour, overwrites_depth)
+                           overwrites_colour, overwrites_depth, overwrites_stencil)
                ? Vote::Carry
                : Vote::Unseen;
 }
@@ -426,11 +468,16 @@ void FrameLiveness::NoteColumns(const Pica::RegsInternal& regs) {
     const u32 width = framebuffer.GetWidth();
     const u32 columns =
         right > 0.f ? std::min(static_cast<u32>(std::min(std::ceil(right), 65535.f)), width) : 0;
+    const auto& merger = regs.framebuffer.output_merger;
+    const bool uses_depth =
+        !regs.framebuffer.IsShadowRendering() &&
+        (merger.depth_test_enable ||
+         (framebuffer.allow_depth_stencil_write != 0 &&
+          (merger.depth_write_enable ||
+           (regs.framebuffer.HasStencil() && merger.stencil_test.enable))));
     const ColumnUseTracker::DrawKey draw{
         .colour = framebuffer.allow_color_write != 0 ? colour : 0,
-        .depth = framebuffer.allow_depth_stencil_write != 0
-                     ? framebuffer.GetDepthBufferPhysicalAddress()
-                     : 0,
+        .depth = uses_depth ? framebuffer.GetDepthBufferPhysicalAddress() : 0,
         .size = (width << 16) | framebuffer.GetHeight(),
         .formats = (static_cast<u32>(framebuffer.color_format.Value()) << 8) |
                    static_cast<u32>(framebuffer.depth_format.Value()),
@@ -438,11 +485,12 @@ void FrameLiveness::NoteColumns(const Pica::RegsInternal& regs) {
         .frame = frame,
     };
     const u32 pixels = width * framebuffer.GetHeight();
-    const MemoryRange depth_buffer =
-        draw.depth != 0
-            ? MemoryRange{draw.depth, draw.depth + pixels * Pica::FramebufferRegs::BytesPerDepthPixel(
-                                                                framebuffer.depth_format)}
-            : MemoryRange{};
+    MemoryRange depth_buffer{};
+    if (draw.depth != 0) {
+        const u32 bytes = Pica::FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format);
+        depth_buffer = MemoryRange{draw.depth, draw.depth + pixels * bytes,
+                                   MemoryLayout::Make(MemoryLayout::Depth, width, bytes * 8)};
+    }
     MemoryRange colour_buffer{};
     if (draw.colour != 0) {
         const u32 bytes = Pica::FramebufferRegs::BytesPerColorPixel(framebuffer.color_format);
@@ -468,6 +516,18 @@ bool FrameLiveness::ViewportSpansColumnsInUse(const Pica::RegsInternal& regs) co
         colour, layout, rasterizer.viewport_corner.x, viewport_right, frame);
 }
 
+bool FrameLiveness::DepthViewportSpansColumnsInUse(const Pica::RegsInternal& regs) const {
+    const auto& framebuffer = regs.framebuffer.framebuffer;
+    const auto& rasterizer = regs.rasterizer;
+    const PAddr depth = framebuffer.GetDepthBufferPhysicalAddress();
+    const u32 bytes = Pica::FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format);
+    const u32 layout = MemoryLayout::Make(MemoryLayout::Depth, framebuffer.GetWidth(), bytes * 8);
+    const f32 viewport_right = static_cast<f32>(rasterizer.viewport_corner.x) +
+                               Pica::f24::FromRaw(rasterizer.viewport_size_x).ToFloat32() * 2.f;
+    return column_use_tracker.ViewportSpansColumnsInUse(
+        depth, layout, rasterizer.viewport_corner.x, viewport_right, frame);
+}
+
 bool FrameLiveness::NoteDepthUse(const Pica::RegsInternal& regs) {
     const auto& framebuffer = regs.framebuffer.framebuffer;
     return depth_use_tracker.NotePairing(framebuffer.GetDepthBufferPhysicalAddress(),
@@ -488,7 +548,8 @@ void FrameLiveness::OnFrameEnd([[maybe_unused]] const FrameFacts& facts) {
 
 bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replaces_target,
                                     bool may_leave_out, const DrawTextureRows* texture_rows,
-                                    bool overwrites_colour, bool overwrites_depth) {
+                                    bool overwrites_colour, bool overwrites_depth,
+                                    bool overwrites_stencil) {
     if (!active) {
         return true;
     }
@@ -503,12 +564,14 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     constexpr bool by_rows = true;
 
     // The draw before once more, as far as anything here goes (see DrawMemo): the same answer
-    const DrawSignature signature = SignatureOf(regs, replaces_target, may_leave_out,
-                                                overwrites_colour, overwrites_depth, by_rows);
+    const DrawSignature signature =
+        SignatureOf(regs, replaces_target, may_leave_out, overwrites_colour, overwrites_depth,
+                    overwrites_stencil, by_rows);
     const bool plain = !SamplesWritten(regs);
     draws_asked++;
     bool compare = false;
     if (plain && draw_memo.valid && draw_memo.events == events &&
+        draw_memo.run_ahead_suppressed == run_ahead_suppressed &&
         draw_memo.signature == signature) {
         // One in 64 of them goes the long way all the same and is compared with the memo
         compare = (++memo_checks & 63) == 0;
@@ -516,7 +579,11 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
             draws_repeated++;
             seen[static_cast<std::size_t>(Kind::Draw)]++;
             if (!draw_memo.carried_out) {
-                left_out[static_cast<std::size_t>(Kind::Draw)]++;
+                if (draw_memo.skipped_for_replay) {
+                    run_ahead_skip_policy.NoteSkipped(Kind::Draw);
+                } else {
+                    left_out[static_cast<std::size_t>(Kind::Draw)]++;
+                }
             } else if (draw_memo.kept_for_later) {
                 kept_for_later[static_cast<std::size_t>(Kind::Draw)]++;
             }
@@ -604,6 +671,7 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     }
     overwrites_colour = overwrites_colour && rows_exact && !shadow;
     overwrites_depth = overwrites_depth && rows_exact && !shadow;
+    overwrites_stencil = overwrites_stencil && rows_exact && !shadow;
 
     const PAddr colour = framebuffer.GetColorBufferPhysicalAddress();
     const bool writes_colour = colour != 0 && framebuffer.allow_color_write != 0 &&
@@ -625,22 +693,44 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
 
     const PAddr depth = framebuffer.GetDepthBufferPhysicalAddress();
     const bool writes_depth =
-        (merger.depth_write_enable && framebuffer.allow_depth_stencil_write != 0) || stencil;
+        merger.depth_write_enable && framebuffer.allow_depth_stencil_write != 0;
     const bool uses_depth = depth != 0 && !shadow && (merger.depth_test_enable || writes_depth);
+    const bool uses_stencil = depth != 0 && !shadow && stencil;
+    const bool writes_stencil = uses_stencil && framebuffer.allow_depth_stencil_write != 0;
+    const u32 depth_bytes_per_pixel =
+        (uses_depth || uses_stencil) ? FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format)
+                                     : 0;
     MemoryRange depth_range;
     if (uses_depth) {
-        const u32 bytes_per_pixel = FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format);
         step.buffer_start[1] = depth;
-        step.row_bytes[1] = width * bytes_per_pixel;
-        step.buffer_layout[1] = MemoryLayout::Make(MemoryLayout::Depth, width, bytes_per_pixel * 8);
+        step.row_bytes[1] = width * depth_bytes_per_pixel;
+        step.buffer_layout[1] =
+            MemoryLayout::Make(MemoryLayout::Depth, width, depth_bytes_per_pixel * 8);
         depth_range = LivenessGraphSolver::RowsOf(step, 1, step.first_row, step.last_row);
         if (writes_depth) {
             step.writes[1] = depth_range;
             NoteWritten(MemoryRange{depth_range.start, depth_range.end});
             // A clear done by drawing: games whose two eyes share a depth buffer clear it
-            // this way before each (Star Fox 64 3D), and what the other eye left in it is
-            // then no part of this one
+            // this way before each (Star Fox 64 3D, Nintendogs + Cats), and what the other eye
+            // left in its depth channel is then no part of this one. When the format has no
+            // stencil bits, overwriting depth overwrites the entire depth buffer.
             step.replaces_depth = overwrites_depth;
+            if (!regs.framebuffer.HasStencil()) {
+                step.replaces_stencil = overwrites_depth;
+            }
+        }
+    }
+    MemoryRange stencil_range;
+    if (uses_stencil) {
+        step.buffer_start[2] = depth;
+        step.row_bytes[2] = width * depth_bytes_per_pixel;
+        step.buffer_layout[2] =
+            MemoryLayout::Make(MemoryLayout::Stencil, width, depth_bytes_per_pixel * 8);
+        stencil_range = LivenessGraphSolver::RowsOf(step, 2, step.first_row, step.last_row);
+        if (writes_stencil) {
+            step.writes[2] = stencil_range;
+            NoteWritten(MemoryRange{stencil_range.start, stencil_range.end});
+            step.replaces_stencil = overwrites_stencil;
         }
     }
 
@@ -650,19 +740,23 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     if (writes_colour && !step.replaces) {
         AddRead(step, colour_range, Link{.how = Link::How::Rows, .buffer = 0});
     }
-    if (!step.replaces_depth) {
+    if (uses_depth && !step.replaces_depth) {
         AddRead(step, depth_range, Link{.how = Link::How::Rows, .buffer = 1});
     }
-    if (step.writes[0].Empty() && step.writes[1].Empty()) {
+    if (uses_stencil && !step.replaces_stencil) {
+        AddRead(step, stencil_range, Link{.how = Link::How::Rows, .buffer = 2});
+    }
+    if (step.writes[0].Empty() && step.writes[1].Empty() && step.writes[2].Empty()) {
         // Nothing to go by rows with
         step.first_row = 0;
         step.last_row = 0;
     }
 
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const auto textures = regs.texturing.GetTextures();
     for (std::size_t unit = 0; unit < textures.size(); unit++) {
         const auto& texture = textures[unit];
-        if (!texture.enabled) {
+        if (((sampled_units >> unit) & 1u) == 0) {
             continue;
         }
         const auto type =
@@ -673,11 +767,8 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
         const u32 bits_per_pixel = TextureBitsPerPixel(texture.format);
         const u32 layout =
             MemoryLayout::Make(MemoryLayout::Texture, texture.config.width, bits_per_pixel);
-        u32 size = texture.config.width * texture.config.height * bits_per_pixel / 8;
-        if (texture.config.lod.max_level != 0) {
-            // The smaller levels follow the first in memory
-            size += size / 3 + 1;
-        }
+        const u32 size = TextureByteSize(texture.config.width, texture.config.height,
+                                         bits_per_pixel, texture.config.lod.max_level);
         if (type == TexturingRegs::TextureConfig::TextureCube ||
             type == TexturingRegs::TextureConfig::ShadowCube) {
             for (u32 face = 0; face < 6; face++) {
@@ -752,15 +843,13 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     u64 key = Mix(static_cast<u64>(Kind::Draw), anchor);
     key = Mix(key, (static_cast<u64>(colour_range.start) << 32) | colour_range.end);
     key = Mix(key, colour_range.layout);
-    key = Mix(key, (static_cast<u64>(depth_range.start) << 1) | (writes_depth ? 1 : 0));
+    key = Mix(key, (static_cast<u64>(uses_depth ? depth_range.start : stencil_range.start) << 2) |
+                       (writes_depth ? 1 : 0) | (writes_stencil ? 2 : 0));
     // (With the stencil test on it is another kind of work: it writes what a draw without
     // it does not, and what was learned of the one says nothing of the other)
     key = Mix(key, (step.replaces ? 1 : 0) | (may_leave_out ? 0 : 2) |
-                       (step.replaces_depth ? 4 : 0) | (stencil ? 8 : 0));
-    if (stencil) {
-        stencil_seen = true;
-        stencil_last_frame = frame;
-    }
+                       (step.replaces_depth ? 4 : 0) | (stencil ? 8 : 0) |
+                       (step.replaces_stencil ? 16 : 0));
     for (const MemoryRange& read : step.reads) {
         key = Mix(key, read.start);
     }
@@ -788,16 +877,20 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     draw_memo.key = key;
     draw_memo.carried_out = carried_out;
     draw_memo.kept_for_later = kept_for_later[static_cast<std::size_t>(Kind::Draw)] != kept_before;
+    draw_memo.run_ahead_suppressed = run_ahead_suppressed;
+    draw_memo.skipped_for_replay = just_left_out_replay;
     return carried_out;
 }
 
 bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& config) {
     just_left_out = false;
+    just_left_out_replay = false;
     if (!active) {
         return true;
     }
     const PAddr input = config.GetPhysicalInputAddress();
-    const PAddr output = config.GetPhysicalOutputAddress();
+    const auto layout = config.GetTransferOutput();
+    const PAddr output = layout.addr;
 
     Step step;
     MemoryRange source;
@@ -805,7 +898,7 @@ bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& confi
     Link rows_link;
     if (config.is_texture_copy) {
         // Lines of bytes with gaps between them, on either side
-        const u32 size = Common::AlignDown(config.texture_copy.size, 16);
+        const u32 size = layout.size;
         const auto span = [size](u32 line, u32 gap) -> u32 {
             if (gap == 0 || line == 0) {
                 return size;
@@ -825,14 +918,8 @@ bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& confi
             step.lines = {output, line, config.texture_copy.output_gap * 16};
         }
     } else {
-        u32 width = config.output_width;
-        u32 height = config.output_height;
-        if (config.scaling != Pica::DisplayTransferConfig::NoScale) {
-            width /= 2;
-        }
-        if (config.scaling == Pica::DisplayTransferConfig::ScaleXY) {
-            height /= 2;
-        }
+        const u32 width = layout.width;
+        const u32 height = layout.height;
         // A transfer reads rows of pixels, which is an image only as what was drawn with
         // rows of that length. It reads as many rows as it puts out (as many as its output
         // has before it is halved), not as many as the game says the source has: a game
@@ -850,9 +937,10 @@ bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& confi
         source = {
             input, input + pixels_read * bytes_per_pixel,
             MemoryLayout::Make(MemoryLayout::Colour, config.input_width, bytes_per_pixel * 8)};
-        destination = {output, output + width * height * Pica::BytesPerPixel(config.output_format)};
+        destination = {output, output + layout.extent};
         step.kind = Kind::Transfer;
-        step.replaces = true;
+        step.replaces = !layout.partial_tiles;
+        step.always_carried_out = layout.partial_tiles;
         // A row of what it puts out is made from a row of what it reads (from two, where it
         // halves the rows), so what is needed of it is followed by rows, as with a draw. A
         // game that keeps both eyes in one buffer sends both to the screen's memory with one
@@ -860,7 +948,8 @@ bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& confi
         // taken as shown whole, it made all of both eyes needed.
         const u32 out_row_bytes = width * Pica::BytesPerPixel(config.output_format);
         const u32 in_row_bytes = config.input_width * bytes_per_pixel;
-        if (height != 0 && out_row_bytes != 0 && in_row_bytes != 0 && FollowsRowsOfTransfers()) {
+        if (!layout.partial_tiles && height != 0 && out_row_bytes != 0 && in_row_bytes != 0 &&
+            FollowsRowsOfTransfers()) {
             step.last_row = height;
             step.buffer_start[0] = output;
             step.row_bytes[0] = out_row_bytes;
@@ -880,7 +969,8 @@ bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& confi
     }
     step.writes[0] = destination;
     NoteWritten(destination);
-    NoteWholeWrite(destination);
+    if (!layout.partial_tiles)
+        NoteWholeWrite(destination);
     AddRead(step, source, rows_link);
     if (step.reads.empty()) {
         // (Nothing the GPU wrote is read: nothing to go by rows with)
@@ -894,7 +984,7 @@ bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& confi
 
     // A copy with gaps leaves alone what is between the lines of an image, which is no part
     // of the image
-    step.renews = true;
+    step.renews = !layout.partial_tiles;
     const bool carried_out = Submit(step);
     if (step.shown) {
         // An image, or a part of one, is where it gets displayed from: what follows is counted
@@ -906,6 +996,7 @@ bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& confi
 
 bool FrameLiveness::ShouldAllowFill(const Pica::MemoryFillConfig& config) {
     just_left_out = false;
+    just_left_out_replay = false;
     if (!active) {
         return true;
     }
@@ -933,17 +1024,23 @@ bool FrameLiveness::Submit(Step& step) {
     step.shown = step.shown || IsShown(step.writes[0]);
     step.is_image = step.shown || IsImage(step.kind, step.writes[0]);
 
-    bool leave_out = false;
-    if (!step.shown && !step.always_carried_out) {
+    bool leave_out_right_eye = false;
+    bool leave_out_replay = false;
+    if (right_eye_active && !step.shown && !step.always_carried_out) {
         bool kept = false;
-        leave_out = trust_policy.ShouldLeaveOut(step.key, kept);
+        leave_out_right_eye = trust_policy.ShouldLeaveOut(step.key, kept);
         if (kept) {
             kept_for_later[kind]++;
         }
     }
+    if (!leave_out_right_eye && run_ahead_suppressed &&
+        run_ahead_skip_policy.ShouldSkipOnSuppressedFrame(step.key, step.always_carried_out)) {
+        leave_out_replay = true;
+    }
+    const bool leave_out = leave_out_right_eye || leave_out_replay;
 
     seen[kind]++;
-    if (leave_out) {
+    if (leave_out_right_eye) {
         left_out[kind]++;
         stale_before = stale;
         just_left_out = true;
@@ -959,6 +1056,15 @@ bool FrameLiveness::Submit(Step& step) {
                                                  static_cast<u32>(current.size()), {}});
         }
 #endif
+    } else if (leave_out_replay) {
+        run_ahead_skip_policy.NoteSkipped(step.kind);
+        skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                       std::memory_order_release);
+        replay_stale_before = replay_stale;
+        just_left_out_replay = true;
+        for (const MemoryRange& write : step.writes) {
+            replay_stale.Add(write);
+        }
     } else {
         CarryOut(step);
     }
@@ -980,6 +1086,7 @@ bool FrameLiveness::Submit(Step& step) {
 }
 
 void FrameLiveness::CarryOut(const Step& step) {
+    UpdateReplayStaleOnCarryOut(step);
     if (stale.Empty()) {
         return;
     }
@@ -991,8 +1098,17 @@ void FrameLiveness::CarryOut(const Step& step) {
         if (step.renews) {
             stale.Remove(step.writes[0]);
         }
-        if (step.last_row != 0 && step.replaces_depth) {
-            stale.Remove(step.writes[1]);
+        if (step.last_row != 0) {
+            if (step.replaces_depth && step.replaces_stencil) {
+                stale.Remove(step.writes[1]);
+            } else {
+                if (step.replaces_depth) {
+                    stale.RemoveLayout(step.writes[1]);
+                }
+                if (step.replaces_stencil) {
+                    stale.RemoveLayout(step.writes[2]);
+                }
+            }
         }
     };
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -1022,7 +1138,7 @@ void FrameLiveness::CarryOut(const Step& step) {
             Mispredicted(names[kind], *stale_for_rows);
         } else {
             renew();
-            for (u32 buffer = 0; buffer < 2; buffer++) {
+            for (u32 buffer = 0; buffer < step.writes.size(); buffer++) {
                 if (!step.writes[buffer].Empty()) {
                     stale.Add(LivenessGraphSolver::RowsOf(step, buffer, first_stale, last_stale));
                 }
@@ -1062,6 +1178,9 @@ void FrameLiveness::NoteGuestRead(PAddr start, u32 size) {
 void FrameLiveness::GuestRead(const MemoryRange& range) {
     if (!stale.Empty() && stale.Intersects(range)) {
         Mispredicted("the game", range);
+    }
+    if (!replay_stale.Empty() && replay_stale.Intersects(range)) {
+        NoteReplayMispredicted("the game", range);
     }
     if (!WrittenIntersects(range)) {
         return;
@@ -1121,6 +1240,9 @@ void FrameLiveness::NoteDisplay() {
         if (!stale.Empty() && stale.Intersects(place)) {
             Mispredicted("the display", place);
         }
+        if (!replay_stale.Empty() && replay_stale.Intersects(place)) {
+            NoteReplayMispredicted("the display", place);
+        }
         // Games swap between a few framebuffers: what goes into any of them is for display
         NotePlace(shown_places, place);
         if (screen == 0) {
@@ -1135,6 +1257,55 @@ void FrameLiveness::NoteDisplay() {
             }
         }
     }
+    if (run_ahead_active) {
+        run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
+        skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                       std::memory_order_release);
+    }
+    swapped_top_this_vblank = false;
+}
+
+void FrameLiveness::NoteSuppressedVBlank() {
+    if (!active) {
+        return;
+    }
+    events++;
+    const auto& screens = gpu.impl->pica.regs.framebuffer_config;
+    const bool right_eye =
+        Settings::values.mono_render_option.GetValue() == Settings::MonoRenderOption::RightEye;
+    for (u32 screen = 0; screen < 2; screen++) {
+        const auto& framebuffer = screens[screen];
+        const bool right = screen == 0 && right_eye && framebuffer.address_right1 != 0 &&
+                           framebuffer.address_right2 != 0;
+        const PAddr address =
+            framebuffer.active_fb == 0
+                ? (right ? framebuffer.address_right1 : framebuffer.address_left1)
+                : (right ? framebuffer.address_right2 : framebuffer.address_left2);
+        if (address == 0) {
+            continue;
+        }
+        const MemoryRange place{address, address + framebuffer.stride * framebuffer.height};
+        if (place.Empty()) {
+            continue;
+        }
+        NotePlace(shown_places, place);
+        if (screen == 0) {
+            const PAddr other =
+                framebuffer.active_fb == 0
+                    ? (right ? framebuffer.address_left1 : framebuffer.address_right1)
+                    : (right ? framebuffer.address_left2 : framebuffer.address_right2);
+            if (other != 0 && other != address) {
+                NotePlace(unseen_places,
+                          MemoryRange{other, other + framebuffer.stride * framebuffer.height});
+            }
+        }
+    }
+    if (run_ahead_active) {
+        run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
+        skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                       std::memory_order_release);
+    }
+    swapped_top_this_vblank = false;
 }
 
 void FrameLiveness::NotePlace(Places& places, const MemoryRange& place) const {
@@ -1232,13 +1403,110 @@ void FrameLiveness::Mispredicted(const char* reader, const MemoryRange& range) {
     events++;
 }
 
+void FrameLiveness::NoteReplayMispredicted(const char* reader, const MemoryRange& range) {
+    const u32 distrust_frames = run_ahead_skip_policy.NoteMispredicted();
+    skip_suppressed_handover.store(false, std::memory_order_release);
+    LOG_WARNING(HW_GPU,
+                "[RUNAHEAD-GPU] Replay-skipped work was needed: {} reads {:08X}-{:08X}. "
+                "Rendering suppressed frames in full for {} frames",
+                reader, range.start, range.end, distrust_frames);
+    replay_stale.Clear();
+    events++;
+}
+
+void FrameLiveness::UpdateReplayStaleOnCarryOut(const Step& step) {
+    if (replay_stale.Empty()) {
+        return;
+    }
+    static constexpr std::array<const char*, static_cast<std::size_t>(Kind::Count)> names{
+        "a draw for display", "a texture copy for display", "a display transfer to a screen",
+        "a memory fill", "the game"};
+    const auto kind = static_cast<std::size_t>(step.kind);
+    const auto renew = [this, &step] {
+        if (step.renews) {
+            replay_stale.Remove(step.writes[0]);
+        }
+        if (step.last_row != 0) {
+            if (step.replaces_depth && step.replaces_stencil) {
+                replay_stale.Remove(step.writes[1]);
+            } else {
+                if (step.replaces_depth) {
+                    replay_stale.RemoveLayout(step.writes[1]);
+                }
+                if (step.replaces_stencil) {
+                    replay_stale.RemoveLayout(step.writes[2]);
+                }
+            }
+        }
+    };
+    if (step.last_row != 0) {
+        u32 first_stale = 0;
+        u32 last_stale = 0;
+        const MemoryRange* stale_for_rows = nullptr;
+        if (!LivenessGraphSolver::StaleRows(step, replay_stale, first_stale, last_stale,
+                                            stale_for_rows)) {
+            renew();
+        } else if (step.shown && !run_ahead_suppressed &&
+                   (step.kind != Kind::Transfer ||
+                    IsShown(LivenessGraphSolver::RowsOf(step, 0, first_stale, last_stale)))) {
+            NoteReplayMispredicted(names[kind], *stale_for_rows);
+        } else {
+            renew();
+            for (u32 buffer = 0; buffer < step.writes.size(); buffer++) {
+                if (!step.writes[buffer].Empty()) {
+                    replay_stale.Add(
+                        LivenessGraphSolver::RowsOf(step, buffer, first_stale, last_stale));
+                }
+            }
+        }
+        return;
+    }
+    const auto stale_read = std::ranges::find_if(
+        step.reads, [this](const MemoryRange& read) { return replay_stale.Intersects(read); });
+    if (stale_read == step.reads.end()) {
+        renew();
+    } else if (step.shown && !run_ahead_suppressed) {
+        NoteReplayMispredicted(names[kind], *stale_read);
+    } else {
+        for (const MemoryRange& write : step.writes) {
+            replay_stale.Add(write);
+        }
+    }
+}
+
 void FrameLiveness::LookAtLastFrames(u64 current_hash) {
     if (too_many_steps || previous_too_many_steps) {
         trust_policy.ResetStreaks();
+        run_ahead_skip_policy.ResetStreaks();
         return;
     }
     const std::size_t total = previous.size() + current.size();
     if (total == 0) {
+        return;
+    }
+    if (run_ahead_active && !previous.empty() && !current.empty()) {
+        const auto& screens = gpu.impl->pica.regs.framebuffer_config;
+        const bool right_eye =
+            Settings::values.mono_render_option.GetValue() == Settings::MonoRenderOption::RightEye;
+        boost::container::static_vector<MemoryRange, 2> active_displayed;
+        for (u32 screen = 0; screen < 2; screen++) {
+            const auto& framebuffer = screens[screen];
+            const bool right = screen == 0 && right_eye && framebuffer.address_right1 != 0 &&
+                               framebuffer.address_right2 != 0;
+            const PAddr address =
+                framebuffer.active_fb == 0
+                    ? (right ? framebuffer.address_right1 : framebuffer.address_left1)
+                    : (right ? framebuffer.address_right2 : framebuffer.address_left2);
+            if (address != 0) {
+                const MemoryRange place{address, address + framebuffer.stride * framebuffer.height};
+                if (!place.Empty()) {
+                    active_displayed.push_back(place);
+                }
+            }
+        }
+        run_ahead_skip_policy.AnalyzeFrame(frame, previous, current, active_displayed);
+    }
+    if (!right_eye_active) {
         return;
     }
     if ((Common::TraceMarkers::Experiments6() & Common::TraceMarkers::ExplainUnseenWork) == 0) {
@@ -1265,6 +1533,7 @@ void FrameLiveness::EndFrame() {
     if (!active) {
         return;
     }
+    swapped_top_this_vblank = true;
     frame++;
     events++;
     const u64 current_hash = LivenessGraphSolver::HashSteps(current);
@@ -1333,8 +1602,30 @@ void FrameLiveness::EndFrame() {
 #endif
 
     trust_policy.TickFrame();
+    if (run_ahead_active) {
+        run_ahead_skip_policy.TickFrame();
+        skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                       std::memory_order_release);
+        if (frame % 300 == 0) {
+            const auto rstats = run_ahead_skip_policy.GetStats();
+            if (rstats.skipped_draws + rstats.skipped_fills + rstats.skipped_transfers +
+                    rstats.mispredictions >
+                0) {
+                LOG_INFO(HW_GPU,
+                         "[RUNAHEAD-GPU] replay skipped: {} draws, {} fills, {} transfers | "
+                         "mispred={} full_rate={} distrust={} known={}",
+                         rstats.skipped_draws, rstats.skipped_fills, rstats.skipped_transfers,
+                         rstats.mispredictions, run_ahead_skip_policy.IsFullRate(),
+                         run_ahead_skip_policy.Distrust(), run_ahead_skip_policy.KnownCount());
+                run_ahead_skip_policy.ResetStats();
+            }
+        }
+    }
     if (frame % 256 == 0) {
         trust_policy.EvictStale(frame);
+        if (run_ahead_active) {
+            run_ahead_skip_policy.EvictStale(frame);
+        }
         for (Places* places : {&shown_places, &unseen_places}) {
             places->erase(std::remove_if(places->begin(), places->end(),
                                          [this](const ShownPlace& place) {

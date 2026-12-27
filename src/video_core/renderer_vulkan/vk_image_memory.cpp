@@ -4,9 +4,6 @@
 
 #include <algorithm>
 #include <chrono>
-#ifdef __ANDROID__
-#include <unistd.h>
-#endif
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_image_memory.h"
@@ -18,13 +15,6 @@ namespace Vulkan {
 
 namespace {
 
-/// Three targets of the largest kind in use fit in one (2800x1680 with four bytes a pixel is
-/// 18 MiB), and the kernel takes about a frame and a half for it where it is slow
-constexpr VkDeviceSize BLOCK_SIZE = ImagePoolPolicy::BlockBytes;
-/// A block is asked for ahead when less than this is free in all of them together: the size of
-/// the largest image that is made here
-constexpr VkDeviceSize HEADROOM = BLOCK_SIZE / 2;
-
 double MsSince(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
         .count();
@@ -35,9 +25,9 @@ double MsSince(std::chrono::steady_clock::time_point start) {
 #ifdef GP_PERFLAB
 void ImageMemory::SampleBlocks(VkDeviceSize& used, VkDeviceSize& reserved) {
     std::scoped_lock lock{mutex};
-    reserved = blocks.size() * BLOCK_SIZE;
+    reserved = blocks.size() * block_size;
     used = reserved - free_bytes;
-    reserved += retired.size() * BLOCK_SIZE;
+    reserved += retired.size() * block_size;
     const auto now = ImagePoolPolicy::Clock::now();
     for (const Block& block : blocks) {
         const auto age = block.used || !low_ram ? 0 :
@@ -48,7 +38,8 @@ void ImageMemory::SampleBlocks(VkDeviceSize& used, VkDeviceSize& reserved) {
 }
 #endif
 
-ImageMemory::ImageMemory(const Instance& instance_) : instance{instance_} {
+ImageMemory::ImageMemory(const Instance& instance_, VkDeviceSize block_size_)
+    : instance{instance_}, block_size{block_size_}, headroom{block_size_ / 2} {
     // The kind of memory the allocator gives an image that is never mapped
     const VmaAllocationCreateInfo alloc_info = {
         .usage = VMA_MEMORY_USAGE_GPU_ONLY,
@@ -59,11 +50,7 @@ ImageMemory::ImageMemory(const Instance& instance_) : instance{instance_} {
         return;
     }
 #ifdef __ANDROID__
-    const long pages = sysconf(_SC_PHYS_PAGES);
-    const long page_size = sysconf(_SC_PAGESIZE);
-    low_ram = pages > 0 && page_size > 0 && ImagePoolPolicy::LowRam(pages, page_size);
-    LOG_INFO(Render_Vulkan, "[Memory2] pages={} page_bytes={} idle_trim={}", pages, page_size,
-             low_ram);
+    low_ram = instance.GetMemoryBudget().tier == VulkanMemoryBudgetPolicy::Tier::Low;
 #endif
     usable = true;
     // The first block, while the game starts
@@ -99,7 +86,7 @@ VkResult ImageMemory::MakeBlock(Block& block, const char* how) {
     const auto start = std::chrono::steady_clock::now();
     const VkMemoryAllocateInfo memory_info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = BLOCK_SIZE,
+        .allocationSize = block_size,
         .memoryTypeIndex = memory_type,
     };
     const VkResult result = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &memory_info,
@@ -110,7 +97,7 @@ VkResult ImageMemory::MakeBlock(Block& block, const char* how) {
         return result;
     }
     const VmaVirtualBlockCreateInfo book_info = {
-        .size = BLOCK_SIZE,
+        .size = block_size,
     };
     const VkResult book_result = vmaCreateVirtualBlock(&book_info, &block.book);
     if (book_result != VK_SUCCESS) {
@@ -118,7 +105,7 @@ VkResult ImageMemory::MakeBlock(Block& block, const char* how) {
         return book_result;
     }
     LOG_INFO(Render_Vulkan, "Image memory: a block of {} MiB from the driver in {:.1f} ms, {}",
-             BLOCK_SIZE >> 20, MsSince(start), how);
+             block_size >> 20, MsSince(start), how);
     return VK_SUCCESS;
 }
 
@@ -134,15 +121,17 @@ void ImageMemory::TrimIdle(std::unique_lock<std::mutex>& lock) {
     using namespace ImagePoolPolicy;
     const auto now = Clock::now();
     if (!CanTrim(blocks.size(), free_bytes, now, last_growth, next_trim,
-                 stop || growing || growth_disabled || !retired.empty())) {
+                 stop || growing || growth_disabled || !retired.empty(), block_size)) {
         return;
     }
     const auto spare = std::find_if(blocks.begin(), blocks.end(), [&](const Block& block) {
-        return !block.used && now - block.empty_since >= Idle && vmaIsVirtualBlockEmpty(block.book);
+        return !block.used && now - block.empty_since >= Thresholds::IDLE &&
+               vmaIsVirtualBlockEmpty(block.book);
     });
     if (spare == blocks.end()) {
         return;
     }
+    const auto min_range = MinFreeRange(block_size);
     VkDeviceSize largest{};
     for (auto it = blocks.begin(); it != blocks.end(); ++it) {
         if (it == spare) {
@@ -151,18 +140,18 @@ void ImageMemory::TrimIdle(std::unique_lock<std::mutex>& lock) {
         VmaDetailedStatistics stats{};
         vmaCalculateVirtualBlockStatistics(it->book, &stats);
         largest = std::max(largest, stats.unusedRangeSizeMax);
-        if (largest >= 16 * MiB) {
+        if (largest >= min_range) {
             break;
         }
     }
-    if (!IdleBlock(spare->used, spare->empty_since, now, largest)) {
+    if (largest < min_range) {
         return;
     }
     const Block released = *spare;
     blocks.erase(spare);
-    free_bytes -= BLOCK_SIZE;
+    free_bytes -= block_size;
     compact = true;
-    next_trim = now + Cooldown;
+    next_trim = now + Thresholds::COOLDOWN;
     const auto remaining = blocks.size();
     lock.unlock();
     FreeBlock(released);
@@ -192,7 +181,7 @@ bool ImageMemory::ReuseRetired() {
     if (retired.empty()) {
         reuse.Reset();
     }
-    free_bytes += BLOCK_SIZE;
+    free_bytes += block_size;
     ++reused;
     return true;
 }
@@ -245,7 +234,7 @@ void ImageMemory::Work() {
                     compact = false;
                 }
                 blocks.push_back(block);
-                free_bytes += BLOCK_SIZE;
+                free_bytes += block_size;
             } catch (const std::bad_alloc&) {
                 FreeBlock(block);
                 growth_disabled = true;
@@ -298,7 +287,7 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
     } else {
         calls.vkGetImageMemoryRequirements(device, image, &need);
     }
-    if (own_memory || need.size > BLOCK_SIZE / 2 ||
+    if (own_memory || need.size > block_size / 2 ||
         (need.memoryTypeBits & (1u << memory_type)) == 0) {
         std::scoped_lock lock{mutex};
         if (not_here++ == 0) {
@@ -307,7 +296,7 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
                      "get their memory as before",
                      need.size >> 10,
                      own_memory                   ? "the driver wants memory of its own for it"
-                     : need.size > BLOCK_SIZE / 2 ? "more than half a block"
+                     : need.size > block_size / 2 ? "more than half a block"
                                                   : "another kind of memory");
         }
         return give_up();
@@ -326,7 +315,7 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
         while (true) {
             Block* in = nullptr;
             for (Block& block : blocks) {
-                if (ImageReusePolicy::CannotFit(BLOCK_SIZE - block.used, block.miss_size,
+                if (ImageReusePolicy::CannotFit(block_size - block.used, block.miss_size,
                                                 block.miss_alignment, need.size, need.alignment)) {
                     continue;
                 }
@@ -381,7 +370,8 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
         // Colour/depth targets arrive in bursts. Aim for space for the next pair,
         // bounded by one block. Keep the original headroom for smaller textures.
         if (!growing && !stop && !growth_disabled &&
-            ImageReusePolicy::NeedsBlock(blocks, free_bytes, need.size, need.alignment, compact) &&
+            ImageReusePolicy::NeedsBlock(blocks, free_bytes, need.size, need.alignment, compact,
+                                         block_size) &&
             !ReuseRetired()) {
             growing = true;
             wake.notify_one();
@@ -419,7 +409,7 @@ void ImageMemory::Destroy(VkImage image, ImagePlace& place) {
         }
         // A block left empty goes back to the driver once there is a block's worth free beside
         // it and the headroom: given back sooner, it would be asked for again at the next image
-        if (it->used == 0 && free_bytes >= 2 * BLOCK_SIZE + HEADROOM) {
+        if (it->used == 0 && free_bytes >= 2 * block_size + headroom) {
             try {
                 retired.push_back(*it);
             } catch (const std::bad_alloc&) {
@@ -427,13 +417,13 @@ void ImageMemory::Destroy(VkImage image, ImagePlace& place) {
                 break;
             }
             blocks.erase(it);
-            free_bytes -= BLOCK_SIZE;
+            free_bytes -= block_size;
 #ifdef __ANDROID__
             // A large sum of small holes cannot serve the same aligned request again.
             // Use known failed fits only. Never walk VMA allocations on the render thread.
             if (retired.size() == 1 && !stop && !growing && !growth_disabled &&
                 std::all_of(blocks.begin(), blocks.end(), [&](const Block& other) {
-                    return ImageReusePolicy::CannotFit(BLOCK_SIZE - other.used, other.miss_size,
+                    return ImageReusePolicy::CannotFit(block_size - other.used, other.miss_size,
                                                        other.miss_alignment, place.size,
                                                        place.alignment);
                 })) {

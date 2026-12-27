@@ -11,11 +11,62 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <vector>
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/thread.h"
+#include "core/heuristics/auto_frame_delay_policy.h"
 
 namespace Core {
+
+/// Top-screen GSP submissions sampled at VBlank. Independent of frontend polling
+/// and GPU presentation. A gap crossing a report boundary belongs to its end.
+struct GameFrameWindow {
+    using Clock = std::chrono::high_resolution_clock;
+    static constexpr u32 REPORT_VBLANKS = 300;
+    Clock::time_point start{}, last_swap{};
+    u64 first_count{}, last_count{};
+    u32 periods{}, since_swap{}, longest_periods{}, longest_end{};
+    Clock::duration longest{};
+
+    bool Observe(Clock::time_point now, u64 count) {
+        if (now < start || count < last_count || !initialized) {
+            Reset(now, count);
+            return false;
+        }
+        ++periods;
+        ++since_swap;
+        if (count != last_count) {
+            if (have_swap && now - last_swap > longest) {
+                longest = now - last_swap;
+                longest_periods = since_swap;
+                longest_end = periods;
+            }
+            last_swap = now;
+            last_count = count;
+            have_swap = true;
+            since_swap = 0;
+        }
+        return periods == REPORT_VBLANKS;
+    }
+
+    void Reset(Clock::time_point now, u64 count) {
+        *this = {};
+        initialized = true;
+        start = now;
+        first_count = last_count = count;
+    }
+
+    void Next(Clock::time_point now) {
+        start = now;
+        first_count = last_count;
+        periods = longest_periods = longest_end = 0;
+        longest = {};
+    }
+
+private:
+    bool initialized{}, have_swap{};
+};
 
 /**
  * Class to manage and query performance/timing statistics. All public functions of this class are
@@ -56,6 +107,10 @@ public:
         double system_fps;
         /// Game FPS (GSP frame submissions) in Hz
         double game_fps;
+        /// Run-Ahead suppressed replay frame rate in Hz (counted separately from game_fps)
+        double run_ahead_replay_fps = 0;
+        /// Active Run-Ahead depth in frames (0 = inactive, 1 = 1f, 2 = 2f)
+        u32 run_ahead_depth = 0;
         /// Walltime in seconds, between guest vblank events
         double time_vblank_interval;
         // Walltime in seconds of the vblank interval spent in SVC processing, excluding GPU and IPC
@@ -88,6 +143,7 @@ public:
     void BeginSystemFrame();
     void EndSystemFrame(std::chrono::microseconds system_time);
     void EndGameFrame();
+    void EndRunAheadReplayFrame();
 
     // Only the emulation thread supplies a restart time, at startup or after restoration.
     Results GetAndResetStats(std::optional<std::chrono::microseconds> restart = std::nullopt);
@@ -127,10 +183,11 @@ private:
 
     /// Title ID for the game that is running. 0 if there is no game running yet
     u64 title_id{0};
-    /// Current index for writing to the perf_history array
-    std::size_t current_index{0};
-    /// Only [0, current_index) is read. Avoid clearing an hour of unused samples at startup.
-    std::array<double, 216000> perf_history;
+    /// One hour at 60 Hz. Only the optional CSV export needs individual samples.
+    static constexpr std::size_t HistoryLimit = 216000;
+    std::size_t frame_count{};
+    double frame_sum_ms{};
+    std::vector<double> perf_history;
 
     /// Point when the cumulative counters were reset
     Clock::time_point reset_point = Clock::now();
@@ -143,8 +200,11 @@ private:
     u32 system_frames = 0;
     /// Cumulative number of game frames (GSP frame submissions) since last reset
     u32 game_frames = 0;
+    /// Cumulative number of suppressed Run-Ahead replay frames since last reset
+    u32 run_ahead_replay_frames = 0;
     /// Number of game frames since the emulation started, without resets.
     u64 total_game_frames = 0;
+    GameFrameWindow game_window;
     /// Cumulative number of transmitted artic base traffic
     std::atomic<u32> artic_transmitted = 0;
     // System events that affect performance
@@ -194,6 +254,8 @@ class FrameLimiter {
 public:
     using Clock = std::chrono::high_resolution_clock;
 
+    /// Start a new emulation timeline without changing pacing or frame advance controls.
+    void ResetTiming(std::chrono::microseconds system_time);
     void DoFrameLimiting(std::chrono::microseconds current_system_time_us);
 
     /// The emulated time between the last two calls of DoFrameLimiting, and how long the
@@ -241,6 +303,34 @@ public:
         return pacing_scale.load(std::memory_order_relaxed);
     }
 
+    void SetPacingActive(bool active) {
+        pacing_active.store(active, std::memory_order_relaxed);
+    }
+
+    /**
+     * Reserves a minimum work budget in AutoFrameDelay (e.g. Run-Ahead rollback headroom) so
+     * low-latency pacing wakes early enough to absorb an input-changed rollback without missing
+     * the VBlank deadline. Pass 0 when Run-Ahead is inactive.
+     */
+    void SetRunAheadWorkBudget(std::chrono::microseconds budget) {
+        run_ahead_work_budget_us.store(std::max<s64>(0, budget.count()), std::memory_order_relaxed);
+    }
+
+    /**
+     * Advances the limiter's emulated time origin past a suppressed Run-Ahead priming frame so
+     * the next presented frame measures a single host VBlank period (16.67 ms) instead of 2x.
+     */
+    void SyncEmulatedTime(std::chrono::microseconds current_system_time_us) {
+        previous_system_time_us = current_system_time_us;
+    }
+
+    /**
+     * Aligns early calm Run-Ahead frames to the AutoFrameDelay hand-over deadline right before
+     * queuing present so calm and rollback frames arrive at FramePacer on a constant cadence.
+     * No-op when low-latency pacing or Run-Ahead headroom is inactive.
+     */
+    void AlignRunAheadHandover();
+
     /**
      * How fast emulated time has been passing lately, relative to real time: 1 when the
      * emulation keeps up, less when it does not. Measured over a second or so in a way that
@@ -275,6 +365,11 @@ private:
 
     /// Factor on the speed limit, see SetPacingScale
     std::atomic<double> pacing_scale{1.0};
+    std::atomic<bool> pacing_active{false};
+    std::atomic<s64> run_ahead_work_budget_us{0};
+    std::chrono::microseconds last_handover_align_us{0};
+    bool low_latency_was_enabled = false;
+    AutoFrameDelayPolicy auto_frame_delay;
 
     // Measuring the speed of the emulation: over stretches of emulated frames that begin and
     // end where the emulation is least behind

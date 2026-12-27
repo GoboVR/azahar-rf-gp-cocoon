@@ -38,6 +38,33 @@ class ScalePolicy {
 public:
     using SurfaceInterval = boost::icl::right_open_interval<PAddr>;
 
+    // Preserve the native texture when an optional filter would exceed the device limit.
+    static constexpr Common::ResolutionScale TextureScale(Common::ResolutionScale scale, u32 width,
+                                                           u32 height, u32 max_dimension) {
+        const u64 steps = Common::ResolutionScale::STEPS;
+        return u64{std::max(width, height)} * scale.Steps() <= max_dimension * steps
+                   ? scale
+                   : Common::ResolutionScale{};
+    }
+
+    enum class Invalidation { None, KeepNative, All };
+    struct SettingsChange {
+        bool scale{};
+        bool filter{};
+        bool samples{};
+        bool textures{};
+        bool custom_or_filtered{};
+
+        constexpr Invalidation Required() const {
+            if (filter || samples || textures)
+                return Invalidation::All;
+            if (!scale)
+                return Invalidation::None;
+            // Only raw texture uploads are independent of the display scale.
+            return custom_or_filtered ? Invalidation::All : Invalidation::KeepNative;
+        }
+    };
+
     struct Thresholds {
         /// Frames after a copy-out mark during which a TargetUse stays tagged for that screen.
         static constexpr u64 TARGET_USE_MARK_FRAMES = 30;

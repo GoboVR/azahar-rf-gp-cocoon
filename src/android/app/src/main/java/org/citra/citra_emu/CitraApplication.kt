@@ -58,7 +58,6 @@ class CitraApplication : Application() {
         NativeLibrary.logDeviceInfo()
         logDeviceInfo()
         createNotificationChannel()
-        NativeLibrary.playTimeManagerInit()
         BundledMods.install(applicationContext)
     }
 

@@ -28,6 +28,7 @@ import org.citra.citra_emu.R
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.model.Game
+import org.citra.citra_emu.utils.applyMenuHighlight
 import org.citra.citra_emu.utils.ciaText
 
 internal class GameBezel(
@@ -288,7 +289,11 @@ internal class GameBezel(
 
     private fun adjustOpacity() {
         val forLayout = layout
-        val slider = SeekBar(context).apply { max = 100; progress = opacity }
+        val slider = SeekBar(context).apply {
+            max = 100
+            progress = opacity
+            applyMenuHighlight()
+        }
         val dialog = MaterialAlertDialogBuilder(context)
             .setTitle(t("不透明度 ", "Opacity ") + "$opacity%").setView(slider)
             .setPositiveButton(android.R.string.ok) { _, _ ->

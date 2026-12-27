@@ -14,9 +14,10 @@ TEST = Path(__file__).resolve().parent
 def main(gradle):
     lib = Path(gradle).resolve() / 'lib'
     model = [MODEL / (k + '.kt') for k in ('AbstractSetting', 'CitraSettings', 'StringSetting',
-             'BooleanSetting', 'InputMappingSetting', 'IntListSetting')]
+             'BooleanSetting', 'InputMappingSetting', 'IntListSetting', 'IntSetting')]
     files = [FEATURE / 'input' / (k + '.kt') for k in ('Input', 'InputMappingManager', 'Hotkey',
              'PadRules', 'PadProfile', 'QuickStateKeys', 'GamepadEventHandler', 'StickDpadSwap')] + model
+    files.append(APP / 'display/ScreenLayout.kt')
     keys = sorted(set(re.findall(r'SettingKeys\.(\w+)\(\)', '\n'.join(
         f.read_text(encoding='utf-8') for f in model))))
     native = (APP / 'NativeLibrary.kt').read_text(encoding='utf-8')
@@ -30,7 +31,6 @@ def main(gradle):
             'Native': package + '\nobject NativeLibrary {\n' + buttons +
                 '\nfun addDefaultSetting(k:String, v:String) {}\n}',
             'Unused': package + '.features.settings.model\n' +
-                'object IntSetting { fun values() = emptyArray<AbstractSetting<Int>>() }\n' +
                 'object FloatSetting { fun values() = emptyArray<AbstractSetting<Float>>() }',
             'Names': package + '.features.input\nobject GamepadHelper {\n' +
                 'fun getButtonName(k:Int) = k.toString()\nfun getAxisName(a:Int,d:Int?) = "$a$d"\n}'

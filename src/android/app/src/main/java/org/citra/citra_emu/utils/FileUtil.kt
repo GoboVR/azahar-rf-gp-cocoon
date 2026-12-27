@@ -13,6 +13,7 @@ import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -126,11 +127,13 @@ object FileUtil {
     @JvmStatic
     fun listFiles(uri: Uri): Array<CheapDocument> = listFiles(uri, false)
 
-    private fun listFiles(uri: Uri, strict: Boolean): Array<CheapDocument> {
+    internal fun listFiles(uri: Uri, strict: Boolean): Array<CheapDocument> {
         val columns = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
         var c: Cursor? = null
         val results: MutableList<CheapDocument> = ArrayList()
@@ -142,14 +145,27 @@ object FileUtil {
             }
 
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, docId)
-            c = context.contentResolver.query(childrenUri, columns, null, null, null)
-            while (c!!.moveToNext()) {
+            c = checkNotNull(context.contentResolver.query(childrenUri, columns, null, null, null))
+            while (c.moveToNext()) {
                 val documentId = c.getString(0)
-                val documentName = c.getString(1)
-                val documentMimeType = c.getString(2)
+                val documentName = c.getString(1) ?: ""
+                val documentMimeType = c.getString(2) ?: ""
+                val documentSize = if (c.isNull(3)) -1L else c.getLong(3)
+                val documentLastModified = if (c.isNull(4)) -1L else c.getLong(4)
                 val documentUri = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
-                val document = CheapDocument(documentName, documentMimeType, documentUri)
+                val document = CheapDocument(
+                    documentName,
+                    documentMimeType,
+                    documentUri,
+                    documentSize,
+                    documentLastModified
+                )
                 results.add(document)
+            }
+            if (strict) {
+                val extras = c.extras
+                check(!extras.getBoolean(DocumentsContract.EXTRA_LOADING) &&
+                    !extras.containsKey(DocumentsContract.EXTRA_ERROR)) { "Incomplete directory listing" }
             }
         } catch (e: Exception) {
             if (strict) throw e
@@ -532,15 +548,6 @@ object FileUtil {
         }
     }
 
-    fun copyToExternalStorage(sourceFile: Uri, destinationDir: DocumentFile): DocumentFile? {
-        val filename = getFilename(sourceFile)
-        val destinationFile = destinationDir.createFile("application/zip", filename) ?: return null
-        destinationFile.outputStream().use { os ->
-            sourceFile.inputStream().use { it.copyTo(os) }
-        }
-        return destinationFile
-    }
-
     fun isRootTreeUri(uri: Uri): Boolean {
         val paths = uri.pathSegments
         return paths.size == 2 && PATH_TREE == paths[0]
@@ -598,23 +605,32 @@ object FileUtil {
             String(stream.readByteString(length.toInt()).toByteArray(), StandardCharsets.UTF_8)
         }
 
-    fun DocumentFile.inputStream(): InputStream =
-        CitraApplication.appContext.contentResolver.openInputStream(uri)
-            ?: throw IOException("Document provider returned no stream")
+    fun DocumentFile.inputStream(): InputStream = uri.inputStream()
 
-    fun DocumentFile.outputStream(): OutputStream =
-        CitraApplication.appContext.contentResolver.openOutputStream(uri)
-            ?: throw IOException("Document provider returned no stream")
+    fun DocumentFile.outputStream(): OutputStream = uri.outputStream()
 
     fun Uri.inputStream(): InputStream =
-        CitraApplication.appContext.contentResolver.openInputStream(this)
-            ?: throw IOException("Document provider returned no stream")
+        if (scheme == "file") {
+            FileInputStream(File(requireNotNull(path) { "Missing path in file URI: $this" }))
+        } else {
+            CitraApplication.appContext.contentResolver.openInputStream(this)
+                ?: throw IOException("Document provider returned no stream")
+        }
 
     fun Uri.outputStream(): OutputStream =
-        CitraApplication.appContext.contentResolver.openOutputStream(this)!!
+        if (scheme == "file") {
+            FileOutputStream(File(requireNotNull(path) { "Missing path in file URI: $this" }), false)
+        } else {
+            CitraApplication.appContext.contentResolver.openOutputStream(this)
+                ?: throw IOException("Document provider returned no output stream")
+        }
 
     fun Uri.asDocumentFile(): DocumentFile? =
-        DocumentFile.fromSingleUri(CitraApplication.appContext, this)
+        if (scheme == "file") {
+            path?.let { DocumentFile.fromFile(File(it)) }
+        } else {
+            DocumentFile.fromSingleUri(CitraApplication.appContext, this)
+        }
 
     interface CopyDirListener {
         fun onSearchProgress(directoryName: String)

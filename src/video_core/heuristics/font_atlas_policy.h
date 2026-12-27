@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -34,6 +35,8 @@ public:
         static constexpr Word MAX_SIDE = 1024;
         /// Same lower limit as the existing HD pure-alpha draw classification.
         static constexpr Word MIN_SIDE = 256;
+        /// Font replacement requires at least 2x on each axis.
+        static constexpr Word MIN_SCALE_EIGHTHS = 16;
         /// Covers ordinary dialogue glyphs, excluding tiny marks and large sprites.
         static constexpr Word MIN_CELL = 10;
         /// Limits temporary Android glyph rasterization to 128 pixels per side.
@@ -251,26 +254,30 @@ public:
 
     using Hash = std::uint64_t (*)(Bytes);
 
-    // The existing UI shader policy stays strict. This predicate authorizes only
-    // a metadata and pixel check. An unverified draw keeps its original sampler.
+    template <typename Draw>
+    static constexpr bool GlyphSheet(const Draw& draw) {
+        return draw.alpha_only && draw.alpha_mask && draw.scale_x_eighths >= T::MIN_SCALE_EIGHTHS &&
+               draw.scale_y_eighths >= T::MIN_SCALE_EIGHTHS && Eligible(draw.width, draw.height);
+    }
+
+    // Only smart redraw may trigger a metadata and pixel check.
     template <typename Draw>
     static bool MayProbe(Word mode, const Draw& draw, bool repeat, bool depth_overlay) {
-        return mode == 7 && draw.single_plain_texture && draw.original && draw.alpha_only &&
-               draw.alpha_mask && draw.source_over && (draw.clamped || repeat) &&
-               (draw.flat || (repeat && depth_overlay)) && draw.scale_x_eighths >= 16 &&
-               draw.scale_y_eighths >= 16 && Eligible(draw.width, draw.height);
+        return mode == 7 && draw.single_plain_texture && draw.original && draw.source_over &&
+               (draw.clamped || repeat) && (draw.flat || (repeat && depth_overlay)) &&
+               GlyphSheet(draw);
     }
     static Word BatchSize(Word w, Word h) {
         if (!SizeOK(w, h))
             return 0;
         return T::BATCH_BYTES / (w * h * T::SCALE * T::SCALE * T::COLUMNS) * T::COLUMNS;
     }
-    static bool Eligible(Word width, Word height) {
+    static constexpr bool Eligible(Word width, Word height) {
         return width >= T::MIN_SIDE && width <= T::MAX_SIDE && height >= T::MIN_SIDE &&
                height <= T::MAX_SIDE && !(width % 8) && !(height % 8);
     }
     void Reset() {
-        pages.clear();
+        pages.reset();
         staged.clear();
         revision = 0;
         cursor = failures = 0;
@@ -299,7 +306,7 @@ public:
         // Promote a running scan only for a candidate that can start a job.
         if (!resident && !background_only)
             background = false;
-        return !pages.empty();
+        return !Pages().empty();
     }
     bool Background() const {
         return background;
@@ -324,6 +331,12 @@ public:
         paused_at.reset();
     }
     const std::vector<Page>& Pages() const {
+        static const std::vector<Page> empty;
+        return pages ? *pages : empty;
+    }
+    // Published metadata is immutable. A running worker may finish on the previous
+    // revision even when a scan publishes new pages or a load resets discovery.
+    std::shared_ptr<const std::vector<Page>> Snapshot() const {
         return pages;
     }
 
@@ -336,7 +349,7 @@ public:
         Word headers{};
         // Until the first metadata arrives, preserve the discovery bandwidth
         // even for a cached miss. Busy frames still use the background cadence.
-        const auto slice = background && !pages.empty() ? T::SLICE / 2 : T::SLICE;
+        const auto slice = background && !Pages().empty() ? T::SLICE / 2 : T::SLICE;
         const auto end = std::min(ram.size(), cursor + slice);
         // The 3DS heap aligns both section headers and these arrays on word boundaries.
         for (; cursor < end && cursor + 32 <= ram.size(); cursor += 4) {
@@ -372,10 +385,11 @@ public:
             staged.clear();
             overflow = false;
         }
-        if (pages != staged) {
+        if (Pages() != staged) {
+            auto next = std::make_shared<const std::vector<Page>>(std::move(staged));
             if (cache)
-                cache->Revalidate(pages, staged);
-            pages.swap(staged);
+                cache->Revalidate(Pages(), *next);
+            pages = std::move(next);
             ++revision;
             retry_frames = T::RETRY_FRAMES;
         }
@@ -466,6 +480,17 @@ public:
         if (runs == 3)
             return c.code == 0x22ef ? c.code : 0x2026;
         return 0;
+    }
+
+    // Upsample one row or column. Clamp to this glyph, even when the atlas
+    // has no padding between a punctuation mark and its neighbour.
+    static constexpr std::uint8_t Sample(const std::uint8_t* src, Word count, Word step, Word i,
+                                         Word k) {
+        const bool left = k < T::SCALE / 2;
+        const Word j = left ? (i == 0 ? 0 : i - 1) : std::min(i + 1, count - 1);
+        const Word part = left ? T::SCALE - 1 - 2 * k : 2 * k + 1 - T::SCALE;
+        return (src[step * i] * (2 * T::SCALE - part) + src[step * j] * part + T::SCALE) /
+               (2 * T::SCALE);
     }
 
     // Tighten the 4x interpolated edge of a shared glyph. Retain a quarter of
@@ -737,7 +762,8 @@ private:
         return true;
     }
 
-    std::vector<Page> pages, staged;
+    std::shared_ptr<const std::vector<Page>> pages;
+    std::vector<Page> staged;
     std::size_t revision{};
     std::size_t cursor{};
     Word failures{}, retry_frames{T::RETRY_FRAMES};

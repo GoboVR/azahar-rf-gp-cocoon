@@ -207,6 +207,7 @@ private:
     bool reuse_surface = false;
     bool low_refresh_rate;
     bool verify_format{};
+    bool applied_low_latency = false;
 };
 
 } // namespace Vulkan

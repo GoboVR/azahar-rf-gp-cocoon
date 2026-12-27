@@ -23,6 +23,7 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     cityhash.h
     color.h
     common_funcs.h
+    app_storage.h
     common_paths.h
     common_precompiled_headers.h
     common_types.h
@@ -34,6 +35,7 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     expected.h
     file_derived.cpp
     file_derived.h
+    external_content.h
     file_util.cpp
     file_util.h
     hash.h

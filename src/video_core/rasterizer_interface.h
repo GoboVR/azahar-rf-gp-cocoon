@@ -40,6 +40,7 @@ using DiskResourceLoadCallback =
 /// for a draw whose texture coordinates all lie within the texture.
 struct DrawTexelBounds {
     bool sprite{}; // Unit zero maps an axis-aligned quad to whole texels.
+    bool hd_only{}; // Keep the guest sampler if HD enhancement declines this sprite.
     std::array<bool, 3> known{};
     std::array<float, 3> x0{};
     std::array<float, 3> y0{};
@@ -107,10 +108,15 @@ public:
         return false;
     }
 
+    /// Request atlas bounds for HD draws even with guest-controlled sampling.
+    [[nodiscard]] virtual bool NeedsUiBounds() const {
+        return false;
+    }
+
     /// Resets learned renderer heuristics (depth-first trials, target-use history, draw sites)
     /// when loading state, switching titles, or recreating the renderer (Phase 2 A-2).
-    // A save can retain independently owned, content-verified font masks.
-    virtual void ResetHeuristics(bool preserve_fonts) {}
+    // Saving state can retain independently owned, content-verified UI atlases.
+    virtual void ResetHeuristics(bool preserve_ui_atlases) {}
 #ifdef __ANDROID__
     // Polled by the emulation thread while the decoder may still be busy.
     virtual bool FontInspectionDue(bool busy) {

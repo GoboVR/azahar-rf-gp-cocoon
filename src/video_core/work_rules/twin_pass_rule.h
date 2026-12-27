@@ -72,7 +72,7 @@ public:
     Vote OnDraw(DrawFacts& facts) override;
     Vote OnFill(const FillFacts& facts) override;
     Vote OnTransfer(const TransferFacts& facts) override;
-    void OnOtherWork() override;
+    void OnOtherWork(PAddr, PAddr) override;
     void OnFrameEnd(const FrameFacts& facts) override;
     void OnGameAccess(PAddr from, PAddr to, bool write) override;
     void OnSettle() override;

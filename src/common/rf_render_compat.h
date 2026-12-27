@@ -5,6 +5,7 @@ namespace RFCompat {
 // Written only at game startup, before launching the GPU threads.
 inline bool keep_twin_draws{};
 inline bool keep_all_draws{};
+inline bool precise_shader_math{};
 
 inline bool KeepDraws() {
     return keep_all_draws;

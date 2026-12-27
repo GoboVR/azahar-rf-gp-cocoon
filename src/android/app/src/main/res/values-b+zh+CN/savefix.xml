@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="state_restore_failed">即时读档未能完成。为避免继续使用不完整的状态，本次游戏将结束。请重新启动游戏，选择其他槽位或游戏内存档。</string>
+    <string name="state_restore_failed">即时读档未能完成。为避免继续使用不完整的状态，本次游戏将结束。本次读档没有覆盖原档。请重新启动游戏，优先从游戏内存档继续，或选择其他槽位。若刚覆盖更新，请先备份用户目录，避免卸载或清除数据。</string>
     <string name="state_busy">本次存读档请求未受理，请稍后重试。</string>
     <string name="state_backup_available">快速槽有备份，请在即时读档菜单中选择。</string>
-    <string name="state_backup_label">备份 · %1$s（只读）</string>
-    <string name="state_previous_label">恢复副本 · %1$s（只读）</string>
-    <string name="state_legacy_label">旧版 · %1$s（只读）</string>
+    <string name="state_backup_label">备份 · %1$s</string>
+    <string name="state_previous_label">恢复副本 · %1$s</string>
+    <string name="state_legacy_label">旧版 · %1$s</string>
     <string name="state_slot_unavailable">槽位 %1$d · 无法读取（已保护）</string>
     <string name="state_slot_changed">槽位已变化、无法读取或存档版本不兼容。本次未覆盖原档，请重新打开菜单或选择其他槽位。</string>
     <string name="state_model_mismatch">即时存档与当前模拟机型不符。请切回保存时使用的旧 3DS 或新 3DS 模式，重启游戏后再读档。</string>
-    <string name="state_resume_first">请先恢复游戏，再进行即时存读档。</string>
+    <string name="state_resume_first">请先恢复游戏，再进行即时读档。</string>
+    <string name="state_paused_busy">游戏还有操作未完成，请先继续模拟片刻，再暂停保存。</string>
     <string name="state_slot_incompatible">槽位 %1$d · 版本不兼容（已保护）</string>
 </resources>

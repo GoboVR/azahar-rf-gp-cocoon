@@ -54,6 +54,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
 
     fun updateSurface(holder: SurfaceHolder) {
         if (current?.get() !== this || pres?.getSurfaceHolder() !== holder) return
+        reportSecondaryRefreshInfo(pres?.display)
         val surface = holder.surface
         if (surface != null && surface.isValid) {
             surfaceOwner = java.lang.ref.WeakReference(holder)
@@ -132,6 +133,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
             availableDisplays.first { it.displayId == currentDisplayId }
         }
 
+        reportSecondaryRefreshInfo(displayToUse)
         // Refresh rate and brightness changes also trigger onDisplayChanged.
         // An unchanged presentation needs no native update or renderer lock.
         if (pres != null && pres?.display == displayToUse) return
@@ -139,6 +141,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
 
         // otherwise, make a new presentation
         releasePresentation()
+        reportSecondaryRefreshInfo(displayToUse)
 
         try {
             pres = SecondaryDisplayPresentation(context, displayToUse!!, this)
@@ -167,12 +170,33 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
             pres?.dismiss()
         } catch (_: Exception) { }
         pres = null
+        reportSecondaryRefreshInfo(null)
     }
 
     fun releaseVD() {
         if (current?.get() === this) current = null
         displayManager.unregisterDisplayListener(this)
         vd.release()
+        reportSecondaryRefreshInfo(null)
+    }
+
+    private fun reportSecondaryRefreshInfo(display: Display?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return
+        }
+        val activeHz: Float
+        val maxHz: Float
+        if (display == null || display == vd.display || currentDisplayId == -1) {
+            activeHz = 0f
+            maxHz = 0f
+        } else {
+            activeHz = display.mode?.refreshRate ?: display.refreshRate
+            maxHz = display.supportedModes.maxOfOrNull { it.refreshRate } ?: activeHz
+        }
+        try {
+            NativeLibrary.setSecondaryDisplayRefreshInfo(activeHz, maxHz)
+        } catch (_: UnsatisfiedLinkError) {
+        }
     }
 
     override fun onDisplayAdded(displayId: Int) {

@@ -258,7 +258,7 @@ public:
 
     template <typename GetPtrFn, typename RefreshFn, typename WrittenFn>
     void Apply(std::mutex& ranges_mutex, GetPtrFn&& get_ptr, RefreshFn&& on_refresh,
-               WrittenFn&& on_written) {
+               WrittenFn&& before_write) {
         if (has_pending.load(std::memory_order_acquire)) {
             std::vector<Write> writes;
             {
@@ -281,15 +281,14 @@ public:
                     std::scoped_lock lock{mutex};
                     copied = target && ticket->Active();
                     if (copied) {
+                        before_write(addr, static_cast<u32>(bytes.size()));
                         std::memcpy(target, bytes.data(), bytes.size());
                         range->last_vblank = vblank;
                     } else if (!ticket->Revoke()) {
                         continue;
                     }
                 }
-                if (copied)
-                    on_written(addr, static_cast<u32>(bytes.size()));
-                else
+                if (!copied)
                     on_refresh(range->addr, range->size);
             }
         }

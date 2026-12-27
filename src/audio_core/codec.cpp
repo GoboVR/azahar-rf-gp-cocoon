@@ -105,22 +105,26 @@ StereoBuffer16 DecodePCM8(const unsigned num_channels, const u8* const data,
 
 StereoBuffer16 DecodePCM16(const unsigned num_channels, const u8* const data,
                            const std::size_t sample_count) {
-    ASSERT(num_channels == 1 || num_channels == 2);
-
     StereoBuffer16 ret(sample_count);
+    DecodePCM16Into(ret, num_channels, data, sample_count);
+    return ret;
+}
+
+void DecodePCM16Into(StereoBuffer16& output, unsigned num_channels, const u8* data,
+                     std::size_t sample_count) {
+    ASSERT(num_channels == 1 || num_channels == 2);
+    ASSERT(sample_count <= output.size());
 
     if (num_channels == 1) {
         for (std::size_t i = 0; i < sample_count; i++) {
             s16 sample;
             std::memcpy(&sample, data + i * sizeof(s16), sizeof(s16));
-            ret[i].fill(sample);
+            output[i].fill(sample);
         }
     } else {
         for (std::size_t i = 0; i < sample_count; ++i) {
-            std::memcpy(&ret[i], data + i * sizeof(s16) * 2, 2 * sizeof(s16));
+            std::memcpy(&output[i], data + i * sizeof(s16) * 2, 2 * sizeof(s16));
         }
     }
-
-    return ret;
 }
 } // namespace AudioCore::Codec

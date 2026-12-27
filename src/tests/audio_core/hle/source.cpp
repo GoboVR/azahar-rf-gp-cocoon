@@ -1,8 +1,69 @@
 #include <cstdio>
+#include <vector>
 #include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include "audio_core/codec.h"
 #include "audio_core/hle/shared_memory.h"
+#include "audio_core/interpolate.h"
 #include "common/settings.h"
 #include "tests/audio_core/merryhime_3ds_audio/merry_audio/merry_audio.h"
+
+TEST_CASE("Looping PCM16 refresh tracks the interpolator without replacing the queue",
+          "[audio_core][hle][pcm_refresh]") {
+    using namespace AudioCore;
+    std::vector<u8> ram(8192 * 4, 1);
+    StereoBuffer16 input(8192);
+    const auto* first = &input.front();
+    AudioInterp::RefreshPCM16({}, 1.0f, input, 2, ram.data(), 8192);
+    REQUIRE(&input.front() == first);
+    REQUIRE(input[samples_per_frame - 1][0] == 0x101);
+    REQUIRE(input[samples_per_frame][0] == 0);
+
+    // A restored position can disagree with the serialized queue in either direction.
+    for (u32 remaining : {512u, 1024u}) {
+        AudioInterp::RefreshPCM16({}, 1.0f, input, 2, ram.data(), remaining);
+        REQUIRE(input == Codec::DecodePCM16(2, ram.data(), remaining));
+    }
+}
+
+TEST_CASE("Looping PCM16 output matches full rereads across guest writes and rate changes",
+          "[audio_core][hle][pcm_refresh]") {
+    using namespace AudioCore;
+    for (const auto interpolate : {AudioInterp::None, AudioInterp::Linear}) {
+        for (unsigned channels : {1u, 2u}) {
+            for (u32 length : {3u, 159u, 160u, 161u, 1024u, 8192u}) {
+                std::vector<u8> ram(length * channels * sizeof(s16));
+                AudioInterp::State phase{}, reference{};
+                StereoBuffer16 input(length);
+                for (unsigned frame = 0; frame < 32; ++frame) {
+                    constexpr float rates[] = {1.f, 0.5f, 1.0001f, 1.75f, 3.f, 0.875f};
+                    const float rate = rates[frame % std::size(rates)];
+                    const auto remaining = static_cast<u32>(input.size());
+                    CAPTURE(length, channels, frame, rate, remaining);
+                    for (std::size_t i = 0; i < ram.size(); ++i) {
+                        ram[i] = static_cast<u8>(i * 17 + frame * 53);
+                    }
+                    const auto* data = ram.data() + (length - remaining) * channels * sizeof(s16);
+                    auto full = Codec::DecodePCM16(channels, data, remaining);
+                    AudioInterp::RefreshPCM16(phase, rate, input, channels, data, remaining);
+                    StereoFrame16 actual{}, expected{};
+                    std::size_t written = 0, expected_written = 0;
+                    interpolate(phase, input, rate, actual, written);
+                    interpolate(reference, full, rate, expected, expected_written);
+                    REQUIRE(written == expected_written);
+                    REQUIRE(actual == expected);
+                    REQUIRE(input.size() == full.size());
+                    REQUIRE(phase.fposition == reference.fposition);
+                    REQUIRE(phase.xn1 == reference.xn1);
+                    REQUIRE(phase.xn2 == reference.xn2);
+                    if (input.empty()) {
+                        input.resize(length);
+                    }
+                }
+            }
+        }
+    }
+}
 
 TEST_CASE_METHOD(MerryAudio::MerryAudioFixture, "Verify SourceStatus::Status::last_buffer_id 1",
                  "[audio_core][hle]") {

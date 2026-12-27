@@ -11,6 +11,7 @@
 #include "common/bit_field.h"
 #include "common/common_funcs.h"
 #include "core/memory.h"
+#include "video_core/utils.h"
 
 namespace Pica {
 
@@ -232,6 +233,32 @@ struct DisplayTransferConfig {
             BitField<16, 16, u32> output_gap;
         };
     } texture_copy;
+
+    bool SupportsSoftwareTransfer() const {
+        return scaling <= ScaleXY && (!input_linear || scaling == NoScale);
+    }
+
+    VideoCore::TransferOutput GetTransferOutput() const {
+        const PAddr base = GetPhysicalOutputAddress();
+        if (is_texture_copy) {
+            const auto extent = VideoCore::TextureCopyExtent(
+                texture_copy.size, texture_copy.output_width * 16, texture_copy.output_gap * 16);
+            return {base, 0, 0, texture_copy.size & ~15u, extent, false};
+        }
+        const auto bpp = BytesPerPixel(output_format);
+        auto output = VideoCore::DisplayOutput(base, input_width, output_width, output_height,
+                                               bpp, flip_vertically && crop_input_lines,
+                                               scaling != NoScale, scaling == ScaleXY,
+                                               input_linear != dont_swizzle);
+        if (output.partial_tiles && !SupportsSoftwareTransfer()) {
+            // A hardware-only blit keeps complete tiles resident, including padding.
+            const u64 aligned = u64{(output.width + 7) & ~7u} * ((output.height + 7) & ~7u) * bpp;
+            if (aligned > 0xffffffffULL)
+                return {};
+            output.extent = static_cast<u32>(aligned);
+        }
+        return output;
+    }
 };
 static_assert(sizeof(DisplayTransferConfig) == 0x2c);
 

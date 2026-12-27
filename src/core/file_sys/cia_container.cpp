@@ -2,8 +2,11 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cryptopp/aes.h>
+#include <cryptopp/modes.h>
 #include <cryptopp/sha.h>
 #include "common/alignment.h"
+#include "common/archives.h"
 #include "common/file_derived.h"
 #include "common/file_util.h"
 #include "common/logging/log.h"
@@ -293,29 +296,141 @@ u64 CIAContainer::GetTotalContentSize() const {
 
 u64 CIAContainer::GetContentSize(std::size_t index) const {
     // If the content doesn't exist in the CIA, it doesn't have a size.
-    if (!cia_header.IsContentPresent(index)) {
+    if (index >= cia_tmd.GetContentCount() ||
+        !cia_header.IsContentPresent(cia_tmd.GetContentIndex(index))) {
         return 0;
     }
 
     return cia_tmd.GetContentSizeByIndex(index);
 }
 
+// A local content stream uses the same ticket and Crypto++ mode as the installer.
+// The underlying CIA is always read-only. No plaintext file or key is persisted.
+class CIAContentReader final : public FileUtil::SubIOFile {
+    using Block = std::array<u8, CryptoPP::AES::BLOCKSIZE>;
+
+public:
+    CIAContentReader() = default;
+    CIAContentReader(std::unique_ptr<FileUtil::IOFileBase> file, const CIAContainer& cia,
+                     std::size_t position)
+        : SubIOFile(std::move(file), cia.GetContentOffset(position), cia.GetContentSize(position)),
+          iv(cia.GetTitleMetadata().GetContentCTRByIndex(position)),
+          ticket_offset(cia.GetTicketOffset()), ticket_size(cia.GetTicketSize()) {
+        SetTicket(cia.GetTicket());
+    }
+
+    std::unique_ptr<FileUtil::IOFileBase> OpenCopy() const override {
+        auto copy = std::make_unique<CIAContentReader>();
+        auto stream = SubIOFile::OpenCopy();
+        static_cast<SubIOFile&>(*copy) = std::move(static_cast<SubIOFile&>(*stream));
+        copy->iv = iv;
+        copy->key = key;
+        copy->ticket_offset = ticket_offset;
+        copy->ticket_size = ticket_size;
+        return copy;
+    }
+
+    bool IsOpen() const override {
+        return key.has_value() && SubIOFile::IsOpen();
+    }
+
+private:
+    void SetTicket(Ticket ticket) {
+        if (ticket.GetConsoleID() &&
+            (!ticket.IsPersonal() || ticket.DoTitlekeyFixup() != Loader::ResultStatus::Success)) {
+            return;
+        }
+        key = ticket.GetTitleKey();
+    }
+
+    std::size_t ReadAtImpl(void* data, std::size_t count, std::size_t offset) override {
+        if (!IsOpen() || !count || offset >= GetSize()) {
+            return 0;
+        }
+        count = std::min<std::size_t>(count, GetSize() - offset);
+        constexpr auto block = CryptoPP::AES::BLOCKSIZE;
+        const auto start = Common::AlignDown(offset, block);
+        const auto length = Common::AlignUp(offset + count, block) - start;
+        Block chain = iv;
+        if (start && SubIOFile::ReadAtImpl(chain.data(), block, start - block) != block) {
+            return 0;
+        }
+        // RomFS reads are normally aligned. Use the caller's buffer in that case.
+        std::vector<u8> scratch;
+        auto* bytes = static_cast<u8*>(data);
+        if (count != length) {
+            scratch.resize(length);
+            bytes = scratch.data();
+        }
+        if (SubIOFile::ReadAtImpl(bytes, length, start) != length) {
+            return 0;
+        }
+        CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption cipher(key->data(), key->size(), chain.data());
+        cipher.ProcessData(bytes, bytes, length);
+        if (!scratch.empty()) {
+            std::memcpy(data, bytes + (offset - start), count);
+        }
+        return count;
+    }
+
+    std::size_t ReadImpl(void* data, std::size_t length, std::size_t size) override {
+        if (!size || length > SIZE_MAX / size) {
+            return 0;
+        }
+        const auto offset = Tell();
+        const auto read = ReadAtImpl(data, length * size, offset);
+        return read && Seek(offset + read, SEEK_SET) ? read / size : 0;
+    }
+
+    template <class Archive>
+    void serialize(Archive& ar, const unsigned int) {
+        ar & boost::serialization::base_object<SubIOFile>(*this);
+        ar & iv;
+        ar & ticket_offset;
+        ar & ticket_size;
+        if constexpr (Archive::is_loading::value) {
+            Ticket ticket;
+            std::vector<u8> bytes(ticket_size);
+            if (Child()->ReadAtBytes(bytes.data(), bytes.size(), ticket_offset) == bytes.size() &&
+                ticket.Load(bytes) == Loader::ResultStatus::Success) {
+                SetTicket(std::move(ticket));
+            }
+        }
+    }
+    friend class boost::serialization::access;
+    Block iv{};
+    std::optional<Block> key;
+    u64 ticket_offset{};
+    u32 ticket_size{};
+};
+
+std::unique_ptr<FileUtil::IOFileBase> OpenCIAContent(std::unique_ptr<FileUtil::IOFileBase> file,
+                                                     const CIAContainer& cia, std::size_t position) {
+    const auto size = cia.GetContentSize(position);
+    if (!file || !file->IsOpen() || !size) {
+        return {};
+    }
+    const auto& tmd = cia.GetTitleMetadata();
+    if (tmd.GetContentTypeByIndex(position) & TMDContentTypeFlag::Encrypted) {
+        if (size % CryptoPP::AES::BLOCKSIZE) {
+            return {};
+        }
+        auto reader = std::make_unique<CIAContentReader>(std::move(file), cia, position);
+        if (!reader->IsOpen()) {
+            return {};
+        }
+        return reader;
+    }
+    return std::make_unique<FileUtil::SubIOFile>(std::move(file), cia.GetContentOffset(position), size);
+}
+
 std::unique_ptr<FileUtil::IOFileBase> CIAContainer::GetContentFile(std::size_t index) const {
-    if (!cia_io_file) {
-        LOG_ERROR(Service_FS, "missing cia_io_file");
-        return std::make_unique<FileUtil::NullIOFile>();
+    if (cia_io_file) {
+        if (auto file = OpenCIAContent(cia_io_file->OpenCopy(), *this, index)) {
+            return file;
+        }
     }
-    if (cia_tmd.HasEncryptedContent(&cia_header)) {
-        LOG_ERROR(Service_FS, "not supported for encrypted CIA files");
-        return std::make_unique<FileUtil::NullIOFile>();
-    }
-    u64 size = GetContentSize(index);
-    u64 offset = GetContentOffset(index);
-    if (!size) {
-        LOG_ERROR(Service_FS, "index {} not found", index);
-        return std::make_unique<FileUtil::NullIOFile>();
-    }
-    return std::make_unique<FileUtil::SubIOFile>(cia_io_file->OpenCopy(), offset, size);
+    return std::make_unique<FileUtil::NullIOFile>();
 }
 
 void CIAContainer::Print() const {
@@ -336,7 +451,10 @@ void CIAContainer::Print() const {
         LOG_DEBUG(Service_FS, "Content {:x} Offset:   0x{:08x} bytes", i, GetContentOffset(i));
     }
 }
-const CIAHeader* CIAContainer::GetHeader() {
+const CIAHeader* CIAContainer::GetHeader() const {
     return has_header ? &cia_header : nullptr;
 }
 } // namespace FileSys
+
+BOOST_CLASS_EXPORT_KEY(FileSys::CIAContentReader)
+SERIALIZE_EXPORT_IMPL(FileSys::CIAContentReader)

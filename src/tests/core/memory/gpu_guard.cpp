@@ -289,7 +289,10 @@ TEST_CASE("Memory::WriteCounts and LateWrites standalone behavior",
     late.AdvanceVBlank();
     int written_cb = 0;
     late.Apply(guard_mutex, [&](PAddr a) { return a == p ? buf.data() : nullptr; },
-               [&](PAddr, u32) { refreshes++; }, [&](PAddr, u32) { written_cb++; });
+               [&](PAddr, u32) { refreshes++; }, [&](PAddr, u32) {
+                   CHECK(buf[0] == 0); // Run-Ahead must snapshot the page before delivery.
+                   written_cb++;
+               });
     CHECK(written_cb == 1);
     CHECK(buf[0] == 0x7E);
     CHECK(buf[63] == 0x7E);

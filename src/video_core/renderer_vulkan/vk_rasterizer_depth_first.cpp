@@ -44,7 +44,8 @@ void RasterizerVulkan::HoldOrRecord(HeldDraw& draw) {
                      static_cast<u64>(static_cast<u16>(viewport.bottom));
     if (state.eligible) {
         DepthFirst::Target& target =
-            state.policy.TargetFor(renderpass_cache.OpenFramebuffer(), area, frame_count);
+            renderpass_cache.DepthTrials().TargetFor(renderpass_cache.OpenFramebuffer(), area,
+                                                      frame_count);
         target.eligible++;
         const bool worth_it = always || target.eligible_before >= DepthFirst::MIN_ELIGIBLE;
         const bool wanted = worth_it && (always || target.on_now);
@@ -65,7 +66,8 @@ void RasterizerVulkan::HoldOrRecord(HeldDraw& draw) {
         // tests depth and writes colour turns its writing off for the rest of the pass: Turnip,
         // "Depth write + no color writes")
         DepthFirst::Target* const target =
-            state.policy.Known(renderpass_cache.OpenFramebuffer(), area, frame_count);
+            renderpass_cache.DepthTrials().Known(renderpass_cache.OpenFramebuffer(), area,
+                                                  frame_count);
         if (target && target->eligible_before >= DepthFirst::MIN_ELIGIBLE &&
             (always || target->on_now)) {
             state.holding = true;
@@ -216,6 +218,7 @@ void RasterizerVulkan::FlushHeldDraws() {
     if ((variants & Common::TraceMarkers::DepthFirstOrderLog) != 0) {
         state.order += '|';
     }
+    depth_pre_draws += firsts;
     CITRA_FRAME_DUMP("  vk {} draws that were held recorded, depth first for {} of them",
                      draws.size(), firsts);
     draws.clear();
@@ -227,8 +230,8 @@ void RasterizerVulkan::NotePassTime(const GpuPassMeter::Sum& sum) {
     if (mode != 1 && mode != 2) {
         return;
     }
-    depth_first->policy.NotePassTime(sum.target.framebuffer, mode == 1,
-                                     static_cast<u64>(sum.time.count()), sum.passes);
+    renderpass_cache.DepthTrials().NotePassTime(sum.target.framebuffer, mode == 1,
+                                                 static_cast<u64>(sum.time.count()), sum.passes);
 }
 
 } // namespace Vulkan

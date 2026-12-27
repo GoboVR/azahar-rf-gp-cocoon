@@ -15,18 +15,28 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/save_tab"
+            android:foreground="?attr/gpMenuHighlight"
             style="?attr/materialButtonOutlinedStyle"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
+            android:textColor="@color/gp_state_tab_text"
+            app:backgroundTint="@color/gp_state_tab"
+            app:iconGravity="textStart"
+            app:iconTint="@color/gp_state_tab_text"
             android:text="@string/emulation_save_state" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/load_tab"
+            android:foreground="?attr/gpMenuHighlight"
             style="?attr/materialButtonOutlinedStyle"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
+            android:textColor="@color/gp_state_tab_text"
+            app:backgroundTint="@color/gp_state_tab"
+            app:iconGravity="textStart"
+            app:iconTint="@color/gp_state_tab_text"
             android:text="@string/emulation_load_state" />
     </com.google.android.material.button.MaterialButtonToggleGroup>
 

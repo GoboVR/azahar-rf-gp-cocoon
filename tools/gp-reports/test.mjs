@@ -67,7 +67,16 @@ assert.equal(rows(),0)
 console.log('PASS 16 KiB boundary, context fields, timeline, malformed and unapproved data')
 const core = {reason:'core',guestFault:'Write32 @ 0x00000004 PC 0x00123456'}
 const driver = {reason:'driver',gpuFault:'present_pipeline vk=-13'}
-for(const fields of [core,driver,{reason:'driver',gpuFault:'cursor_pipeline null_handle'},
+for(const fields of [
+    {reason:'native',displayFallback:'0 surface',gpuFault:'present_pipeline vk=-13'},
+    {reason:'driver',displayFallback:'1 address'},
+    {reason:'restore',displayFallback:'2 format',restoreFault:'init_gpu allocation same'},
+    {reason:'native',nativeStatus:11,lastGuestAccess:core.guestFault,updatedInstall:true,guestSystem:'New3DS auto JPN ja'},
+    {reason:'core',guestException:'Break',lastGuestAccess:core.guestFault},
+    {reason:'restore',restoreFault:'services archive different',updatedInstall:false,guestSystem:'3DS manual CHN zh_CN'},
+    {reason:'unknown',gpuFault:'timeline_wait vk=-4'}, {reason:'vk_capacity',gpuFault:'stream_map oversized'},
+    {reason:'driver',gpuFault:'surface_format no_format'}, {reason:'host',gpuFault:'present_pipeline host'},
+    core,driver,{reason:'driver',gpuFault:'cursor_pipeline null_handle'},
     {reason:'vk_lost',gpuFault:'present vk=-4'}, {reason:'vk_capacity',gpuFault:'texture_image vk=-2'}]) {
   const report={...sample,...fields,id:crypto.randomUUID()}
   assert.equal((await post(report)).status,201)
@@ -75,7 +84,19 @@ for(const fields of [core,driver,{reason:'driver',gpuFault:'cursor_pipeline null
   for(const name of Object.keys(fields)) assert.equal(saved[name],fields[name])
   assert.equal((await req('/api/report?id='+report.id,null,key,'DELETE')).status,204)
 }
-for(const bad of [{...core,reason:'native'}, {...core,...driver}, {...core,writeValue:123},
+for(const bad of [
+    {reason:'native',displayFallback:'3 stride'}, {reason:'native',displayFallback:'0 private'},
+    {reason:'native',displayFallback:'2 extent /sdcard'}, {reason:'core',displayFallback:'0 stride'},
+    {reason:'native',displayFallback:['0 address']}, {reason:'restore',restoreFault:'init_misc gpu same'},
+    {reason:'native',guestSystem:'New3DS auto JPN private'}, {updatedInstall:1},
+    {nativeStatus:32}, {nativeStatus:0}, {reason:'core',nativeStatus:11}, {guestException:'PRIVATE'},
+    {...core,guestException:'Break'}, {...core,guestException:'Unmapped Read'},
+    {lastGuestAccess:'Write32 0xDEADBEEF @ 0x00000004 PC 0x00123456'},
+    {reason:'restore',restoreFault:'services archive different secret'},
+    {reason:'native',restoreFault:'services archive different'}, {reason:'restore',restoreFault:'unknown archive same'},
+    {reason:'driver',gpuFault:'stream_map oversized'}, {reason:'unknown',gpuFault:'stream_map private'},
+    {reason:'vk_capacity',gpuFault:'timeline_wait oversized'}, {reason:'runtime',gpuFault:'timeline_wait host'},
+    {...core,reason:'native'}, {...core,...driver}, {...core,writeValue:123},
     {...core,guestFault:'Write32 0xDEADBEEF @ 0x00000004 PC 0x00123456'},
     {...core,guestFault:'Read8 @ 0x1234567890ABCDEF PC 0x00123456'},
     {...core,guestFault:core.guestFault+'\nsecret'}, {...core,guestFault:[core.guestFault]},

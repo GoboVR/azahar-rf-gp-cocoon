@@ -8,6 +8,7 @@
 #include "common/swap.h"
 #include "common/vector_math.h"
 #include "video_core/pica/regs_texturing.h"
+#include "video_core/rasterizer_cache/utils.h"
 #include "video_core/texture/etc1.h"
 #include "video_core/texture/texture_decode.h"
 #include "video_core/utils.h"
@@ -18,6 +19,21 @@ namespace Pica::Texture {
 
 constexpr std::size_t TILE_SIZE = 8 * 8;
 constexpr std::size_t ETC1_SUBTILES = 2 * 2;
+
+u32 TextureBytes(const TexturingRegs::FullTextureConfig& texture) {
+    u32 width = texture.config.width;
+    u32 height = texture.config.height;
+    const u32 max_level = texture.config.lod.max_level;
+    const u32 levels = max_level ? VideoCore::MipLevels(width, height, max_level) : 1;
+    const u32 tile_bytes = static_cast<u32>(CalculateTileSize(texture.format));
+    u32 bytes = 0;
+    for (u32 i = 0; i < levels; ++i) {
+        bytes += width * height * tile_bytes / TILE_SIZE;
+        width >>= 1;
+        height >>= 1;
+    }
+    return bytes;
+}
 
 size_t CalculateTileSize(TextureFormat format) {
     switch (format) {

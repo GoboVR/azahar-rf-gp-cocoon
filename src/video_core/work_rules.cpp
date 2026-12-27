@@ -71,6 +71,10 @@ Vote WorkRules::AskAll(u32 Counts::*kind, Ask&& ask) {
         for (auto& entry : entries) {
             entry->rule->OnDone();
         }
+    } else if (result == Vote::Unseen) {
+        for (auto& entry : entries) {
+            entry->rule->OnUnseen();
+        }
     }
     seen.*kind += 1;
     if (result != Vote::Carry) {
@@ -112,10 +116,10 @@ bool WorkRules::LeavesOutTransfer(const TransferFacts& facts) {
                   [&](Entry& entry) { return entry.rule->OnTransfer(facts); }) != Vote::Carry;
 }
 
-void WorkRules::OtherWork() {
+void WorkRules::OtherWork(PAddr start, PAddr end) {
     const Busy at_work{busy};
     for (auto& entry : entries) {
-        entry->rule->OnOtherWork();
+        entry->rule->OnOtherWork(start, end);
     }
 }
 

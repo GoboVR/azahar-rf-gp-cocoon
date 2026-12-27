@@ -8,6 +8,7 @@
 #include <fmt/format.h>
 #include "common/alignment.h"
 #include "common/arch.h"
+#include "common/app_storage.h"
 #include "common/file_util.h"
 #include "common/hash.h"
 #include "common/logging/log.h"
@@ -84,8 +85,7 @@ std::string CachePath(u64 program_id) {
 #else
     constexpr bool direct = false;
 #endif
-    return fmt::format("{}jit/{:016X}{}.bin", FileUtil::GetUserPath(FileUtil::UserPath::CacheDir),
-                       program_id, direct ? "-rest" : "-all");
+    return fmt::format("{}{:016X}{}.bin", AppStorage::JitDir(), program_id, direct ? "-rest" : "-all");
 }
 
 } // Anonymous namespace

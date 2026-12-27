@@ -15,8 +15,9 @@ internal class CrashArchive(private val dir: File) {
     private var active: String? = null
     private var startedNs = 0L
 
-    data class Device(val versionCode: Int, val api: Int, val ramMiB: Long, val model: String)
-    data class Exit(val reason: String, val timestamp: Long)
+    data class Device(val versionCode: Int, val api: Int, val ramMiB: Long, val model: String,
+                      val updatedInstall: Boolean? = null)
+    data class Exit(val reason: String, val timestamp: Long, val nativeStatus: Int? = null)
 
     @Synchronized
     fun begin(title: Long, version: String, pid: Int = 0, device: Device? = null, offset: Long = 0): String {
@@ -24,6 +25,7 @@ internal class CrashArchive(private val dir: File) {
         val id = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
         val snapshot = if (device == null) "" else buildString {
             appendLine("versionCode=${device.versionCode}")
+            device.updatedInstall?.let { appendLine("updatedInstall=$it") }
             appendLine("androidApi=${device.api}")
             appendLine("ramMiB=${device.ramMiB}")
             val model = device.model.takeIf { it.matches(Regex("[A-Za-z0-9 ._()+-]{1,96}")) }
@@ -53,7 +55,8 @@ internal class CrashArchive(private val dir: File) {
         } else null
         val elapsed = if (start != null && reason != null && reason.timestamp >= start &&
             reason.timestamp <= System.currentTimeMillis()) reason.timestamp - start else null
-        save(reason?.reason ?: "interrupted (cause unknown)", open, elapsed, recovered = true)
+        save(reason?.reason ?: "interrupted (cause unknown)", open, elapsed, recovered = true,
+            nativeStatus = reason?.nativeStatus)
     }
 
     @Synchronized
@@ -87,7 +90,8 @@ internal class CrashArchive(private val dir: File) {
         reason: String,
         open: () -> InputStream?,
         elapsedMs: Long? = null,
-        recovered: Boolean = false
+        recovered: Boolean = false,
+        nativeStatus: Int? = null
     ) {
         val info = marker.readText()
         val report = File(dir, "compat-${System.currentTimeMillis()}-${UUID.randomUUID()}.txt")
@@ -103,6 +107,9 @@ internal class CrashArchive(private val dir: File) {
         }
         publish(report) {
             it.write(("[Compat1] $reason\n$info").toByteArray())
+            if (reason == "native crash" && nativeStatus != null && nativeStatus in 1..31) {
+                it.write("nativeStatus=$nativeStatus\n".toByteArray())
+            }
             if (elapsedMs != null) it.write("elapsedMs=$elapsedMs\n".toByteArray())
             it.write((context + "\n").toByteArray())
             it.write(tail?.takeIf { bytes -> bytes.isNotEmpty() }

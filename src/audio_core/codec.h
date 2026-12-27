@@ -45,4 +45,8 @@ StereoBuffer16 DecodePCM8(const unsigned num_channels, const u8* const data,
  */
 StereoBuffer16 DecodePCM16(const unsigned num_channels, const u8* const data,
                            const std::size_t sample_count);
+
+/// Decode the first sample_count frames in place, leaving the rest of the queue intact.
+void DecodePCM16Into(StereoBuffer16& output, unsigned num_channels, const u8* data,
+                     std::size_t sample_count);
 } // namespace AudioCore::Codec

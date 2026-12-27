@@ -68,11 +68,10 @@ public:
             const u32 offset = vaddr & Memory::CITRA_PAGE_MASK;
             const std::size_t here =
                 std::min<std::size_t>(count, (Memory::CITRA_PAGE_SIZE - offset) / 4);
-            if (const u8* const page = pointers[vaddr >> Memory::CITRA_PAGE_BITS]) {
-                if (std::memcmp(page + offset, words, here * 4) != 0) {
-                    return false;
-                }
-            } else if (!UserCallbacks::MemoryHoldsCode(vaddr, words, here)) {
+            // A stale ahead translation can span an unmapped or watched page.
+            // Decline reuse without faulting, flushing the GPU or reading MMIO.
+            const u8* const page = pointers[vaddr >> Memory::CITRA_PAGE_BITS];
+            if (!page || std::memcmp(page + offset, words, here * 4) != 0) {
                 return false;
             }
             vaddr += static_cast<u32>(here * 4);
@@ -370,11 +369,6 @@ public:
         parent.GetTimer().AddTicks(ticks);
     }
     std::uint64_t GetTicksRemaining() override {
-        if ((Common::TraceMarkers::Experiments6() & Common::TraceMarkers::LegacySliceTicks) != 0)
-            [[unlikely]] {
-            s64 ticks = parent.GetTimer().GetDowncount();
-            return static_cast<u64>(ticks <= 0 ? 0 : ticks);
-        }
         // In the ticks the recompiled code counts and hands to AddTicks, which are not the
         // timer's where the processor's clock is not the console's own
         return parent.GetTimer().GetInstructionTicksLeft();
@@ -458,6 +452,7 @@ ARM_Dynarmic::ARM_Dynarmic(Core::System& system_, Memory::MemorySystem& memory_,
                            Core::ExclusiveMonitor& exclusive_monitor_)
     : ARM_Interface(core_id_, timer_), system(system_), memory(memory_),
       cb(std::make_unique<DynarmicUserCallbacks>(*this)),
+      jit_built_for_run_ahead(Settings::values.run_ahead_frames.GetValue() > 0),
       exclusive_monitor{dynamic_cast<Core::DynarmicExclusiveMonitor&>(exclusive_monitor_)} {
     if (auto page_table = memory.GetCurrentPageTable()) {
         SetPageTable(page_table);
@@ -753,6 +748,30 @@ void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_t
     jits.emplace(current_page_table, std::move(new_jit));
 }
 
+bool ARM_Dynarmic::SyncRunAheadJitMode(bool enable) {
+    if (jit_built_for_run_ahead == enable) {
+        return false;
+    }
+    jit_built_for_run_ahead = enable;
+    if (jits.empty()) {
+        return false;
+    }
+    ThreadContext ctx{};
+    const bool had_active_jit = (jit != nullptr);
+    if (had_active_jit) {
+        SaveContext(ctx);
+    }
+    jit = nullptr;
+    jits.clear();
+    if (had_active_jit && current_page_table) {
+        auto new_jit = MakeJit();
+        jit = new_jit.get();
+        LoadContext(ctx);
+        jits.emplace(current_page_table, std::move(new_jit));
+    }
+    return true;
+}
+
 void ARM_Dynarmic::ServeBreak([[maybe_unused]] int signal) {
 #ifdef ENABLE_GDBSTUB
     GDBStub::Break(signal);
@@ -762,27 +781,29 @@ void ARM_Dynarmic::ServeBreak([[maybe_unused]] int signal) {
 std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     Dynarmic::A32::UserConfig config;
     config.callbacks = cb.get();
-    if (!code_cache) {
+    // All cached page tables must use one mode until SyncRunAheadJitMode rebuilds them.
+    const bool run_ahead_enabled = jit_built_for_run_ahead;
+    if (!run_ahead_enabled && !code_cache) {
         if (JitCodeCache* const store = system.GetJitCodeCache()) {
             code_cache = std::make_unique<DynarmicCodeCache>(*store, cp15_state);
         }
     }
-    config.code_cache = code_cache.get();
+    config.code_cache = run_ahead_enabled ? nullptr : code_cache.get();
     if ((Common::TraceMarkers::Experiments3() & Common::TraceMarkers::CountGuestInstructions) != 0)
         [[unlikely]] {
         // The stored code counts time as it was made to
         config.code_cache = nullptr;
     }
     if (current_page_table) {
-        config.page_table = &current_page_table->GetPointerArray();
-        // Host MMU access, if it is in use: an access goes straight to the address in the
-        // host's view of the address space, and where that faults (nothing of the emulated
-        // system's memory is there) the block is made again with a look into the page table
-        // for that access
         if (u8* const view = current_page_table->pointers.HostView()) {
             config.fastmem_pointer = reinterpret_cast<std::uintptr_t>(view);
             config.fastmem_guard_size = current_page_table->pointers.HostViewGuard();
             config.page_access = current_page_table->pointers.HostViewAccess();
+        }
+        // Direct page-table stores bypass dirty tracking. Without a protected host view
+        // (e.g. 16 KiB host pages), every Run-Ahead store must use MemoryWrite*.
+        if (!run_ahead_enabled) {
+            config.page_table = &current_page_table->GetPointerArray();
         }
     }
     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
@@ -834,7 +855,7 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     config.direct_translation_without =
         (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::TranslationWithout) / 256;
     if (AheadTranslation* const ahead = system.GetAheadTranslation();
-        ahead && config.translate_directly) {
+        ahead && config.translate_directly && !run_ahead_enabled) {
         config.translated_ahead = &ahead->Translated();
     }
 #ifdef CITRA_ENABLE_TRACE_MARKERS

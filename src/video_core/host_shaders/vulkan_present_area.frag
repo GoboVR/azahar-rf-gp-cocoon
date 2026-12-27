@@ -11,8 +11,8 @@
 //
 // The pixels covered are taken two at a time along each side: one filtered sample between two of
 // them, nearer the one more of which is covered, is their weighted sum. Up to six a side (three
-// samples, nine in all; four for an image up to three times the display's size); of a larger image
-// the middle five pixels' width is averaged. Needs a sampler that filters.
+// samples, nine in all). Wider footprints use three evenly spaced samples across the full
+// span of that axis instead of cropping the footprint to its centre. Requires linear filtering.
 //
 // The average is of the pixels' values, as the console's own filter takes it where a game has its
 // picture halved on the way to the screen (and as a filtered sample mixes two pixels: an average
@@ -56,6 +56,12 @@ mediump vec3 SampleScreen(highp vec2 coord) {
 // How much of the two pixels from `first` on lies between `low` and `high` (x: both together),
 // and where between their centres a filtered sample is their sum by those parts (y, in pixels)
 highp vec2 Pair(highp float first, highp float low, highp float high) {
+    // A span up to five fits in three pairs at every phase. Use a consistent grid beyond it.
+    if (high - low > 5.0) {
+        highp float third = (high - low) / 3.0;
+        highp float index = (first - floor(low)) * 0.5;
+        return vec2(third, low + (index + 0.5) * third);
+    }
     highp float one = clamp(min(first + 1.0, high) - max(first, low), 0.0, 1.0);
     highp float other = clamp(min(first + 2.0, high) - max(first + 1.0, low), 0.0, 1.0);
     highp float both = one + other;
@@ -68,7 +74,7 @@ void main() {
     // so of the two derivatives of a coordinate one is zero). Not less than one: an image shown
     // larger along a side is filtered along it as one sample would.
     highp vec2 at = frag_tex_coord * image_size.xy;
-    highp vec2 span = clamp(abs(dFdx(at)) + abs(dFdy(at)), vec2(1.0), vec2(5.0));
+    highp vec2 span = max(abs(dFdx(at)) + abs(dFdy(at)), vec2(1.0));
     highp vec2 low = at - 0.5 * span;
     highp vec2 high = at + 0.5 * span;
     // Nothing of what lies beside the screen in a larger image, nor past the image's edge
@@ -82,6 +88,17 @@ void main() {
     high = clamp(high, low + 1.0, area_high);
 
     highp vec2 first = floor(low);
+    // A screen pixel spanning one pair per axis is exactly one bilinear fetch.
+    if (all(lessThanEqual(high, first + 2.0))) {
+        highp vec2 fraction = max(high - first - 1.0, vec2(0.0)) / (high - low);
+        color_out = vec4(SampleScreen((first + 0.5 + fraction) * image_size.zw), 1.0);
+        return;
+    }
+    // Compute each horizontal pair just once, independently of the number of rows.
+    highp vec2 columns[3];
+    for (int i = 0; i < 3; ++i) {
+        columns[i] = Pair(first.x + 2.0 * float(i), low.x, high.x);
+    }
     mediump vec3 sum = vec3(0.0);
     highp float covered = 0.0;
     for (int row = 0; row < 3; row++) {
@@ -90,7 +107,7 @@ void main() {
             continue;
         }
         for (int column = 0; column < 3; column++) {
-            highp vec2 across = Pair(first.x + 2.0 * float(column), low.x, high.x);
+            highp vec2 across = columns[column];
             if (across.x <= 0.0) {
                 continue;
             }

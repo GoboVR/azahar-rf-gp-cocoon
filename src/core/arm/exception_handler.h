@@ -20,6 +20,12 @@ enum class ExceptionType : u32 {
     Break,
 };
 
+struct FaultAccess {
+    VAddr address;
+    VAddr pc;
+    u32 bits;
+};
+
 /**
  * Logs a detailed crash report and halts emulation.
  *
@@ -28,8 +34,9 @@ enum class ExceptionType : u32 {
  *
  * @param system          The emulator system instance.
  * @param type            The type of exception that occurred.
+ * @param access          The faulting guest access, if known. Never includes the operand.
  */
-void LogException(System& system, ExceptionType type);
+void LogException(System& system, ExceptionType type, FaultAccess access = {});
 
 /**
  * Configures whether exceptions should be ignored for the current session.

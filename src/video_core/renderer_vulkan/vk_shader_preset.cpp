@@ -2,7 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
-#include "common/assert.h"
+#include "common/gpu_fault.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -66,7 +66,8 @@ ShaderPresetRunner::ShaderPresetRunner(const Instance& instance_, Scheduler& sch
         vk::SubpassDependency{
             .srcSubpass = VK_SUBPASS_EXTERNAL,
             .dstSubpass = 0,
-            .srcStageMask = vk::PipelineStageFlagBits::eFragmentShader,
+            .srcStageMask = vk::PipelineStageFlagBits::eFragmentShader |
+                            vk::PipelineStageFlagBits::eTransfer,
             .dstStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput,
             .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
         },
@@ -97,7 +98,7 @@ ShaderPresetRunner::~ShaderPresetRunner() {
 }
 
 void ShaderPresetRunner::Load(const std::string& path) {
-    if (path == loaded_path) {
+    if (path == loaded_path && (path.empty() || Active())) {
         return;
     }
     loaded_path = path;
@@ -105,6 +106,15 @@ void ShaderPresetRunner::Load(const std::string& path) {
     scheduler.Finish();
     Free();
     if (path.empty()) {
+        return;
+    }
+    // An asynchronously failed pass must still produce a sampleable picture for this frame.
+    const auto physical = instance.GetPhysicalDevice();
+    if (!(physical.getFormatProperties(source_format).optimalTilingFeatures &
+          vk::FormatFeatureFlagBits::eBlitSrc) ||
+        !(physical.getFormatProperties(OUTPUT_FORMAT).optimalTilingFeatures &
+          vk::FormatFeatureFlagBits::eBlitDst)) {
+        LOG_WARNING(Render_Vulkan, "Shader preset: screen blit unavailable");
         return;
     }
     if (!library) {
@@ -165,30 +175,54 @@ void ShaderPresetRunner::Load(const std::string& path) {
         if (error) {
             LOG_ERROR(Render_Vulkan, "Shader preset {} could not be made: {}", path,
                       ErrorText(api, error));
-            Free();
-            return;
         }
+    }
+    if (!chains[0] || !chains[1]) {
+        Free();
+        return;
     }
     active = true;
     LOG_INFO(Render_Vulkan, "Shader preset {} loaded", path);
 }
 
+bool ShaderPresetRunner::BeginFrame(u64 vblank) {
+    if (!Active()) {
+        // The worker can fail after the view has been bound. Drain only on that failure.
+        if (chains[0]) {
+            scheduler.Finish();
+            Free();
+        }
+        return false;
+    }
+    if (last_vblank != vblank) {
+        if (last_vblank) {
+            ++frame_count;
+        }
+        rendered = {};
+        last_vblank = vblank;
+    }
+    return true;
+}
+
 ShaderPresetRunner::Target ShaderPresetRunner::Source(u32 screen, u32 width, u32 height) {
     Image& source = sources[screen];
-    Ensure(source, width, height, source_format,
-           vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled, true);
+    if (!Ensure(source, width, height, true)) {
+        active = false;
+        return {};
+    }
     return Target{source_pass, source.framebuffer};
 }
 
-vk::ImageView ShaderPresetRunner::Run(u32 screen, u32 width, u32 height) {
-    if (!active || screen >= chains.size() || !chains[screen] || !sources[screen].image ||
-        width == 0 || height == 0) {
+ShaderPresetRunner::Output ShaderPresetRunner::Run(u32 screen, u32 width, u32 height, bool portrait) {
+    if (!Active() || width == 0 || height == 0) {
         return {};
     }
     const Image& source = sources[screen];
     Image& output = outputs[screen];
-    Ensure(output, width, height, OUTPUT_FORMAT,
-           vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled, false);
+    if (!Ensure(output, width, height, false)) {
+        active = false;
+        return {};
+    }
 
     frame_vk_opt_t options{};
     options.version = LIBRASHADER_CURRENT_VERSION;
@@ -212,7 +246,7 @@ vk::ImageView ShaderPresetRunner::Run(u32 screen, u32 width, u32 height) {
     };
     // (The handle is kept as a plain pointer, librashader's own type is one too)
     auto* const chain = reinterpret_cast<libra_vk_filter_chain_t*>(&chains[screen]);
-    scheduler.Record([api = &library->api, chain, input, target, frame = frame_count,
+    scheduler.Record([this, api = &library->api, chain, input, target, frame = frame_count,
                       options](vk::CommandBuffer cmdbuf) {
         const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
         const vk::ImageMemoryBarrier before{
@@ -228,35 +262,68 @@ vk::ImageView ShaderPresetRunner::Run(u32 screen, u32 width, u32 height) {
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader,
                                vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, {}, {},
                                before);
-        const libra_error_t error = api->vk_filter_chain_frame(chain, cmdbuf, frame, input, target,
-                                                               nullptr, nullptr, &options);
-        if (error) {
-            static bool told = false;
-            if (!told) {
-                told = true;
-                LOG_ERROR(Render_Vulkan, "Shader preset: a frame failed: {}",
+        if (Active()) {
+            if (auto error = api->vk_filter_chain_frame(chain, cmdbuf, frame, input, target, nullptr,
+                                                        nullptr, &options)) {
+                active = false;
+                LOG_ERROR(Render_Vulkan, "Shader preset: using original image: {}",
                           ErrorText(*api, error));
             }
         }
+        // This view may already be in a descriptor. Complete it in the same command buffer,
+        // including work queued before the recording thread reported the failure.
+        const bool fallback = !Active();
+        if (fallback) {
+            auto read = before;
+            read.image = input.handle;
+            read.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite |
+                                 vk::AccessFlagBits::eShaderRead;
+            read.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+            read.oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            read.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+            auto write = before;
+            write.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+            write.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+            write.oldLayout = vk::ImageLayout::eColorAttachmentOptimal;
+            write.newLayout = vk::ImageLayout::eTransferDstOptimal;
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics,
+                                   vk::PipelineStageFlagBits::eTransfer, {}, {}, {},
+                                   std::array{read, write});
+            constexpr vk::ImageSubresourceLayers layer{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+            const auto bounds = [](const libra_image_vk_t& image) {
+                return std::array{vk::Offset3D{}, vk::Offset3D{static_cast<s32>(image.width),
+                                                               static_cast<s32>(image.height), 1}};
+            };
+            const vk::ImageBlit region{layer, bounds(input), layer, bounds(target)};
+            cmdbuf.blitImage(input.handle, read.newLayout, target.handle, write.newLayout, region,
+                             vk::Filter::eNearest);
+        }
         // Read by the screens' drawing, as the game's own images are
         const vk::ImageMemoryBarrier after{
-            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .srcAccessMask = fallback ? vk::AccessFlagBits::eTransferWrite
+                                      : vk::AccessFlagBits::eColorAttachmentWrite,
             .dstAccessMask = vk::AccessFlagBits::eShaderRead,
-            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .oldLayout = fallback ? vk::ImageLayout::eTransferDstOptimal
+                                  : vk::ImageLayout::eColorAttachmentOptimal,
             .newLayout = vk::ImageLayout::eGeneral,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = target.handle,
             .subresourceRange = range,
         };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        cmdbuf.pipelineBarrier(fallback ? vk::PipelineStageFlagBits::eTransfer
+                                        : vk::PipelineStageFlagBits::eColorAttachmentOutput,
                                vk::PipelineStageFlagBits::eFragmentShader, {}, {}, {}, after);
     });
-    return output.view;
+    rendered[screen] = {output.view, width, height, portrait};
+    return rendered[screen];
 }
 
 void ShaderPresetRunner::Free() {
     active = false;
+    rendered = {};
+    last_vblank.reset();
+    frame_count = 0;
     if (library) {
         for (void*& chain : chains) {
             if (chain) {
@@ -274,16 +341,22 @@ void ShaderPresetRunner::Free() {
     }
 }
 
-void ShaderPresetRunner::Ensure(Image& image, u32 width, u32 height, vk::Format format,
-                                vk::ImageUsageFlags usage, bool with_framebuffer) {
+bool ShaderPresetRunner::Ensure(Image& image, u32 width, u32 height, bool source) {
     if (image.image && image.width == width && image.height == height) {
-        return;
+        return true;
+    }
+    if (width > instance.MaxImageDimension2D() || height > instance.MaxImageDimension2D()) {
+        LOG_WARNING(Render_Vulkan, "Shader preset: image {}x{} exceeds device limit", width, height);
+        return false;
     }
     if (image.image) {
         // (Only when the screens are shown at another size)
         scheduler.Finish();
         Destroy(image);
     }
+    const auto format = source ? source_format : OUTPUT_FORMAT;
+    const VkImageUsageFlags transfer =
+        source ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const VkImageCreateInfo image_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -293,38 +366,56 @@ void ShaderPresetRunner::Ensure(Image& image, u32 width, u32 height, vk::Format 
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = static_cast<VkImageUsageFlags>(usage),
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | transfer,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
     const VmaAllocationCreateInfo alloc_info = {
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
     };
     VkImage raw{};
     const VkResult result = vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info,
                                            &raw, &image.allocation, nullptr);
-    ASSERT_MSG(result == VK_SUCCESS, "Shader preset: image of {}x{} failed: {}", width, height,
-               static_cast<int>(result));
+    if (result != VK_SUCCESS) {
+        if (result == VK_ERROR_DEVICE_LOST) {
+            GpuFault::FailDriver("shader preset image", static_cast<int>(result));
+        }
+        LOG_WARNING(Render_Vulkan, "Shader preset: image {}x{} unavailable: {}", width, height,
+                    static_cast<int>(result));
+        return false;
+    }
     image.image = raw;
     const vk::Device device = instance.GetDevice();
-    image.view = device.createImageView(vk::ImageViewCreateInfo{
-        .image = image.image,
-        .viewType = vk::ImageViewType::e2D,
-        .format = format,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    });
-    if (with_framebuffer) {
-        image.framebuffer = device.createFramebuffer(vk::FramebufferCreateInfo{
-            .renderPass = source_pass,
-            .attachmentCount = 1,
-            .pAttachments = &image.view,
-            .width = width,
-            .height = height,
-            .layers = 1,
+    try {
+        image.view = device.createImageView(vk::ImageViewCreateInfo{
+            .image = image.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         });
+        if (source) {
+            image.framebuffer = device.createFramebuffer(vk::FramebufferCreateInfo{
+                .renderPass = source_pass,
+                .attachmentCount = 1,
+                .pAttachments = &image.view,
+                .width = width,
+                .height = height,
+                .layers = 1,
+            });
+        }
+    } catch (const vk::SystemError& error) {
+        Destroy(image);
+        if (error.code().value() == VK_ERROR_DEVICE_LOST) {
+            throw;
+        }
+        LOG_WARNING(Render_Vulkan, "Shader preset: target {}x{} unavailable: {}", width, height,
+                    error.what());
+        return false;
     }
     image.width = width;
     image.height = height;
+    return true;
 }
 
 void ShaderPresetRunner::Destroy(Image& image) {

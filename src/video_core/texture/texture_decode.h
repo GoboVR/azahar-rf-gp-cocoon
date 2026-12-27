@@ -13,6 +13,9 @@ namespace Pica::Texture {
 /// Returns the byte size of a 8*8 tile of the specified texture format.
 size_t CalculateTileSize(TexturingRegs::TextureFormat format);
 
+/// Bytes sampled from one face, including all GPU-addressable mip levels.
+u32 TextureBytes(const TexturingRegs::FullTextureConfig& texture);
+
 struct TextureInfo {
     PAddr physical_address;
     u32 width;

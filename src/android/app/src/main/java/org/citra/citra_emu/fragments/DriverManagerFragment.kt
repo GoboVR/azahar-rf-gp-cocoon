@@ -73,6 +73,8 @@ class DriverManagerFragment : Fragment() {
             binding.root.findNavController().popBackStack()
         }
 
+        binding.retryDriver.setOnClickListener { driverViewModel.retryInstalledDriver() }
+
         binding.buttonInstall.setOnClickListener {
             getDriver.launch(arrayOf("application/zip"))
         }
@@ -95,6 +97,8 @@ class DriverManagerFragment : Fragment() {
         viewLifecycleOwner.lifecycleScope.apply {
             launch {
                 driverViewModel.isDriverReady.collect { ready ->
+                    binding.retryDriver.visibility =
+                        if (ready && GpuDriverHelper.canRetryInstalled) View.VISIBLE else View.GONE
                     if (ready) {
                         binding.driverStatus.text = GpuDriverHelper.statusText()
                         (binding.listDrivers.adapter as DriverAdapter).apply {

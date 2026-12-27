@@ -26,6 +26,7 @@ def part(txt, start, end):
 
 src=read(c/'core.cpp')
 cpp=r"""
+#include <atomic>
 #include <chrono>
 #include <optional>
 #include <mutex>
@@ -38,7 +39,25 @@ cpp=r"""
 #define LOG_ERROR(...)
 using u32=unsigned;
 using u64=unsigned long long;
+namespace Settings {
+struct { struct { bool GetValue() { return false; } } is_new_3ds; } values;
+}
 struct System {
+    std::atomic_bool has_pending_signal{};
+    bool save_requested_paused=false;
+    struct State {
+        bool game_booted{}, is_new_3ds{};
+        int memory_mode{}, has_external_code_patch{}, has_external_exheader{}, extra_bss_size{};
+        int base_code_hash{}, patched_code_hash{}, mod_name{};
+    } state_context, snap;
+    int GetCurrentMemoryMode() { return 0; }
+    struct {
+        void FinishPendingFrame() {}
+        bool IsBoundaryPending() { return false; }
+        void ProcessBoundary() {}
+        bool IsStopRequested() { return false; }
+    } run_ahead;
+    void PassTimeWithoutGame() {}
     enum class Signal {None, Load, Save, Reset, Shutdown};
     enum class SaveStateStatus {NONE, LOADING, SAVING};
     enum class ResultStatus {Success, ShutdownRequested, ErrorSavestate};
@@ -66,8 +85,10 @@ struct System {
         // Model successful publication after shutdown releases the signal lock.
 """+part(src,'        ++state_generation;', '    }\n    return status;')+"""
     }
-"""+part(src,'bool System::SendSignal(', 'System::ResultStatus System::SingleStep').replace('bool System::','bool ').replace('u64 generation)', 'u64 generation=0)',1)+"""
+"""+part(src,'bool System::SendSignal(', 'System::ResultStatus System::SingleStep').replace('bool System::','bool ').replace('u64 generation,', 'u64 generation=0,',1).replace('bool paused_save)', 'bool paused_save=false)',1)+"""
     ResultStatus step() {
+        bool paused_save=false;
+        ResultStatus status=ResultStatus::Success;
         save_failed=false;
 """+part(src,'    Signal signal{Signal::None};','    if (save_state_request_status == SaveStateStatus::LOADING')+part(src,'    } else if (save_state_request_status == SaveStateStatus::SAVING','    // All cores should have executed').replace('    } else if','    if',1)+r"""
         return ResultStatus::Success;

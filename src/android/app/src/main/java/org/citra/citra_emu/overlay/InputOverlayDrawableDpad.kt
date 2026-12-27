@@ -63,6 +63,14 @@ class InputOverlayDrawableDpad(
         trackId = -1
     }
 
+    fun release() {
+        trackId = -1
+        upButtonState = false
+        downButtonState = false
+        leftButtonState = false
+        rightButtonState = false
+    }
+
     fun updateStatus(
         event: MotionEvent,
         pointerIndex: Int,
@@ -94,11 +102,7 @@ class InputOverlayDrawableDpad(
             if (trackId != pointerId) {
                 return false
             }
-            trackId = -1
-            upButtonState = false
-            downButtonState = false
-            leftButtonState = false
-            rightButtonState = false
+            release()
             overlay.hapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE)
             return true
         }

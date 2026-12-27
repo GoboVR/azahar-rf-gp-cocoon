@@ -38,6 +38,8 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_chat"
+                app:strokeWidth="3dp"
+                app:strokeColor="?attr/gpMenuButtonStroke"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -50,6 +52,8 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_moderation"
+                app:strokeWidth="3dp"
+                app:strokeColor="?attr/gpMenuButtonStroke"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -62,6 +66,8 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_leave"
+                app:strokeWidth="3dp"
+                app:strokeColor="?attr/gpMenuFilledStroke"
                 style="@style/Widget.Material3.Button"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

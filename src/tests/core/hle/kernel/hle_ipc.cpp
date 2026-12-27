@@ -2,15 +2,19 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <new>
+#include <stdexcept>
 #include <catch2/catch_test_macros.hpp>
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/ipc.h"
 #include "core/hle/kernel/client_port.h"
+#include "core/hle/kernel/errors.h"
 #include "core/hle/kernel/event.h"
 #include "core/hle/kernel/handle_table.h"
 #include "core/hle/kernel/hle_ipc.h"
 #include "core/hle/kernel/process.h"
+#include "core/hle/kernel/resource_limit.h"
 #include "core/hle/kernel/server_session.h"
 #include "core/hle/kernel/thread.h"
 
@@ -35,6 +39,10 @@ TEST_CASE("Terminated IPC releases the save barrier after worker completion", "[
     }
     SECTION("cross-thread wakeup arrives after Stop") {
         context->RunOnThreadWorker(worker, [](auto&) { return 0; }, reply);
+        worker.WaitForRequests();
+    }
+    SECTION("failed worker's queued wakeup arrives after Stop") {
+        context->RunOnThreadWorker(worker, [](auto&) -> s64 { throw std::bad_alloc{}; }, reply);
         worker.WaitForRequests();
     }
     bool in_flight = false;
@@ -64,6 +72,79 @@ TEST_CASE("Terminated IPC releases the save barrier after worker completion", "[
     }
     CHECK_FALSE(replied);
     CHECK_FALSE(kernel.AreAsyncOperationsPending());
+}
+
+TEST_CASE("IPC workers wake clients and publish only complete results",
+          "[kernel][savestate]") {
+    Core::Timing timing(1, 100);
+    timing.SetCurrentTimer(0);
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    KernelSystem kernel(memory, timing, [] {}, MemoryMode::NewProd, 1);
+    auto process = kernel.CreateProcess(kernel.CreateCodeSet("", 0));
+    process->resource_limit =
+        kernel.ResourceLimit().GetForCategory(ResourceLimitCategory::Application);
+    REQUIRE(process->resource_limit->Reserve(ResourceLimitType::Thread, 1));
+    MemoryRef code{std::make_shared<BufferMem>(Memory::CITRA_PAGE_SIZE)};
+    auto mapping = process->vm_manager.MapBackingMemory(
+        Memory::HEAP_VADDR, code, Memory::CITRA_PAGE_SIZE, MemoryState::Private);
+    REQUIRE(mapping.Code() == ResultSuccess);
+    auto created =
+        kernel.CreateThread("IPC client", Memory::HEAP_VADDR, 32, 0, 0, 0, process, false);
+    REQUIRE(created.Code() == ResultSuccess);
+    auto thread = *created;
+    auto [server, client] = kernel.CreateSessionPair();
+    auto context = std::make_shared<HLERequestContext>(kernel, std::move(server), thread);
+    context->CommandBuffer()[0] = IPC::MakeHeader(0x802, 2, 2);
+    int replies = 0;
+    const auto reply = [&](HLERequestContext& ctx) {
+        ++replies;
+        ctx.CommandBuffer()[0] = IPC::MakeHeader(0x802, 1, 0);
+        ctx.CommandBuffer()[1] = ResultSuccess.raw;
+    };
+    auto timer = timing.GetTimer(0);
+    timer->Advance();
+    const auto next_event = timer->GetNextEventTime();
+    Result expected = ResultUnknown;
+    SECTION("host-only async task fails") {
+        context->RunAsync([](auto&) -> s64 { throw std::runtime_error("failed read"); }, reply,
+                          true, false);
+        CHECK_FALSE(kernel.AreAsyncMemoryOperationsPending());
+    }
+    SECTION("file worker fails") {
+        Common::ThreadWorker worker(1, "IPC test");
+        context->RunOnThreadWorker(worker, [](auto&) -> s64 { throw std::bad_alloc{}; }, reply);
+        worker.WaitForRequests();
+        CHECK(kernel.AreAsyncMemoryOperationsPending());
+        expected = ResultOutOfMemory;
+    }
+    SECTION("successful task") {
+        context->RunAsync([](auto&) { return 0; }, reply);
+        expected = ResultSuccess;
+    }
+    REQUIRE(kernel.AreAsyncOperationsPending());
+    // The worker reads the current timer to schedule its wakeup. Wait for the
+    // queued event before advancing that timer.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (timer->GetNextEventTime() == next_event && std::chrono::steady_clock::now() < deadline) {
+        timer->MoveEvents();
+        std::this_thread::yield();
+    }
+    REQUIRE(timer->GetNextEventTime() != next_event);
+    for (int i = 0; i < 3; ++i) {
+        timer->SetNextSlice();
+        timer->AddTicks(timer->GetDowncount());
+        timer->Advance();
+    }
+    REQUIRE_FALSE(kernel.AreAsyncOperationsPending());
+    CHECK_FALSE(kernel.AreAsyncMemoryOperationsPending());
+    CHECK(thread->status == ThreadStatus::Ready);
+    CHECK_FALSE(thread->wakeup_callback);
+    CHECK(replies == (expected == ResultSuccess ? 1 : 0));
+    std::array<u32_le, 2> response{};
+    memory.ReadBlock(*process, thread->GetCommandBufferAddress(), response.data(), sizeof(response));
+    CHECK(response[0] == IPC::MakeHeader(0x802, 1, 0));
+    CHECK(response[1] == expected.raw);
 }
 
 TEST_CASE("Restore starts a new performance interval", "[core][savestate]") {

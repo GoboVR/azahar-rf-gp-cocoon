@@ -6,11 +6,14 @@ package org.citra.citra_emu.utils
 
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
@@ -19,6 +22,7 @@ import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
 import org.citra.citra_emu.utils.FileUtil.inputStream
+import org.citra.citra_emu.utils.FileUtil.outputStream
 
 object GpuDriverHelper {
     private const val META_JSON_FILENAME = "meta.json"
@@ -44,6 +48,21 @@ object GpuDriverHelper {
     private fun sourceId(uri: Uri): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(uri.toString().toByteArray()).joinToString("") { "%02x".format(it) }
 
+    private fun matchesSource(source: String?, uri: Uri): Boolean {
+        if (source == null || source == sourceId(uri)) return true
+        if (uri.scheme != "file") return false
+        // 1.1.2 recorded the same ZIP through the selected SAF tree. Only the
+        // external storage provider uses volume-relative paths as document IDs.
+        val tree = PermissionsHandler.citraDirectory
+        if (tree.authority != "com.android.externalstorage.documents") return false
+        val root = DocumentsContract.getTreeDocumentId(tree).trimEnd('/')
+        val prefix = if (root.endsWith(':')) root else "$root/"
+        val legacy = DocumentsContract.buildDocumentUriUsingTree(
+            tree, "${prefix}gpu_drivers/${uri.lastPathSegment}"
+        )
+        return source == sourceId(legacy)
+    }
+
     private data class Active(
         val requested: GpuDriverMetadata?,
         val builtIn: Boolean,
@@ -62,7 +81,22 @@ object GpuDriverHelper {
 
     val driverStoragePath: DocumentFile
         get() {
-            // Bypass directory initialization checks
+            val rawRoot = DirectoryInitialization.userRootRawDir()
+            if (rawRoot != null) {
+                val dir = File(rawRoot, "gpu_drivers")
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                return DocumentFile.fromFile(dir)
+            }
+            val dirUri = CitraApplication.documentsTree.folderUriHelper(
+                "/gpu_drivers",
+                createIfNotExists = true
+            )
+            if (dirUri != null) {
+                DocumentFile.fromTreeUri(CitraApplication.appContext, dirUri)?.let { return it }
+            }
+            // Fallback if documentsTree root isn't initialized yet
             val root = DocumentFile.fromTreeUri(
                 CitraApplication.appContext,
                 Uri.parse(DirectoryInitialization.userPath)
@@ -78,8 +112,12 @@ object GpuDriverHelper {
         Log.error("[GP-Driver] $it")
     }
 
+    private var firstInitialization = true
+
     @Synchronized
     fun initializeDriverParameters(retry: Boolean = false) {
+        val coldStart = firstInitialization
+        firstInitialization = false
         try {
             // Initialize the file redirection directory.
             fileRedirectionPath =
@@ -94,12 +132,12 @@ object GpuDriverHelper {
 
         // Recover a process exit between moving the old selection and committing the new one.
         if (!selection().recover()) {
-            Log.error("[GP-Driver] Cannot recover previous GPU driver")
             hookLibPath = CitraApplication.appContext.applicationInfo.nativeLibraryDir + "/"
             val loader = NativeLibrary.initializeGpuDriver(
                 hookLibPath, driverInstallationPath, null, fileRedirectionPath, false, false
             )
             active = Active(null, false, DriverTrial.Result(loader, DriverTrial.Issue.STORAGE))
+            Log.error("[GP-Driver] requested=unknown loader=$loader issue=STORAGE recovery=pending")
             return
         }
         initializeDirectories()
@@ -140,8 +178,8 @@ object GpuDriverHelper {
             val key = if (builtIn) build else {
                 "$build ${driver.version} ${library.name} ${library.length()} ${library.lastModified()}"
             }
-            DriverTrial.load(record, key, retry, ::system) { probe ->
-                Log.info("[GP-Driver] candidate probe=$probe retry=$retry")
+            DriverTrial.load(record, key, retry, ::system, coldStart) { probe ->
+                Log.info("[GP-Driver] candidate probe=$probe retry=$retry cold_start=$coldStart")
                 NativeLibrary.initializeGpuDriver(
                     hookLibPath, directory, driver.libraryName, fileRedirectionPath, probe,
                     builtIn || library.name.contains("freedreno", ignoreCase = true) ||
@@ -212,7 +250,7 @@ object GpuDriverHelper {
         }
         val drivers: MutableList<Pair<Uri, GpuDriverMetadata>> =
             driverZips
-                .filter { it.isFile }
+                .filter { it.isFile && !it.uri.lastPathSegment.orEmpty().startsWith(".gp-import-") }
                 .mapNotNull {
                     val metadata = try {
                         getMetadataFromZip(it.inputStream())
@@ -257,19 +295,33 @@ object GpuDriverHelper {
     }
 
     fun copyDriverToExternalStorage(driverUri: Uri, expected: GpuDriverMetadata): DocumentFile? {
-        // Ensure we have directories.
         initializeDirectories()
-
-        // Copy the zip file URI to user data
-        val copiedFile =
-            FileUtil.copyToExternalStorage(driverUri, driverStoragePath) ?: return null
-
-        val copied = getMetadataFromZip(copiedFile.inputStream())
-        if (copied != expected || !isValidPackage(copied)) {
-            copiedFile.delete()
-            return null
+        val dir = driverStoragePath
+        // Different packages can have the same picker name, even while one awaits deletion.
+        val name = "driver-${UUID.randomUUID()}.zip"
+        val temp = if (dir.uri.scheme == "file") {
+            File.createTempFile(".gp-import-", ".part", File(dir.uri.path ?: return null))
+        } else null
+        // SAF providers need not support renames. Always create a new document there.
+        val file = if (temp != null) DocumentFile.fromFile(temp)
+                   else dir.createFile("application/zip", name) ?: return null
+        var published = false
+        try {
+            driverUri.inputStream().use { input ->
+                file.outputStream().use { output -> input.copyTo(output) }
+            }
+            val copied = getMetadataFromZip(file.inputStream())
+            if (copied != expected || !isValidPackage(copied)) return null
+            val result = if (temp == null) file else {
+                val target = File(temp.parentFile, name)
+                Files.move(temp.toPath(), target.toPath())
+                DocumentFile.fromFile(target)
+            }
+            published = true
+            return result
+        } finally {
+            if (!published) file.delete()
         }
-        return copiedFile
     }
 
     /** Validate the extracted files before replacing any active selection. */
@@ -375,7 +427,11 @@ object GpuDriverHelper {
             DriverTrial.Issue.INTERRUPTED -> R.string.gp_driver_interrupted
             DriverTrial.Issue.FAILED -> R.string.gp_driver_failed
             DriverTrial.Issue.INVALID -> R.string.gp_driver_invalid
-            DriverTrial.Issue.STORAGE -> R.string.gp_driver_storage
+            DriverTrial.Issue.STORAGE -> if (state.requested == null) {
+                R.string.gp_driver_recovery
+            } else {
+                R.string.gp_driver_storage
+            }
             DriverTrial.Issue.NONE -> null
         }
         val device = NativeLibrary.lastVulkanDevice()
@@ -398,7 +454,7 @@ object GpuDriverHelper {
             DriverTrial.SYSTEM -> driver.first == SYSTEM_DRIVER
             DriverTrial.REQUESTED -> state.builtIn == (driver.first == BUILT_IN_DRIVER) &&
                 driver.second == state.actual &&
-                (state.source == null || state.source == sourceId(driver.first))
+                matchesSource(state.source, driver.first)
             else -> false
         }
     }
@@ -407,11 +463,35 @@ object GpuDriverHelper {
         val state = active
         return state.requested != null && state.result.loader != DriverTrial.REQUESTED &&
             !state.builtIn && driver.second == state.requested &&
-            (state.source == null || state.source == sourceId(driver.first))
+            matchesSource(state.source, driver.first)
+    }
+
+    val canRetryInstalled: Boolean
+        get() = when (active.result.issue) {
+            DriverTrial.Issue.INTERRUPTED, DriverTrial.Issue.FAILED -> true
+            else -> false
+        }
+
+    @Synchronized
+    fun retryInstalled(): Boolean {
+        if (!canRetryInstalled) return false
+        initializeDriverParameters(retry = true)
+        return active.result.loader == DriverTrial.REQUESTED
     }
 
     val isFallback: Boolean
         get() = active.requested != null && active.result.loader != DriverTrial.REQUESTED
+
+    fun startupWarning(): String? {
+        val context = CitraApplication.appContext
+        return when {
+            isFallback -> context.getString(R.string.gp_driver_fallback, currentDriverLabel)
+            active.requested == null && active.result.issue == DriverTrial.Issue.STORAGE ->
+                context.getString(R.string.gp_driver_active, currentDriverLabel) + "\n" +
+                    context.getString(R.string.gp_driver_recovery)
+            else -> null
+        }
+    }
 
     @Synchronized
     fun initializeDirectories() {

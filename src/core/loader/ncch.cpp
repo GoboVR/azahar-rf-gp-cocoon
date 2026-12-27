@@ -274,7 +274,8 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
                                {segment(codeset->CodeSegment()), segment(codeset->RODataSegment()),
                                 segment(codeset->DataSegment())},
                                code, std::move(post_ext_bps_code), own_data_size, std::move(patch),
-                               mod_applied ? mod_stretches : std::vector<BootCode::Stretch>{});
+                               mod_applied ? mod_stretches : std::vector<BootCode::Stretch>{},
+                               ext_info.applied, overlay_ncch->HasExHeaderOverride());
             } else {
                 std::vector<BootCode::Stretch> written = ext_info.ips_stretches;
                 if (mod_applied) {
@@ -284,7 +285,8 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
                                {segment(codeset->CodeSegment()), segment(codeset->RODataSegment()),
                                 segment(codeset->DataSegment())},
                                code, std::move(cartridge_code), own_data_size, std::move(patch),
-                               std::move(written));
+                               std::move(written), ext_info.applied,
+                               overlay_ncch->HasExHeaderOverride());
             }
         }
 
@@ -613,8 +615,8 @@ AppLoader::LoaderFileInfo AppLoader_NCCH::GetLoaderFileInfo() {
         reinterpret_cast<Service::AM::TitleInfo*>(title_info_vec.data());
     title_info->tid = base_ncch.ncch_header.program_id;
     title_info->version = base_ncch.ncch_header.version;
-    title_info->size =
-        base_ncch.ncch_header.content_size * base_ncch.ncch_header.GetContentUnitSize();
+    title_info->size = static_cast<u64>(base_ncch.ncch_header.content_size) *
+                       base_ncch.ncch_header.GetContentUnitSize();
     title_info->unused = title_info->type = 0;
     info.default_metadata.emplace("titleinfo", title_info_vec);
 

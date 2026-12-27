@@ -708,10 +708,15 @@ FrameWindow RecentFrames(const Ring<FrameSample, 256>& frames, Clock::time_point
     return window;
 }
 
-/// Summary of recent hitches. The mutex of the shared state must be held.
-void SummarizeAudio(std::string& text, Clock::time_point now);
+enum class SummaryMode { Preview, Publish };
 
-std::string Summarize(Clock::time_point now) {
+/// Caller holds shared.mutex. Only the periodic log closes the counting interval.
+std::string Summarize(Clock::time_point now, SummaryMode mode) {
+    const bool publish = mode == SummaryMode::Publish;
+    const auto read_counter = [publish](auto& counter) {
+        return publish ? counter.exchange(0, std::memory_order_relaxed)
+                       : counter.load(std::memory_order_relaxed);
+    };
     if (shared.vblanks.Size() == 0) {
         return "hitches: waiting for frames";
     }
@@ -850,7 +855,10 @@ std::string Summarize(Clock::time_point now) {
     // What is counted between two summaries is counted over all the VBlanks between them, not
     // only over those the window holds
     const double counted_vblanks =
-        static_cast<double>(std::max<u64>(std::exchange(shared.vblanks_since_summary, 0), 1));
+        static_cast<double>(std::max<u64>(shared.vblanks_since_summary, 1));
+    if (publish) {
+        shared.vblanks_since_summary = 0;
+    }
     CategoryTimes sums{};
     Nanos wall_sum = 0;
     Nanos wall_max = 0;
@@ -927,9 +935,7 @@ std::string Summarize(Clock::time_point now) {
     {
         std::array<double, static_cast<std::size_t>(GpuCall::Count)> calls;
         for (std::size_t i = 0; i < calls.size(); i++) {
-            calls[i] =
-                static_cast<double>(Detail::GpuCalls()[i].exchange(0, std::memory_order_relaxed)) /
-                counted_vblanks;
+            calls[i] = static_cast<double>(read_counter(Detail::GpuCalls()[i])) / counted_vblanks;
         }
         const auto of = [&](GpuCall call) { return calls[static_cast<std::size_t>(call)]; };
         fmt::format_to(out,
@@ -945,10 +951,10 @@ std::string Summarize(Clock::time_point now) {
                        of(GpuCall::MemoryReadNewer), of(GpuCall::MemoryWriteSurface));
         {
             Detail::CommandListWords& called = Detail::CalledListWords();
-            const u64 called_words = called.words.exchange(0, std::memory_order_relaxed);
-            const u64 called_same = called.same.exchange(0, std::memory_order_relaxed);
-            const u32 called_lists = called.lists.exchange(0, std::memory_order_relaxed);
-            const u32 called_identical = called.identical.exchange(0, std::memory_order_relaxed);
+            const u64 called_words = read_counter(called.words);
+            const u64 called_same = read_counter(called.same);
+            const u32 called_lists = read_counter(called.lists);
+            const u32 called_identical = read_counter(called.identical);
             if (called_words != 0 && called_lists != 0) {
                 fmt::format_to(out,
                                "\nlists called from them: {:.1f} KiB a vblank; {:.0f}% of their "
@@ -962,8 +968,7 @@ std::string Summarize(Clock::time_point now) {
         {
             std::array<double, static_cast<std::size_t>(DrawSite::Count)> sites;
             for (std::size_t i = 0; i < sites.size(); i++) {
-                sites[i] = static_cast<double>(
-                    Detail::DrawSites()[i].exchange(0, std::memory_order_relaxed));
+                sites[i] = static_cast<double>(read_counter(Detail::DrawSites()[i]));
             }
             const auto site_count = [&](DrawSite what) { return sites[static_cast<std::size_t>(what)]; };
             const double draws = site_count(DrawSite::Draws);
@@ -986,10 +991,10 @@ std::string Summarize(Clock::time_point now) {
             }
         }
         Detail::CommandListWords& list_words = Detail::ListWords();
-        const u64 words = list_words.words.exchange(0, std::memory_order_relaxed);
-        const u64 same = list_words.same.exchange(0, std::memory_order_relaxed);
-        const u32 lists = list_words.lists.exchange(0, std::memory_order_relaxed);
-        const u32 identical = list_words.identical.exchange(0, std::memory_order_relaxed);
+        const u64 words = read_counter(list_words.words);
+        const u64 same = read_counter(list_words.same);
+        const u32 lists = read_counter(list_words.lists);
+        const u32 identical = read_counter(list_words.identical);
         if (words != 0 && lists != 0) {
             fmt::format_to(out,
                            "\ncommand lists: {:.1f} KiB a vblank; {:.0f}% of their words are as "
@@ -1005,11 +1010,9 @@ std::string Summarize(Clock::time_point now) {
         std::array<double, static_cast<std::size_t>(PixelMove::Count)> times;
         double all = 0;
         for (std::size_t i = 0; i < megapixels.size(); i++) {
-            megapixels[i] = static_cast<double>(
-                                Detail::PixelMoves()[i].exchange(0, std::memory_order_relaxed)) /
-                            1e6 / counted_vblanks;
-            times[i] = static_cast<double>(
-                           Detail::PixelMoveCounts()[i].exchange(0, std::memory_order_relaxed)) /
+            megapixels[i] = static_cast<double>(read_counter(Detail::PixelMoves()[i])) / 1e6 /
+                            counted_vblanks;
+            times[i] = static_cast<double>(read_counter(Detail::PixelMoveCounts()[i])) /
                        counted_vblanks;
             if (static_cast<PixelMove>(i) != PixelMove::Spared) {
                 all += megapixels[i];
@@ -1033,10 +1036,10 @@ std::string Summarize(Clock::time_point now) {
         // 16-bit ones are held by the host as RGBA8, and the host's texture caches see that
         std::string line;
         for (auto& use : Detail::TextureUses()) {
-            const u64 binds = use.binds.exchange(0, std::memory_order_relaxed);
-            const u32 distinct = use.distinct.exchange(0, std::memory_order_relaxed);
-            const u64 host = use.host_bytes.exchange(0, std::memory_order_relaxed);
-            const u64 guest = use.guest_bytes.exchange(0, std::memory_order_relaxed);
+            const u64 binds = read_counter(use.binds);
+            const u32 distinct = read_counter(use.distinct);
+            const u64 host = read_counter(use.host_bytes);
+            const u64 guest = read_counter(use.guest_bytes);
             const char* const name = use.name.load(std::memory_order_relaxed);
             if (binds == 0 || !name) {
                 continue;
@@ -1047,17 +1050,19 @@ std::string Summarize(Clock::time_point now) {
                            static_cast<double>(host) / (1 << 20),
                            static_cast<double>(guest) / (1 << 20));
         }
-        Detail::SummaryNumber().fetch_add(1, std::memory_order_relaxed);
+        if (publish) {
+            Detail::SummaryNumber().fetch_add(1, std::memory_order_relaxed);
+        }
         if (!line.empty()) {
             fmt::format_to(out, "\ntextures sampled, by format: draws a vblank (textures since the "
                                 "last summary, their size as held, as on the console): {}",
                            line);
         }
         auto& lit = Detail::Lighting();
-        const u32 lit_draws = lit.draws.exchange(0, std::memory_order_relaxed);
-        const u32 lights = lit.lights.exchange(0, std::memory_order_relaxed);
-        const u32 colourless = lit.colourless.exchange(0, std::memory_order_relaxed);
-        const u32 with_colourless = lit.draws_with_colourless.exchange(0, std::memory_order_relaxed);
+        const u32 lit_draws = read_counter(lit.draws);
+        const u32 lights = read_counter(lit.lights);
+        const u32 colourless = read_counter(lit.colourless);
+        const u32 with_colourless = read_counter(lit.draws_with_colourless);
         if (lit_draws != 0) {
             fmt::format_to(out,
                            "\nlit draws: {:.1f} a vblank with {:.1f} lights each; {:.1f} of the "
@@ -1068,8 +1073,8 @@ std::string Summarize(Clock::time_point now) {
                            100.0 * with_colourless / lit_draws);
         }
         auto& clears = Detail::Clears();
-        const u32 clear_draws = clears.draws.exchange(0, std::memory_order_relaxed);
-        const u64 clear_pixels = clears.pixels.exchange(0, std::memory_order_relaxed);
+        const u32 clear_draws = read_counter(clears.draws);
+        const u64 clear_pixels = read_counter(clears.pixels);
         if (clear_draws != 0) {
             fmt::format_to(out, "\ndraws done as clears: {:.1f} a vblank, {:.2f} million pixels",
                            static_cast<double>(clear_draws) / counted_vblanks,
@@ -1082,7 +1087,7 @@ std::string Summarize(Clock::time_point now) {
             "texture",      "other source",        "",              ""};
         std::string area_line;
         for (std::size_t i = 0; i < clears.full_area.size(); i++) {
-            const u32 n = clears.full_area[i].exchange(0, std::memory_order_relaxed);
+            const u32 n = read_counter(clears.full_area[i]);
             if (n != 0) {
                 fmt::format_to(std::back_inserter(area_line), "{}{} {:.1f}",
                                area_line.empty() ? "" : ", ", WHY[i],
@@ -1105,7 +1110,6 @@ std::string Summarize(Clock::time_point now) {
             fmt::format_to(out, " of the {}x asked for", shared.host_gpu.asked_scale);
         }
     }
-    SummarizeAudio(text, now);
     return text;
 }
 
@@ -1500,13 +1504,14 @@ void EndVBlank() {
         }
         if (now - shared.last_summary >= SUMMARY_INTERVAL) {
             shared.last_summary = now;
-            summary = Summarize(now);
+            summary = Summarize(now, SummaryMode::Publish);
         }
     }
     if (!hitch_line.empty()) {
         LOG_INFO(Common, "{}", hitch_line);
     }
     if (!summary.empty()) {
+        SummarizeAudio(summary, now);
         LogLines(summary);
         // What the system was doing meanwhile: a clock held down or a hot device explains a
         // slow stretch that nothing in the emulator does
@@ -1749,8 +1754,14 @@ std::string OverlayText() {
     if (!IsEnabled()) {
         return {};
     }
-    std::scoped_lock lock{shared.mutex};
-    return Summarize(Clock::now());
+    std::string text;
+    const auto now = Clock::now();
+    {
+        std::scoped_lock lock{shared.mutex};
+        text = Summarize(now, SummaryMode::Preview);
+    }
+    SummarizeAudio(text, now);
+    return text;
 }
 
 } // namespace Common::Hitches

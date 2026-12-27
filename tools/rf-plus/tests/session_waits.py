@@ -120,12 +120,12 @@ code += "\n    }\n};\n" + part(raster, "void RasterizerVulkan::InspectFontTables
 code += r"""
 bool deferred=false;
 void reserve() {
-    struct { void ReserveFontRetirement(size_t) {throw std::bad_alloc{};} } runtime;
+    struct { void ReserveUiRetirement(size_t) {throw std::bad_alloc{};} } runtime;
     struct { size_t size() {return 4;} } images;
     struct { void Defer(int){deferred=true;} } policy;
     int frame=1;
 """
-code += part(font, "    try {\n        // Include both", "    auto image = Surface::TryCreateFontMask")
+code += part(font, "    try {\n        // Include both", "    auto image = Surface::TryCreateUiAtlas")
 code += r"""
     assert(false);
 }

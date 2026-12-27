@@ -146,8 +146,7 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 )") DECLARE_KEY(cpu_clock_percentage) BOOST_HANA_STRING(R"(
 
 [Renderer]
-# Whether to render using OpenGL
-# 1: OpenGL ES, 2: Vulkan (default)
+# Legacy preference. GP for Android uses Vulkan without rewriting this value.
 )") DECLARE_KEY(graphics_api) BOOST_HANA_STRING(R"(
 
 # Whether to compile shaders on multiple worker threads (Vulkan only)
@@ -184,7 +183,7 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Overrides the sampling filter used by games. This can be useful in certain
 # cases with poorly behaved games when upscaling.
 # 0 (default): Game Controlled, 1: Nearest Neighbor, 2: Linear
-# Vulkan 2D sprites: 3: Smart, 4: Sharp Bilinear. Other draws follow the game.
+# Vulkan 2D sprites: 3: Smart, 4: Sharp Bilinear, 5: GP Smart Enhancement.
 )") DECLARE_KEY(texture_sampling) BOOST_HANA_STRING(R"(
 
 # Shows every image the emulation produces, in order and at an even pace. When off, a newer
@@ -195,6 +194,15 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Limits the frames ahead of the GPU. May decrease latency, but may also decrease performance for some systems.
 # 0 (default): Off, 1: On
 )") DECLARE_KEY(use_limit_frames_ahead_of_gpu) BOOST_HANA_STRING(R"(
+
+# Controls how display pacing balances input latency against hitch tolerance.
+# 0 (default): Standard, 1: Low-latency (Auto Frame Delay),
+# 2: Ultra-low-latency (Direct front-buffer scanout on 60 Hz / >=120 Hz Android 13+; auto-fallback)
+)") DECLARE_KEY(latency_mode) BOOST_HANA_STRING(R"(
+
+# Run-Ahead input latency reduction (lazy rollback + dirty-page RAM undo log)
+# 0 (default): Off, 1: 1 Frame (Experimental)
+)") DECLARE_KEY(run_ahead_frames) BOOST_HANA_STRING(R"(
 
 # Skips display of duplicated frames in 30 fps games
 # 0: Off, 1 (default): On
@@ -285,7 +293,7 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 
 # How the screens are brought to the size they are shown in, where that is larger than they are drawn
 # 0 (default): Filtered as said above, 1: Snapdragon Game Super Resolution 1 (Vulkan only),
-# 2: The same with edge direction, 3: Linear filtering, sharpened, 4: Cubic filtering
+# 2: The same with edge direction, 3: Linear filtering, sharpened, 4: Cubic filtering, 5: Smooth pixels
 )") DECLARE_KEY(screen_upscaling) BOOST_HANA_STRING(R"(
 
 # How much that sharpens, in percent

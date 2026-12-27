@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include "common/common_types.h"
 
 namespace VideoCore {
@@ -30,7 +31,7 @@ static constexpr u32 MortonInterleave(u32 x, u32 y) {
 /**
  * Calculates the offset of the position of the pixel in Morton order
  */
-static inline u32 GetMortonOffset(u32 x, u32 y, u32 bytes_per_pixel) {
+static constexpr u32 GetMortonOffset(u32 x, u32 y, u32 bytes_per_pixel) {
     // Images are split into 8x8 tiles. Each tile is composed of four 4x4 subtiles each
     // of which is composed of four 2x2 subtiles each of which is composed of four texels.
     // Each structure is embedded into the next-bigger one in a diagonal pattern, e.g.
@@ -59,6 +60,46 @@ static inline u32 GetMortonOffset(u32 x, u32 y, u32 bytes_per_pixel) {
     const unsigned int offset = coarse_x * block_height;
 
     return (i + offset) * bytes_per_pixel;
+}
+
+struct TransferOutput {
+    PAddr addr;
+    u32 width;
+    u32 height;
+    u32 size;   // Payload bytes.
+    u32 extent; // Through the last byte touched, including gaps.
+    bool partial_tiles;
+};
+
+constexpr u64 DisplayExtent(u32 width, u32 height, u32 stride, u32 bpp, bool tiled) {
+    if (!width || !height)
+        return 0;
+    if (!tiled)
+        return (u64{height - 1} * stride + width) * bpp;
+    // Morton offsets increase in each axis inside a tile. With a narrow stride
+    // the end of the last complete tile row can exceed the final partial row.
+    const auto end = [=](u32 y) {
+        return u64{y & ~7u} * stride * bpp + GetMortonOffset(width - 1, y, bpp) + bpp;
+    };
+    const u32 last = height - 1;
+    const u32 row = last & ~7u;
+    return row ? std::max(end(last), end(row - 1)) : end(last);
+}
+
+// Hardware skews a flipped, cropped transfer by the original line padding, even when
+// downsampling. The address shift uses the unscaled dimensions, the payload does not.
+constexpr TransferOutput DisplayOutput(PAddr base, u32 input_width, u32 width, u32 height,
+                                       u32 bpp, bool skew, bool half_x, bool half_y, bool tiled) {
+    if (skew && height != 0)
+        base += (input_width - width) * (height - 1) * bpp;
+    width >>= half_x;
+    height >>= half_y;
+    const bool partial = tiled && ((width | height) & 7u) != 0;
+    const u64 size = u64{width} * height * bpp;
+    const u64 extent = partial ? DisplayExtent(width, height, width, bpp, true) : size;
+    if (extent > 0xffffffffULL || size > 0xffffffffULL)
+        return {};
+    return {base, width, height, static_cast<u32>(size), static_cast<u32>(extent), partial};
 }
 
 } // namespace VideoCore

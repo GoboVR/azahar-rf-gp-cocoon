@@ -9,10 +9,14 @@
 #include <istream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <boost/archive/binary_iarchive.hpp>
+#include <boost/archive/binary_oarchive.hpp>
+#include <boost/serialization/unique_ptr.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #if !defined(_WIN32)
@@ -20,6 +24,7 @@
 #include <unistd.h>
 #endif
 
+#include "common/external_content.h"
 #include "common/file_derived.h"
 #include "common/file_util.h"
 #include "common/string_util.h"
@@ -28,6 +33,33 @@
 #include "core/file_sys/path_parser.h"
 #include "core/file_sys/romfs_reader.h"
 #include "core/file_sys/savedata_archive.h"
+
+TEST_CASE("External CIA state paths survive descriptor reuse", "[common][savestate]") {
+    using namespace FileUtil;
+    const auto original = GetCurrentRomPath();
+    SetCurrentRomPath("fd://3");
+    SetExternalContent(ContentRole::Update, "fd://30", 91);
+    SetExternalContent(ContentRole::Dlc, "fd://31", 42);
+    const auto saved = GetExternalContentIds();
+    const auto rom = SerializePath("fd://3", true);
+    const auto update = SerializePath("fd://30", true);
+    const auto dlc = SerializePath("fd://31", true);
+    SetCurrentRomPath("fd://31");
+    CHECK_FALSE(MatchesExternalContent(saved));
+    CHECK(MatchesExternalContent({}));
+    CHECK_THROWS(SerializePath(update, false));
+    CHECK_THROWS(SerializePath("fd://31", false));
+    CHECK_THROWS(SerializePath("fd://30", true));
+    SetExternalContent(ContentRole::Dlc, "fd://30", 42);
+    SetExternalContent(ContentRole::Update, "fd://12", 92);
+    CHECK_FALSE(MatchesExternalContent(saved));
+    SetExternalContent(ContentRole::Update, "fd://12", 91);
+    CHECK(MatchesExternalContent(saved));
+    CHECK(SerializePath(update, false) == "fd://12");
+    CHECK(SerializePath(dlc, false) == "fd://30");
+    CHECK(SerializePath(rom, false) == "fd://31");
+    SetCurrentRomPath(original);
+}
 
 TEST_CASE("SplitFilename83 Sanity", "[common]") {
     std::string filename = "long_ass_file_name.cci";
@@ -186,12 +218,17 @@ TEST_CASE("RomFS rejects failed reads without caching bad pages", "[core][file_s
         const auto count = io.reads;
         CHECK(reader.ReadFile(8192, 4, out.data()) == 4);
         CHECK(io.reads == count);
-        CHECK(reader.CacheReady(16384, 8192));
+        // Cold pages must go to the worker. A request larger than one page
+        // bypasses the cache even when the last page is clipped by EOF.
+        CHECK_FALSE(reader.CacheReady(16384, 8192));
         CHECK_FALSE(reader.CacheReady(16384, out.size()));
         CHECK(reader.ReadFile(16384, out.size(), out.data()) == 17);
         CHECK(io.reads == count + 1);
         const auto tail = out;
+        CHECK_FALSE(reader.CacheReady(16384, 20));
         CHECK(reader.ReadFile(16384, 20, out.data()) == 17);
+        CHECK(reader.CacheReady(16384, 8192));
+        CHECK(reader.CacheReady(16383, 8192));
         CHECK(io.reads == count + 2);
         CHECK(std::equal(tail.begin(), tail.begin() + 17, out.begin()));
         CHECK(reader.ReadFile(16383, 8192, out.data()) == 18);
@@ -387,6 +424,181 @@ TEST_CASE("Z3DSReadIOFile concurrent OpenCopy over dup'd fd:// handles", "[commo
 #endif
     }
 
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("DirectRomFSReader CacheReady accuracy and concurrent thread-safety", "[common]") {
+    const auto dir = std::filesystem::temp_directory_path() / "azahar_test_romfs_reader";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "romfs.bin").string();
+
+    // 320 KiB + 137 bytes (non-page-aligned tail, larger than the 256 KiB cache)
+    constexpr std::size_t TOTAL_SIZE = 320 * 1024 + 137;
+    std::vector<u8> ground_truth(TOTAL_SIZE);
+    for (std::size_t i = 0; i < TOTAL_SIZE; ++i) {
+        ground_truth[i] = static_cast<u8>((i * 131u + 17u) & 0xFFu);
+    }
+    {
+        FileUtil::IOFile out(path, "wb");
+        REQUIRE(out.IsOpen());
+        REQUIRE(out.WriteBytes(ground_truth.data(), ground_truth.size()) == ground_truth.size());
+    }
+
+    auto io = std::make_unique<FileUtil::IOFile>(path, "rb");
+    REQUIRE(io->IsOpen());
+    FileSys::DirectRomFSReader reader(std::move(io));
+
+    // Zero-length & past-EOF are immediately ready; >8 KiB always bypasses cache.
+    REQUIRE(reader.CacheReady(0, 0));
+    REQUIRE(reader.CacheReady(TOTAL_SIZE, 64));
+    REQUIRE_FALSE(reader.CacheReady(0, 8193));
+
+    // Cold small read reports CacheReady == false, then true after populating the page.
+    REQUIRE_FALSE(reader.CacheReady(0x1F00, 0x200)); // straddles page 0 and page 1
+    std::array<u8, 0x200> span_buf{};
+    REQUIRE(reader.ReadFile(0x1F00, 0x200, span_buf.data()) == 0x200);
+    REQUIRE(std::memcmp(span_buf.data(), ground_truth.data() + 0x1F00, 0x200) == 0);
+    REQUIRE(reader.CacheReady(0x1F00, 0x200));
+    REQUIRE(reader.CacheReady(0x0000, 0x2000));
+    REQUIRE(reader.CacheReady(0x2000, 0x2000));
+    REQUIRE_FALSE(reader.CacheReady(0x4000, 0x10));
+
+    // Tail read past EOF clamps cleanly.
+    std::array<u8, 256> tail_buf{};
+    REQUIRE(reader.ReadFile(TOTAL_SIZE - 50, 256, tail_buf.data()) == 50);
+    REQUIRE(std::memcmp(tail_buf.data(), ground_truth.data() + TOTAL_SIZE - 50, 50) == 0);
+
+    // Multi-threaded stress: mix concurrent CacheReady, small cached reads, straddling reads,
+    // and large >8 KiB uncached reads.
+    std::atomic<u32> mismatches{0};
+    auto worker = [&](u32 seed) {
+        std::vector<u8> buf(16384);
+        u32 rng = seed;
+        for (int iter = 0; iter < 300; ++iter) {
+            rng = rng * 1664525u + 1013904223u;
+            const std::size_t len = (iter % 5 == 0) ? (8193u + (rng % 4096u)) : (1u + (rng % 8192u));
+            rng = rng * 1664525u + 1013904223u;
+            const std::size_t off = rng % (TOTAL_SIZE - 1);
+            const std::size_t expected = std::min(len, TOTAL_SIZE - off);
+            (void)reader.CacheReady(off, len);
+            const std::size_t got = reader.ReadFile(off, len, buf.data());
+            if (got != expected ||
+                std::memcmp(buf.data(), ground_truth.data() + off, expected) != 0) {
+                mismatches.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (u32 t = 0; t < 4; ++t) {
+        threads.emplace_back(worker, 0x1001u * (t + 1));
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    REQUIRE(mismatches.load() == 0);
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("SubIOFile serialization reconciles Z3DS compression changes", "[common]") {
+    const auto dir = std::filesystem::temp_directory_path() / "azahar_test_subio_z3ds_reconcile";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string raw_path = (dir / "game.cci").string();
+    const std::string z3ds_path = (dir / "game.zcci").string();
+
+    constexpr std::size_t TOTAL_SIZE = 128 * 1024;
+    constexpr std::size_t SUB_OFFSET = 16 * 1024;
+    constexpr std::size_t SUB_SIZE = 48 * 1024;
+    std::vector<u8> payload(TOTAL_SIZE);
+    for (std::size_t i = 0; i < TOTAL_SIZE; ++i) {
+        payload[i] = static_cast<u8>((i * 73u + (i >> 8) * 19u + 0x5Au) & 0xFFu);
+    }
+    payload[0x100] = 'N';
+    payload[0x101] = 'C';
+    payload[0x102] = 'S';
+    payload[0x103] = 'D';
+
+    {
+        FileUtil::IOFile out(raw_path, "wb");
+        REQUIRE(out.IsOpen());
+        REQUIRE(out.WriteBytes(payload.data(), payload.size()) == payload.size());
+    }
+    {
+        auto raw_out = std::make_unique<FileUtil::IOFile>(z3ds_path, "wb");
+        REQUIRE(raw_out->IsOpen());
+        const std::array<u8, 4> magic{'N', 'C', 'S', 'D'};
+        FileUtil::Z3DSWriteIOFile writer(std::move(raw_out), magic, 16 * 1024);
+        REQUIRE(writer.IsGood());
+        REQUIRE(writer.WriteBytes(payload.data(), payload.size()) == payload.size());
+        REQUIRE(writer.Close());
+    }
+
+    const std::string prev_rom = FileUtil::GetCurrentRomPath();
+
+    // Case 1: Save state created on uncompressed .cci, loaded on compressed .zcci.
+    {
+        FileUtil::SetCurrentRomPath(raw_path);
+        std::unique_ptr<FileUtil::IOFileBase> saved_sub =
+            std::make_unique<FileUtil::SubIOFile>(raw_path, "rb", SUB_OFFSET, SUB_SIZE);
+        REQUIRE(saved_sub->IsGood());
+
+        std::ostringstream oss(std::ios::binary);
+        {
+            boost::archive::binary_oarchive oa(oss);
+            oa << saved_sub;
+        }
+
+        FileUtil::SetCurrentRomPath(z3ds_path);
+        std::unique_ptr<FileUtil::IOFileBase> loaded_sub;
+        std::istringstream iss(oss.str(), std::ios::binary);
+        {
+            boost::archive::binary_iarchive ia(iss);
+            ia >> loaded_sub;
+        }
+        REQUIRE(loaded_sub != nullptr);
+        REQUIRE(loaded_sub->IsGood());
+        REQUIRE(loaded_sub->GetSize() == SUB_SIZE);
+        std::vector<u8> read_buf(SUB_SIZE);
+        REQUIRE(loaded_sub->ReadAtBytes(read_buf.data(), SUB_SIZE, 0) == SUB_SIZE);
+        REQUIRE(std::memcmp(read_buf.data(), payload.data() + SUB_OFFSET, SUB_SIZE) == 0);
+    }
+
+    // Case 2: Save state created on compressed .zcci, loaded on uncompressed .cci.
+    {
+        FileUtil::SetCurrentRomPath(z3ds_path);
+        auto raw_z3ds = std::make_unique<FileUtil::IOFile>(z3ds_path, "rb");
+        REQUIRE(raw_z3ds->IsOpen());
+        auto z3ds_reader = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(raw_z3ds));
+        REQUIRE(z3ds_reader->IsGood());
+        std::unique_ptr<FileUtil::IOFileBase> saved_sub =
+            std::make_unique<FileUtil::SubIOFile>(std::move(z3ds_reader), SUB_OFFSET, SUB_SIZE);
+        REQUIRE(saved_sub->IsGood());
+
+        std::ostringstream oss(std::ios::binary);
+        {
+            boost::archive::binary_oarchive oa(oss);
+            oa << saved_sub;
+        }
+
+        FileUtil::SetCurrentRomPath(raw_path);
+        std::unique_ptr<FileUtil::IOFileBase> loaded_sub;
+        std::istringstream iss(oss.str(), std::ios::binary);
+        {
+            boost::archive::binary_iarchive ia(iss);
+            ia >> loaded_sub;
+        }
+        REQUIRE(loaded_sub != nullptr);
+        REQUIRE(loaded_sub->IsGood());
+        REQUIRE(loaded_sub->GetSize() == SUB_SIZE);
+        std::vector<u8> read_buf(SUB_SIZE);
+        REQUIRE(loaded_sub->ReadAtBytes(read_buf.data(), SUB_SIZE, 0) == SUB_SIZE);
+        REQUIRE(std::memcmp(read_buf.data(), payload.data() + SUB_OFFSET, SUB_SIZE) == 0);
+    }
+
+    FileUtil::SetCurrentRomPath(prev_rom);
     std::filesystem::remove_all(dir);
 }
 

@@ -3,25 +3,55 @@ const days = 30 * 86400
 const id = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const safe = /^[A-Za-z0-9 ._()+-]{1,96}$/
 const gpuStages = new Set([
-  'present_pipeline','optional_pipeline','cursor_pipeline','graphics_pipeline',
-  'compute_pipeline','depth_stencil_blit_pipeline','filter_pipeline','shader_module',
-  'present','acquire','direct_acquire','presentation_submit','presentation_image',
-  'presentation_fence','texture_image','buffer_allocation','command_buffer_allocation',
-  'descriptor_set_allocation','command_worker','game_launch_or_execution'
+  'present_pipeline', 'optional_pipeline', 'cursor_pipeline', 'graphics_pipeline', 'compute_pipeline',
+  'depth_stencil_blit_pipeline', 'filter_pipeline', 'shader_module', 'present', 'acquire',
+  'direct_acquire', 'presentation_submit', 'presentation_image', 'presentation_fence',
+  'texture_image', 'buffer_allocation', 'command_buffer_allocation', 'descriptor_set_allocation',
+  'command_worker', 'game_launch_or_execution', 'timeline_refresh', 'timeline_wait',
+  'timeline_submit', 'fence_submit', 'fence_wait', 'memory_type', 'stream_map', 'download',
+  'stream_commit', 'readback', 'allocation', 'surface_format', 'swapchain_images', 'core_loop',
+  'gpu_decoder', 'renderer_drain', 'renderer_idle', 'display_texture', 'screenshot_staging',
+  'urgent_pipeline', 'pipeline_build', 'pipeline_optimizer', 'pipeline_cache_worker',
+  'pipeline_cache_read', 'driver_cache_writer', 'fence_worker', 'presentation', 'window_drain',
+  'window_idle', 'android_surface_recreation', 'shader_worker', 'shader_cache_append',
+  'stand_in_shader', 'stand_in_cache'
 ])
+const zeroResults = new Map([
+  ['memory_type no_heap','vk_capacity'],
+  ['stream_map oversized','vk_capacity'],
+  ['download oversized','vk_capacity'],
+  ['stream_commit exceeded','vk_capacity'],
+  ['readback unmapped','vk_capacity'],
+  ['allocation no_buffer','vk_capacity'],
+  ['surface_format no_format','driver'],
+  ['swapchain_images no_images','driver']
+])
+const gpuContextReasons = new Set(['native','unknown','restore'])
 function validGpuFault(value, reason) {
   if(typeof value !== 'string' || value.length > 64) return false
-  const match = /^([a-z_]+) (?:vk=(-?[1-9][0-9]{0,9})|null_handle|missing_shader)$/.exec(value)
+  const match = /^([a-z_]+) (?:vk=(-?[1-9][0-9]{0,9})|([a-z_]+))$/.exec(value)
   if(!match || !gpuStages.has(match[1])) return false
-  if(!match[2]) return reason === 'driver'
-  const code = Number(match[2])
-  if(code < -2147483648 || code > 2147483647) return false
-  return reason === (code === -4 ? 'vk_lost' : code === -1 || code === -2 ? 'vk_capacity' : 'driver')
+  let kind
+  if(match[2]) {
+    const code = Number(match[2])
+    if(code < -2147483648 || code > 2147483647) return false
+    kind = code === -4 ? 'vk_lost' : code === -1 || code === -2 ? 'vk_capacity' : 'driver'
+  } else if(['null_handle','missing_shader'].includes(match[3])) {
+    kind = 'driver'
+  } else if(['host','allocation','runtime','vk_init'].includes(match[3])) {
+    kind = match[3]
+  } else {
+    kind = zeroResults.get(value)
+  }
+  return kind !== undefined && (kind === reason || gpuContextReasons.has(reason))
 }
+const guestAccess = /^(?:Read|Write)(?:8|16|32|64) @ 0x[A-F0-9]{8} PC 0x[A-F0-9]{8}$/
+const restoreFault = /^(prefix|shutdown|init|init_memory|init_kernel|init_cpu|init_audio|init_services|init_gpu|init_finish|clear|timing|cores|services|archives|dsp|memory|kernel|gpu|movie|rebind|cache|post|trailer) (archive|stream|allocation|system|gpu|other) (same|different)$/
 const rules = {
   id, build: /^[A-Za-z0-9._+-]{1,96}$/, variant: /^(main|solo)$/, game: /^[A-F0-9]{16}$/,
   reason: /^(vk_lost|vk_capacity|driver|vk_init|allocation|host|runtime|restore|core|java|native|anr|memory|unknown|stop)$/,
   versionCode: 2147483647, androidApi: 200, ramMiB: 1048576, model: safe, seconds: 31536000,
+  guestSystem: /^(New3DS|3DS) (auto|manual) (JPN|USA|EUR|AUS|CHN|KOR|TWN|unknown) (ja|en|fr|de|it|es|zh_CN|ko|nl|pt|ru|zh_TW|unknown)$/,
   VK_DEVICE: safe, VK_DRIVER: safe, VK_VERSION: safe,
   Renderer_UseResolutionFactor: /^(?:0|18|(?:[1-9]|1[0-7])(?:\.(?:25|5|75))?)$/, Renderer_DynamicResolution: /^(true|false|0|1)$/,
   Core_UseCpuJit: /^(true|false|0|1)$/, Renderer_UseShaderJit: /^(true|false|0|1)$/,
@@ -68,8 +98,19 @@ export function valid(data) {
   return data && Object.getPrototypeOf(data) === Object.prototype &&
     ['id','build','variant','game','reason','androidApi','ramMiB','model'].every(k=>Object.hasOwn(data,k)) &&
     Object.entries(data).every(([key,value])=>{
+      if(key === 'updatedInstall') return typeof value === 'boolean'
+      if(key === 'nativeStatus') return data.reason === 'native' && Number.isInteger(value) && value>=1 && value<=31
+      if(key === 'guestException') return ['native','core'].includes(data.reason) &&
+        ['Break','Data Abort','Prefetch Abort','Undefined Instruction','Unmapped Read','Unmapped Write'].includes(value)
       if(key === 'guestFault') return data.reason === 'core' && typeof value === 'string' &&
-        /^(?:Read|Write)(?:8|16|32|64) @ 0x[A-F0-9]{8} PC 0x[A-F0-9]{8}$/.test(value)
+        guestAccess.test(value) && (!Object.hasOwn(data,'guestException') ||
+          data.guestException === (value.startsWith('Read') ? 'Unmapped Read' : 'Unmapped Write'))
+      if(key === 'lastGuestAccess') return (data.reason === 'native' ||
+        (data.reason === 'core' && data.guestException === 'Break')) && typeof value === 'string' && guestAccess.test(value)
+      if(key === 'restoreFault') return data.reason === 'restore' && typeof value === 'string' && restoreFault.test(value)
+      if(key === 'displayFallback') return (gpuContextReasons.has(data.reason) ||
+        ['vk_lost','vk_capacity','driver','vk_init','allocation','host','runtime'].includes(data.reason)) &&
+        typeof value === 'string' && /^[012] (address|format|stride|extent|surface)$/.test(value)
       if(key === 'gpuFault') return validGpuFault(value, data.reason)
       if(key === 'config') return fields(value,(k,v)=>Object.hasOwn(config,k) &&
         typeof v === 'string' && config[k].test(v))

@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -28,7 +29,7 @@
 namespace FileSys {
 
 static const int kMaxSections = 8;   ///< Maximum number of sections (files) in an ExeFs
-static const int kBlockSize = 0x200; ///< Size of ExeFS blocks (in bytes)
+static constexpr u32 kBlockSize = 0x200;
 
 u64 GetModId(u64 program_id) {
     constexpr u64 UPDATE_MASK = 0x0000000e'00000000;
@@ -39,6 +40,21 @@ u64 GetModId(u64 program_id) {
 }
 
 namespace {
+
+// Media counts fit in 32 bits, but their byte offsets can cross 4 GiB. Prototype
+// NCCHs already use bytes. SubIOFile::Open checks the range against the backing file.
+std::unique_ptr<FileUtil::IOFileBase> OpenMediaRegion(std::unique_ptr<FileUtil::IOFileBase> file,
+                                                     u32 offset, u32 count, bool byte_units,
+                                                     u64 skip = 0) {
+    const u64 unit = byte_units ? 1 : kBlockSize;
+    const u64 start = unit * offset;
+    const u64 size = unit * count;
+    if (!file || size < skip || start + size > SIZE_MAX) {
+        return std::make_unique<FileUtil::NullIOFile>();
+    }
+    LOG_DEBUG(Service_FS, "Media region offset={:#x}, size={:#x}", start + skip, size - skip);
+    return std::make_unique<FileUtil::SubIOFile>(std::move(file), start + skip, size - skip);
+}
 
 /// Enabled managed external mod folders for a game: (mod_id, full directory path with trailing '/')
 std::vector<std::pair<std::string, std::string>> GetEnabledExternalModDirs(u64 program_id) {
@@ -272,32 +288,27 @@ Loader::ResultStatus NCCHContainer::LoadHeader() {
         return Loader::ResultStatus::Error;
     }
 
-    for (int i = 0; i < 2; i++) {
-
-        if (file->ReadAtBytes(&ncch_header, sizeof(NCCH_Header), 0) != sizeof(NCCH_Header)) {
-            return Loader::ResultStatus::Error;
-        }
-
-        // This is a NCSD file, open subfile as NCCH
-        if (FileUtil::MakeMagic('N', 'C', 'S', 'D') == ncch_header.magic) {
-            is_ncsd = true;
-            NCSD_Header ncsd_header;
-            file->ReadAtBytes(&ncsd_header, sizeof(NCSD_Header), 0);
-            ASSERT(FileUtil::MakeMagic('N', 'C', 'S', 'D') == ncsd_header.magic);
-            ASSERT(partition < 8);
-
-            size_t ncch_offset = ncsd_header.partitions[partition].offset * kBlockSize;
-            size_t ncch_size = ncsd_header.partitions[partition].size * kBlockSize;
-
-            file = std::make_unique<FileUtil::SubIOFile>(std::move(file), ncch_offset, ncch_size);
-
-            continue;
-        }
-
-        // Verify we are loading the correct file type...
-        if (FileUtil::MakeMagic('N', 'C', 'C', 'H') != ncch_header.magic) {
+    const auto read_header = [&] {
+        return file->ReadAtBytes(&ncch_header, sizeof(ncch_header), 0) == sizeof(ncch_header);
+    };
+    if (!read_header()) {
+        return Loader::ResultStatus::Error;
+    }
+    if (FileUtil::MakeMagic('N', 'C', 'S', 'D') == ncch_header.magic) {
+        // The NCSD and NCCH headers occupy the same initial sector.
+        const auto ncsd = std::bit_cast<NCSD_Header>(ncch_header);
+        if (partition >= std::size(ncsd.partitions)) {
             return Loader::ResultStatus::ErrorInvalidFormat;
         }
+        const auto& entry = ncsd.partitions[partition];
+        file = OpenMediaRegion(std::move(file), entry.offset, entry.size, false);
+        if (!read_header()) {
+            return Loader::ResultStatus::Error;
+        }
+        is_ncsd = true;
+    }
+    if (FileUtil::MakeMagic('N', 'C', 'C', 'H') != ncch_header.magic) {
+        return Loader::ResultStatus::ErrorInvalidFormat;
     }
 
     LOG_DEBUG(Service_FS, "NCCH type: {}", file->GetType().to_string());
@@ -313,8 +324,6 @@ Loader::ResultStatus NCCHContainer::Load() {
     if (!file)
         return Loader::ResultStatus::Error;
 
-    int block_size = kBlockSize;
-
     if (file->IsOpen()) {
 
         auto header_res = LoadHeader();
@@ -322,7 +331,6 @@ Loader::ResultStatus NCCHContainer::Load() {
             return header_res;
         }
 
-        has_header = true;
         bool failed_to_decrypt = false;
         if (!ncch_header.no_crypto) {
             is_encrypted = true;
@@ -412,12 +420,7 @@ Loader::ResultStatus NCCHContainer::Load() {
             is_encrypted = false;
         }
 
-        if (ncch_header.content_size == file->GetSize()) {
-            // The NCCH is a proto version, which does not use media size units
-            is_proto = true;
-            block_size = 1;
-        }
-
+        is_proto = ncch_header.content_size == file->GetSize();
 
         // System archives and DLC don't have an extended header but have RomFS
         // Proto apps don't have an ext header size
@@ -516,15 +519,8 @@ Loader::ResultStatus NCCHContainer::Load() {
 
         // DLC can have an ExeFS and a RomFS but no extended header
         if (ncch_header.exefs_size) {
-            u32 exefs_offset = ncch_header.exefs_offset * block_size;
-            u32 exefs_size = ncch_header.exefs_size * block_size;
-
-            LOG_DEBUG(Service_FS, "ExeFS offset:                0x{:08X}", exefs_offset);
-            LOG_DEBUG(Service_FS, "ExeFS size:                  0x{:08X}", exefs_size);
-
-            exefs_file = std::make_unique<FileUtil::SubIOFile>(std::move(file->OpenCopy()),
-                                                               exefs_offset, exefs_size);
-
+            exefs_file = OpenMediaRegion(file->OpenCopy(), ncch_header.exefs_offset,
+                                         ncch_header.exefs_size, is_proto);
             if (exefs_file->ReadAtBytes(&exefs_header, sizeof(ExeFs_Header), 0) !=
                 sizeof(ExeFs_Header))
                 return Loader::ResultStatus::Error;
@@ -590,8 +586,6 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
     if (result != Loader::ResultStatus::Success)
         return result;
 
-    int block_size = is_proto ? 1 : kBlockSize;
-
     // Proto has a different exefs format
     if (std::strcmp(name, ".code") == 0 && is_proto) {
         std::vector<u8> ro;
@@ -622,13 +616,14 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
     // instead of the ExeFS.
     if (std::strcmp(name, "logo") == 0) {
         if (ncch_header.logo_region_offset && ncch_header.logo_region_size) {
-            std::size_t logo_offset = ncch_header.logo_region_offset * block_size;
-            std::size_t logo_size = ncch_header.logo_region_size * block_size;
-
-            buffer.resize(logo_size);
-            file->Seek(logo_offset, SEEK_SET);
-
-            if (file->ReadBytes(buffer.data(), logo_size) != logo_size) {
+            const u64 unit = is_proto ? 1 : kBlockSize;
+            const u64 offset = unit * ncch_header.logo_region_offset;
+            const u64 size = unit * ncch_header.logo_region_size;
+            if (offset + size > SIZE_MAX || offset + size > file->GetSize()) {
+                return Loader::ResultStatus::ErrorInvalidFormat;
+            }
+            buffer.resize(size);
+            if (file->ReadAtBytes(buffer.data(), buffer.size(), offset) != buffer.size()) {
                 LOG_ERROR(Service_FS, "Could not read NCCH logo");
                 return Loader::ResultStatus::Error;
             }
@@ -652,9 +647,13 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
             LOG_DEBUG(Service_FS, "{} - offset: 0x{:08X}, size: 0x{:08X}, name: {}", section_number,
                       section.offset, section.size, section.name);
 
-            s64 section_offset =
-                is_proto ? section.offset : (section.offset + sizeof(ExeFs_Header));
-            exefs_file->Seek(section_offset, SEEK_SET);
+            const u64 section_offset =
+                static_cast<u64>(section.offset) + (is_proto ? 0 : sizeof(ExeFs_Header));
+            const u64 section_size = is_proto ? Common::AlignUp<u64>(section.size, 0x10) : section.size;
+            if (section_offset + section_size > exefs_file->GetSize() ||
+                section_size > SIZE_MAX || !exefs_file->Seek(section_offset, SEEK_SET)) {
+                return Loader::ResultStatus::ErrorInvalidFormat;
+            }
 
             std::array<u8, 16> key;
             if (strcmp(section.name, "icon") == 0 || strcmp(section.name, "banner") == 0) {
@@ -666,8 +665,6 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
             CryptoPP::CTR_Mode<CryptoPP::AES>::Decryption dec(key.data(), key.size(),
                                                               exefs_ctr.data());
             dec.Seek(section.offset + sizeof(ExeFs_Header));
-
-            size_t section_size = is_proto ? Common::AlignUp(section.size, 0x10) : section.size;
 
             if (strcmp(section.name, ".code") == 0 && is_compressed) {
                 // Section is compressed, read compressed .code section...
@@ -881,8 +878,6 @@ Loader::ResultStatus NCCHContainer::ReadRomFS(std::shared_ptr<RomFSReader>& romf
     if (result != Loader::ResultStatus::Success)
         return result;
 
-    int block_size = is_proto ? 1 : kBlockSize;
-
     if (ReadOverrideRomFS(romfs_file) == Loader::ResultStatus::Success)
         return Loader::ResultStatus::Success;
 
@@ -894,27 +889,15 @@ Loader::ResultStatus NCCHContainer::ReadRomFS(std::shared_ptr<RomFSReader>& romf
     if (!file || !file->IsOpen())
         return Loader::ResultStatus::Error;
 
-    u32 romfs_offset = (ncch_header.romfs_offset * block_size) + 0x1000;
-    u32 romfs_size = (ncch_header.romfs_size * block_size) - 0x1000;
-
-    LOG_DEBUG(Service_FS, "RomFS offset:           0x{:08X}", romfs_offset);
-    LOG_DEBUG(Service_FS, "RomFS size:             0x{:08X}", romfs_size);
-
-    if (file->GetSize() < romfs_offset + romfs_size)
+    constexpr u64 romfs_header_size = 0x1000;
+    auto region = OpenMediaRegion(file->OpenCopy(), ncch_header.romfs_offset,
+                                  ncch_header.romfs_size, is_proto, romfs_header_size);
+    if (!region->IsOpen()) {
         return Loader::ResultStatus::Error;
+    }
 
-    // We reopen the file, to allow its position to be independent from file's
-    std::unique_ptr<FileUtil::IOFileBase> romfs_file_inner;
-    romfs_file_inner = file->OpenCopy();
-
-    if (!romfs_file_inner->IsOpen())
-        return Loader::ResultStatus::Error;
-
-    std::shared_ptr<RomFSReader> direct_romfs =
-        std::make_shared<DirectRomFSReader>(std::make_unique<FileUtil::SubIOFile>(
-            std::move(romfs_file_inner), romfs_offset, romfs_size), is_encrypted, secondary_key, romfs_ctr);
-
-    std::shared_ptr<RomFSReader> current_romfs = std::move(direct_romfs);
+    std::shared_ptr<RomFSReader> current_romfs = std::make_shared<DirectRomFSReader>(
+        std::move(region), is_encrypted, secondary_key, romfs_ctr);
     if (!is_proto && use_layered_fs) {
         const auto path =
             fmt::format("{}mods/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir),

@@ -56,6 +56,27 @@ class LicensesFragment : Fragment() {
 
         val licenses = listOfNotNull(
             License(
+                R.string.license_acnet,
+                R.string.license_acnet_description,
+                R.string.license_acnet_link,
+                R.string.license_acnet_copyright,
+                R.string.license_mit
+            ),
+            License(
+                R.string.license_cunny,
+                R.string.license_cunny_description,
+                R.string.license_cunny_link,
+                R.string.license_cunny_copyright,
+                R.string.license_ravu_text
+            ),
+            License(
+                R.string.license_ravu,
+                R.string.license_ravu_description,
+                R.string.license_ravu_link,
+                R.string.license_ravu_copyright,
+                R.string.license_ravu_text
+            ),
+            License(
                 R.string.license_adreno_tools,
                 R.string.license_adreno_tools_description,
                 R.string.license_adreno_tools_link,

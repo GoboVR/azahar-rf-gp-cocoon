@@ -33,6 +33,7 @@ import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.SettingsViewModel
 import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.utils.SettingsFile
+import org.citra.citra_emu.utils.BuildUtil
 import org.citra.citra_emu.utils.BundledMods
 import org.citra.citra_emu.utils.InsetsHelper
 import org.citra.citra_emu.utils.RefreshRateUtil
@@ -275,8 +276,8 @@ class SettingsActivity :
             SettingsFile.deleteAndResetSettingsFile()
             SettingsFile.deletePerAppSettingsDirectory()
 
-            // Set default values for system config file
-            SystemSaveGame.apply {
+            // A profile reset must not modify the shared console or play coins.
+            if (BuildUtil.storageProfile.isEmpty()) SystemSaveGame.apply {
                 setUsername("AZAHAR")
                 setBirthday(11, 7)
                 setSystemLanguage(1)

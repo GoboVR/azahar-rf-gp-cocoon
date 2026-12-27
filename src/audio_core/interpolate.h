@@ -22,6 +22,10 @@ struct State {
     u64 fposition = 0;
 };
 
+/// Refresh the mutable input that can be sampled during the next output frame.
+void RefreshPCM16(const State& state, float rate, StereoBuffer16& input, unsigned channels,
+                  const u8* data, u32 remaining);
+
 /**
  * No interpolation. This is equivalent to a zero-order hold. There is a two-sample predelay.
  * @param state Interpolation state.

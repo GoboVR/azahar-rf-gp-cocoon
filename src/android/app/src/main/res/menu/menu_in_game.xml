@@ -62,6 +62,11 @@
             android:title="@string/emulation_swap_screens" />
 
         <item
+            android:id="@+id/menu_latency_settings"
+            android:icon="@drawable/ic_stats"
+            android:title="@string/latency_and_run_ahead" />
+
+        <item
             android:id="@+id/menu_rotate_upright"
             android:icon="@drawable/ic_rotate_up_right"
             android:title="@string/emulation_rotate_upright" />

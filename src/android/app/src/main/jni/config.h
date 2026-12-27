@@ -27,7 +27,9 @@ private:
     bool LoadINI(const std::string& default_contents = "", bool retry = true);
 public:
     // Construction parses the files only. Publish on the owner thread.
-    void ReadValues();
+    void ReadValues(bool running = false);
+    static void ApplyLatencyMode(Settings::LatencyMode mode, bool running);
+    bool CompressCiaInstalls();
     Config(u64 title_id = 0L);
     ~Config();
     static void AddDefaultSettingValue(const std::string& key, const std::string& value);

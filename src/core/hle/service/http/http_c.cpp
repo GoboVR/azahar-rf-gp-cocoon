@@ -32,7 +32,9 @@
 #include "core/hle/romfs.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/http/http_c.h"
+#include "core/hle/service/system_save.h"
 #include "core/hw/aes/key.h"
+#include "core/memory.h"
 
 SERIALIZE_EXPORT_IMPL(Service::HTTP::HTTP_C)
 SERIALIZE_EXPORT_IMPL(Service::HTTP::SessionData)
@@ -2094,6 +2096,10 @@ void HTTP_C::RegisterURLReplacement(Kernel::HLERequestContext& ctx) {
         return;
     }
 
+    if (DeferSystemSaveWrite(Core::System::GetInstance())) {
+        rb.Push(ResultSuccess);
+        return;
+    }
     Result res = url_replacer.AddRule(pattern, replacement)
                      ? ResultSuccess
                      : Result{ErrorDescription::InvalidCombination, ErrorModule::HTTP,
@@ -2116,7 +2122,12 @@ void HTTP_C::UnregisterURLReplacement(Kernel::HLERequestContext& ctx) {
     std::string pattern(reinterpret_cast<const char*>(pattern_buf.data()),
                         std::min(static_cast<size_t>(pattern_size), pattern_buf.size()));
 
-    bool deleted = url_replacer.DeleteRule(pattern);
+    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+    if (DeferSystemSaveWrite(Core::System::GetInstance())) {
+        rb.Push(ResultSuccess);
+        return;
+    }
+    const bool deleted = url_replacer.DeleteRule(pattern);
     Result res = deleted ? ResultSuccess
                          : Result{ErrorDescription::NotFound, ErrorModule::HTTP,
                                   ErrorSummary::NotFound, ErrorLevel::Info};
@@ -2124,7 +2135,6 @@ void HTTP_C::UnregisterURLReplacement(Kernel::HLERequestContext& ctx) {
         url_replacer.Save();
     }
 
-    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(res);
 }
 
@@ -2324,7 +2334,11 @@ void HTTP_C::DecryptClCertA() {
     ClCertA.init = true;
 }
 
-URLReplacer::URLReplacer() {
+void URLReplacer::EnsureLoaded() const {
+    if (rules_loaded) {
+        return;
+    }
+    rules_loaded = true;
     const std::string path{fmt::format("{}/http_hle_replace_rules.txt",
                                        FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir))};
 
@@ -2350,6 +2364,7 @@ URLReplacer::URLReplacer() {
 }
 
 bool URLReplacer::HasRule(const std::string& pattern) {
+    EnsureLoaded();
     for (const auto& rule : rules) {
         if (rule.pattern == pattern) {
             return true;
@@ -2359,6 +2374,7 @@ bool URLReplacer::HasRule(const std::string& pattern) {
 }
 
 bool URLReplacer::AddRule(const std::string& pattern, const std::string& replacement) {
+    EnsureLoaded();
     try {
         rules.push_back(Rule{
             .regex = boost::regex(pattern),
@@ -2372,6 +2388,7 @@ bool URLReplacer::AddRule(const std::string& pattern, const std::string& replace
 }
 
 bool URLReplacer::DeleteRule(const std::string& pattern) {
+    EnsureLoaded();
     const auto old_size = rules.size();
 
     std::erase_if(rules, [&](const Rule& rule) { return rule.pattern == pattern; });
@@ -2380,6 +2397,7 @@ bool URLReplacer::DeleteRule(const std::string& pattern) {
 }
 
 std::string URLReplacer::Apply(const std::string& url) const {
+    EnsureLoaded();
     std::string result = url;
 
     for (const auto& rule : rules) {
@@ -2396,6 +2414,7 @@ std::string URLReplacer::Apply(const std::string& url) const {
 }
 
 bool URLReplacer::Save() {
+    EnsureLoaded();
     const std::string path{fmt::format("{}/http_hle_replace_rules.txt",
                                        FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir))};
 

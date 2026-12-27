@@ -152,7 +152,7 @@ void DumpMeshDraw(PicaCore& pica, Memory::MemorySystem& memory, ShaderEngine& sh
     }
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     shader_engine.SetupBatch(vs_setup, regs.internal.vs.main_offset);
 
@@ -360,7 +360,7 @@ void DumpSmallDraw(PicaCore& pica, Memory::MemorySystem& memory, ShaderEngine& s
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     shader_engine.SetupBatch(vs_setup, regs.internal.vs.main_offset);
 

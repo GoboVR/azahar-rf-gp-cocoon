@@ -116,6 +116,14 @@ static std::unique_ptr<AppLoader> GetFileLoader(Core::System& system, FileUtil::
     case FileType::CCI:
         return std::make_unique<AppLoader_NCCH>(system, std::move(file), filepath);
 
+    case FileType::CIA: {
+        auto program = Service::AM::OpenCIAProgram(std::move(file));
+        if (!program || !program->IsOpen()) {
+            return nullptr;
+        }
+        return std::make_unique<AppLoader_NCCH>(system, std::move(program), filepath);
+    }
+
     case FileType::ARTIC: {
         Apploader_Artic::ArticInitMode mode = Apploader_Artic::ArticInitMode::NONE;
         if (filename.starts_with("articinio://")) {
@@ -165,12 +173,16 @@ std::unique_ptr<AppLoader> GetLoader(const std::string& filename) {
     std::string filename_filename, filename_extension;
     Common::SplitPath(filename, nullptr, &filename_filename, &filename_extension);
 
-    FileType type = IdentifyFile(file);
     FileType filename_type = GuessFromExtension(filename_extension);
+    // Android document descriptors have no extension. Try the CIA parser only
+    // when none of the usual program formats matched the descriptor.
+    FileType type = filename_type == FileType::CIA ? FileType::CIA : IdentifyFile(file);
+    if (type == FileType::Unknown && filename.starts_with("fd://")) {
+        type = FileType::CIA;
+    }
 
     if (type != filename_type) {
-        // Do not show the error for CIA files, as their type cannot be determined.
-        if (!(type == FileType::Unknown && filename_type == FileType::CIA)) {
+        if (!filename.starts_with("fd://")) {
             LOG_WARNING(Loader, "File {} has a different type than its extension.", filename);
         }
 
@@ -187,14 +199,17 @@ std::unique_ptr<AppLoader> GetLoader(const std::string& filename) {
 Loader::AppLoader::LoaderFileInfo GetLoaderFileInfo(const std::string& filepath) {
     Loader::AppLoader::LoaderFileInfo loader_info{};
     auto loader = Loader::GetLoader(filepath);
-    if (loader) {
+    // Compression and bundling operate on the whole CIA, never its inner CXI.
+    if (loader && loader->GetFileType() != FileType::CIA) {
         loader_info = loader->GetLoaderFileInfo();
         loader_info.default_compress_frame_size = FileUtil::Z3DSWriteIOFile::DEFAULT_FRAME_SIZE;
     } else {
         bool is_compressed = false;
         bool is_bundled = false;
         auto check_status = Service::AM::CheckCIAToInstall(filepath, is_compressed, is_bundled);
+        // Whole-archive compression preserves the contents without installing them.
         if (check_status == Service::AM::InstallStatus::Success ||
+            check_status == Service::AM::InstallStatus::ErrorEncrypted ||
             check_status == Service::AM::InstallStatus::ErrorCannotCheckBundle) {
             loader_info.is_valid = true;
             loader_info.is_compress_supported = !is_bundled;

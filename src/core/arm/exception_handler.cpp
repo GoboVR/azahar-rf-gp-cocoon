@@ -65,19 +65,22 @@ static std::string DumpRegisters(const ARM_Interface& core) {
 static std::string DumpStack(const ARM_Interface& core, Memory::MemorySystem& memory) {
     std::string out;
     constexpr u32 stack_dump_size = 256;
-    const u32 sp = core.GetReg(13);
-
-    for (u32 offset = 0; offset < stack_dump_size; offset += 16) {
-        const u32 addr = sp + offset;
+    const u64 sp = core.GetReg(13);
+    const auto pages = memory.GetCurrentPageTable();
+    // A normal read can raise another exception before LogException sets the error
+    // status. Only inspect directly mapped bytes, without MMIO or GPU flushes.
+    if (!pages) {
+        return out;
+    }
+    for (u32 offset = 0; offset < stack_dump_size && sp + offset <= UINT32_MAX; offset += 16) {
+        const u64 addr = sp + offset;
         out += fmt::format("    0x{:08X}:  ", addr);
-
-        for (u32 byte_offset = 0; byte_offset < 16; byte_offset += 4) {
-            auto word = memory.Read32OrNullopt(addr + byte_offset);
-            if (word) {
-                out += fmt::format("{:02X} {:02X} {:02X} {:02X}  ", (*word >> 0) & 0xFF,
-                                   (*word >> 8) & 0xFF, (*word >> 16) & 0xFF, (*word >> 24) & 0xFF);
-            } else {
-                out += "?? ?? ?? ??  ";
+        for (u32 i = 0; i < 16 && addr + i <= UINT32_MAX; ++i) {
+            const auto byte = static_cast<VAddr>(addr + i);
+            const u8* page = pages->pointers[byte >> Memory::CITRA_PAGE_BITS];
+            out += page ? fmt::format("{:02X} ", page[byte & Memory::CITRA_PAGE_MASK]) : "?? ";
+            if (i % 4 == 3) {
+                out += ' ';
             }
         }
         out += '\n';
@@ -105,7 +108,7 @@ static const char* ExceptionTypeToString(ExceptionType type) {
     }
 }
 
-void LogException(System& system, ExceptionType type) {
+void LogException(System& system, ExceptionType type, FaultAccess access) {
     if (g_ignore_exceptions_for_session) {
         return;
     }
@@ -142,7 +145,15 @@ void LogException(System& system, ExceptionType type) {
     report += "Stack Dump:\n\n";
     report += DumpStack(core, memory);
 
-    LOG_CRITICAL(Core, "\n{}", report);
+    // Bind the access to the accepted exception in one log record. Other threads
+    // may have reported more accesses while the register/stack dump was prepared.
+    if (access.bits) {
+        LOG_CRITICAL(Core, "[GP-Access] {}{} @ 0x{:08X} PC 0x{:08X}\n{}",
+                     type == ExceptionType::UnmappedRead ? "Read" : "Write", access.bits,
+                     access.address, access.pc, report);
+    } else {
+        LOG_CRITICAL(Core, "\n{}", report);
+    }
 
     system.SetStatus(System::ResultStatus::ErrorCoreExceptionRaised, report.c_str());
     system.PrepareReschedule();

@@ -17,7 +17,10 @@ enum class IntSetting(
     private val stepsOfOne: Int = 1
 ) : AbstractSetting<Int> {
     FRAME_LIMIT(SettingKeys.frame_limit(), CitraSettings.SECTION_RENDERER, 100),
-    UI_HD_LEVEL("gp_ui_hd_level", CitraSettings.SECTION_RENDERER, 0),
+    GP_BASE_SAMPLING("gp_base_sampling", CitraSettings.SECTION_RENDERER, 3),
+    GP_FONT_MODE("gp_font_mode", CitraSettings.SECTION_RENDERER, 3),
+    GP_SPRITE_MODE("gp_sprite_mode", CitraSettings.SECTION_RENDERER, 1),
+    GP_AI_MODE("gp_ai_mode", CitraSettings.SECTION_RENDERER, 1),
     EMULATED_REGION(SettingKeys.region_value(), CitraSettings.SECTION_SYSTEM, -1),
     SHARED_FONT_SOURCE("shared_font_source", CitraSettings.SECTION_SYSTEM, 0),
     INIT_CLOCK(SettingKeys.init_clock(), CitraSettings.SECTION_SYSTEM, 0),
@@ -92,6 +95,8 @@ enum class IntSetting(
     TEXTURE_FILTER(SettingKeys.texture_filter(), CitraSettings.SECTION_RENDERER, 0),
     TEXTURE_SAMPLING(SettingKeys.texture_sampling(), CitraSettings.SECTION_RENDERER, 0),
     STAND_IN_SHADERS(SettingKeys.stand_in_shaders(), CitraSettings.SECTION_RENDERER, 1),
+    LATENCY_MODE(SettingKeys.latency_mode(), CitraSettings.SECTION_RENDERER, 0),
+    RUN_AHEAD_FRAMES(SettingKeys.run_ahead_frames(), CitraSettings.SECTION_RENDERER, 0),
     SCREEN_UPSCALING(SettingKeys.screen_upscaling(), CitraSettings.SECTION_RENDERER, 0),
     SCREEN_UPSCALING_SHARPNESS(
         SettingKeys.screen_upscaling_sharpness(),
@@ -139,7 +144,21 @@ enum class IntSetting(
             }
         }
 
-        return value
+        // Match the Vulkan fallback for unknown modes from newer configuration files.
+        return value?.let { mode ->
+            when (this) {
+                SCREEN_UPSCALING, TEXTURE_SAMPLING -> if (mode in 0..5) mode else defaultValue
+                GP_BASE_SAMPLING -> if (mode == 0 || mode in 2..4) mode else defaultValue
+                GP_FONT_MODE -> when (mode) {
+                    1, 2 -> 1 // Retired stroke mode keeps the original font.
+                    3 -> 3
+                    else -> 0
+                }
+                GP_AI_MODE -> if (mode in 0..3) mode else 0
+                GP_SPRITE_MODE -> if (mode in 0..4) mode else 0
+                else -> mode
+            }
+        }
     }
 
     override val isRuntimeEditable: Boolean
@@ -153,8 +172,13 @@ enum class IntSetting(
         }
 
     companion object {
+        const val GP_ENHANCED = 5
+
         private val NOT_RUNTIME_EDITABLE = listOf(
-            UI_HD_LEVEL,
+            GP_BASE_SAMPLING,
+            GP_FONT_MODE,
+            GP_SPRITE_MODE,
+            GP_AI_MODE,
             EMULATED_REGION,
             SHARED_FONT_SOURCE,
             INIT_CLOCK,
@@ -168,12 +192,6 @@ enum class IntSetting(
 }
 
 // The following must match what is defined in src/common/settings.h
-
-enum class GraphicsAPI(val int: Int) {
-    SOFTWARE(0),
-    OPENGL(1),
-    VULKAN(2)
-}
 
 enum class TextureFilter(val int: Int) {
     NOFILTER(0),

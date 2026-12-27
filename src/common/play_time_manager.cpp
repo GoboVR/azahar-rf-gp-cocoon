@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include "common/alignment.h"
+#include "common/app_storage.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
 #include "common/logging/log.h"
@@ -20,19 +21,22 @@ struct PlayTimeElement {
     PlayTime play_time;
 };
 
-#define PLAY_TIME_FILENAME "play_time.bin"
-
 std::string GetCurrentUserPlayTimePath() {
-    return FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir) + DIR_SEP + PLAY_TIME_FILENAME;
+    return FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir) +
+           AppStorage::ScopedName("play_time") + ".bin";
 }
 
 [[nodiscard]] bool ReadPlayTimeFile(PlayTimeDatabase& out_play_time_db) {
-    const auto filepath = GetCurrentUserPlayTimePath();
-    const auto old_filepath =
-        FileUtil::GetUserPath(FileUtil::UserPath::LogDir) + DIR_SEP + PLAY_TIME_FILENAME;
-
-    if (FileUtil::Exists(old_filepath) && !FileUtil::Exists(filepath)) {
-        static_cast<void>(FileUtil::Rename(old_filepath, filepath));
+    auto filepath = GetCurrentUserPlayTimePath();
+    if (!FileUtil::Exists(filepath)) {
+        // An isolated package may inherit previous totals but never move the original.
+        const auto original = FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir) + "play_time.bin";
+        const auto legacy = FileUtil::GetUserPath(FileUtil::UserPath::LogDir) + "play_time.bin";
+        if (!AppStorage::profile.empty()) {
+            filepath = FileUtil::Exists(original) ? original : legacy;
+        } else if (FileUtil::Exists(legacy)) {
+            static_cast<void>(FileUtil::Rename(legacy, filepath));
+        }
     }
 
     out_play_time_db.clear();
@@ -91,7 +95,9 @@ PlayTimeManager::PlayTimeManager() {
 }
 
 PlayTimeManager::~PlayTimeManager() {
-    Save();
+    // The timer saves its final interval on stop. An idle instance has nothing
+    // to publish, particularly when the user is changing the active directory.
+    Stop();
 }
 
 void PlayTimeManager::SetProgramId(u64 program_id) {
@@ -124,6 +130,7 @@ void PlayTimeManager::AutoTimestamp(std::stop_token stop_token) {
     while (!stop_token.stop_requested()) {
         Common::StoppableTimedWait(stop_token, 30s);
 
+        std::scoped_lock lock{database_mutex};
         database[running_program_id] += GetDuration();
         Save();
     }
@@ -136,6 +143,7 @@ void PlayTimeManager::Save() {
 }
 
 u64 PlayTimeManager::GetPlayTime(u64 program_id) const {
+    std::scoped_lock lock{database_mutex};
     auto it = database.find(program_id);
     if (it != database.end()) {
         return it->second;
@@ -145,6 +153,7 @@ u64 PlayTimeManager::GetPlayTime(u64 program_id) const {
 }
 
 void PlayTimeManager::ResetProgramPlayTime(u64 program_id) {
+    std::scoped_lock lock{database_mutex};
     database.erase(program_id);
     Save();
 }

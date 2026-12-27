@@ -15,6 +15,15 @@ import android.widget.CheckedTextView
 import android.widget.TextView
 import androidx.core.view.children
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import org.citra.citra_emu.R
+
+// Resolve from the host theme so the same widgets keep their usual styling in the library.
+internal fun View.applyMenuHighlight() {
+    val value = android.util.TypedValue()
+    if (context.theme.resolveAttribute(R.attr.gpMenuHighlight, value, true) && value.resourceId != 0) {
+        foreground = context.getDrawable(value.resourceId)
+    }
+}
 
 /** Keep menu IDs, visibility and checked state from the existing menu resources. */
 fun Menu.showMaterial(
@@ -61,7 +70,8 @@ fun Menu.showMaterial(
                     2 -> android.R.layout.simple_list_item_multiple_choice
                     else -> android.R.layout.simple_list_item_1
                 }
-                val row = (convertView ?: LayoutInflater.from(parent.context).inflate(layout, parent, false)) as TextView
+                val row = (convertView ?: LayoutInflater.from(parent.context)
+                    .inflate(layout, parent, false).apply { applyMenuHighlight() }) as TextView
                 row.text = if (item.hasSubMenu()) "${item.title}  ›" else item.title
                 row.isEnabled = item.isEnabled
                 if (row is CheckedTextView) row.isChecked = item.isChecked

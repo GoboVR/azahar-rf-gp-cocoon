@@ -175,10 +175,12 @@ void WantDrawReads(Memory::MemorySystem& memory,
             highest = most;
         }
     }
-    for (const auto& loader : attributes.attribute_loaders) {
+    for (std::size_t i = 0; i < std::size(attributes.attribute_loaders); ++i) {
+        const auto& loader = attributes.attribute_loaders[i];
         if (loader.component_count != 0 && loader.byte_count != 0) {
-            memory.WantCopyOf(base + loader.data_offset + lowest * loader.byte_count,
-                              (highest - lowest + 1) * loader.byte_count);
+            const u32 stride = attributes.GetLoaderStride(i, indexed);
+            memory.WantCopyOf(base + loader.data_offset + lowest * stride,
+                              (highest - lowest + 1) * stride);
         }
     }
 }
@@ -441,6 +443,9 @@ const u8* ListHandover::TakenCalledList(Memory::MemorySystem& memory, PAddr addr
         return nullptr;
     }
     called_from_copy.fetch_add(1, std::memory_order_relaxed);
+    if (run_ahead_suppressed) {
+        return copy;
+    }
     // For the log: whether the game has written to the list since it handed it over
     if (const u8* const now = memory.GetPhysicalPointer(addr);
         now != nullptr && std::memcmp(copy, now, size) != 0) {

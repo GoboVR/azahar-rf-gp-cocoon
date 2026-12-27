@@ -354,12 +354,7 @@ enum Experiment6 : std::uint32_t {
     /// last frame was made of: each kind of work once, whether it is needed, for which rows,
     /// and the step that reads what it makes (VideoCore::FrameLiveness::Explain).
     ExplainUnseenWork = 4,
-    /// The recompiled code is given the timer's ticks left in a slice as its own to count, as
-    /// before, also where the two differ (a title at the New 3DS's clock, a CPU clock setting
-    /// other than 100%): at three times the clock each run then uses a third of its slice
-    /// (Core::Timing::Timer::GetInstructionTicksLeft). Looked at with every run: for comparing
-    /// the two in one session.
-    LegacySliceTicks = 32,
+    // Bit 32 retired. Do not reuse it for devices with old debug properties.
     /// A checking aid: in two VBlanks of every 64 the draws the host would shade are treated as
     /// draws whose vertex shader's source is still being written, as the first draw with a new
     /// vertex shader is (RasterizerVulkan::SetupVertexShader): what a cold shader cache does to

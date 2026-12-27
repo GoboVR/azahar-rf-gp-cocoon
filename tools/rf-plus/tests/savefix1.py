@@ -14,6 +14,9 @@ code = r"""
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <atomic>
+#include <condition_variable>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -64,6 +67,8 @@ struct Exit {};
 bool Exists(const std::string& p) { ++probes; return disk.count(p) != 0; }
 bool Delete(const std::string& p) {
     assert(p != slot);
+    if (fault == "delete-failure") return false;
+    if (fault == "delete-noop") return true;
     if (p == bak && fault == "cleanup") return false;
     return disk.erase(p) != 0;
 }
@@ -285,6 +290,8 @@ code += r"""
         enum class SaveStateStatus {NONE, LOADING, SAVING};
 
         std::mutex signal_mutex;
+        std::atomic_bool has_pending_signal{};
+        bool save_requested_paused{};
         Signal current_signal=Signal::None,after_save=Signal::None;
         bool changing_title=false;
         u32 signal_param=0;
@@ -292,14 +299,40 @@ code += r"""
         SaveStateStatus save_state_request_status=SaveStateStatus::NONE;
 """
 signals = core[core.index("bool System::SendSignal("):core.index("bool System::HasPendingSave(")]
+signals = signals.replace("bool paused_save)", "bool paused_save=false)", 1)
 code += signals.replace("bool System::", "bool ").replace(
     "u64 expected_state, u64 generation", "u64 expected_state=0, u64 generation=0", 1)
+code += r"""
+    // Stop can clear the UI pause before RunLoop claims a queued save. With pending
+    // IPC, test the actual claim and early error path before any guest instruction.
+    void CheckBusySave(bool paused_save, bool expect_error) {
+        enum class ResultStatus {Success, ErrorSavestate, Stepped};
+        std::string status_details;
+        bool save_failed = false;
+        const auto save_state_request_time = std::chrono::steady_clock::now();
+        const auto step = [&] {
+"""
+code += core[core.index("    Signal signal{Signal::None};"):core.index("    switch (signal) {")]
+code += "    if (false) {\n" + core[core.index("    } else if (save_state_request_status != SaveStateStatus::NONE &&"):core.index("    if (run_ahead.IsBoundaryPending())")]
+code += r"""
+            return ResultStatus::Stepped;
+        };
+        assert(step() == (expect_error ? ResultStatus::ErrorSavestate : ResultStatus::Stepped));
+        assert(save_failed == expect_error);
+        if (expect_error) {
+            assert(status_details == "SaveFix4:paused_busy");
+            assert(save_state_request_status == SaveStateStatus::NONE);
+        }
+        save_state_request_status = SaveStateStatus::NONE;
+    }
+"""
 code += r"""
     } system;
     using Signal = System::Signal;
     bool pause_emulation = false, state_requests_ready = false, stop_run = false;
     std::mutex paused_mutex;
-    auto request = [&](Signal signal, u32 slot, u64 expected, u64 generation=2) {
+    std::condition_variable running_cv;
+    auto request = [&](Signal signal, u32 slot, u64 expected, u64 generation=2, bool manual_pause=false) {
 """
 native = (src / "android/app/src/main/jni/native.cpp").read_text(encoding="utf8")
 assert native.index("system.SendSignal(Core::System::Signal::Load,") < native.index("state_requests_ready = true;")
@@ -318,16 +351,21 @@ code += r"""
     system.current_signal = Signal::None;
     pause_emulation = true;
     assert(!request(Signal::Load,0,0));
-    assert(!save(0,0));
+    assert(!save(0,0)); // background pause
+    assert(!request(Signal::Load,0,0,2,true));
+    assert(!request(Signal::Save,1,1,1,true)); // stale session
+    assert(request(Signal::Save,1,1,2,true));
+    assert(!system.SendSignal(Signal::Save,2));
     pause_emulation = false;
     stop_run = true;
+    system.CheckBusySave(pause_emulation, true);
     assert(!request(Signal::Load,0,0));
     assert(!save(0,0));
     stop_run = false;
     assert(!save(0,0,1)); // Request queued for the previous game.
     assert(!system.SendSignal(Signal::Load,0,0,1));
     assert(save(0,0));
-    system.current_signal = Signal::None;
+    system.CheckBusySave(pause_emulation, false);
     std::cout<<"Startup load reservation, paused and stopped save gates passed\n";
     assert(system.SendSignal(Signal::Load,1));
     assert(!system.SendSignal(Signal::Load,2) && system.signal_param==1);
@@ -357,11 +395,23 @@ code += r"""
 """
 # Exercise the actual version policy, using a fixed native revision and a test path.
 savestate = (src / "core/savestate.cpp").read_text(encoding="utf8")
+policy = (src / "core/heuristics/savestate_compatibility_policy.h").read_text(encoding="utf8")
+code = policy.replace("#pragma once", "") + code
 types = (src / "core/savestate.h").read_text(encoding="utf8")
 test = r"""
 using u64 = std::uint64_t;
 using u64_le = u64;
+using u16 = std::uint16_t;
+using u16_le = u16;
 using u32_le = u32;
+"""
+external = (src / "common/external_content.h").read_text(encoding="utf8")
+paths = (src / "common/file_util.cpp").read_text(encoding="utf8")
+test += external[external.index("namespace FileUtil {"):]
+test += "\nnamespace FileUtil {\n"
+test += paths[paths.index("static std::array<ExternalContent"):paths.index("void SetCurrentRomPath(")]
+test += "}\n"
+test += r"""
 namespace Common {
 constexpr std::string_view g_build_version{"0"};
 constexpr std::string_view g_scm_rev{"b36570a5ad88ab60a60714a3f1634e0df85a6371"};
@@ -372,9 +422,18 @@ bool failed=false;
 void Check(){if(failed)throw Cancelled{};}
 }
 namespace Core {
+struct System {
+    static System& GetInstance() { static System system; return system; }
+    unsigned snapshots{};
+    SaveStateCompatibilityPolicy::RuntimeContext StateRuntimeContext(u64) {
+        ++snapshots;
+        return {};
+    }
+};
 """
 test += types[types.index("struct SaveStateInfo"):types.index(";", types.index("std::vector<SaveStateInfo> ListSaveStates")) + 1] + "\n"
-test += savestate[savestate.index("#pragma pack(push"):savestate.index("static CSTHeader MakeStateHeader(")]
+test += savestate[savestate.index("#pragma pack(push"):savestate.index("static void FillAzrfMeta")]
+test += savestate[savestate.index("static bool HasAzrfMeta"):savestate.index("static CSTHeader MakeStateHeader(")]
 test += r"""
 void CheckListing() {
     using namespace FileUtil;
@@ -382,6 +441,7 @@ void CheckListing() {
     probes=listings=0;
     for(int i=0;i<5000;++i)disk[std::to_string(i)+".00.cst"]={};
     assert(ListSaveStates(42,0,true).empty() && probes==36 && listings==0);
+    assert(System::GetInstance().snapshots == 1);
     probes=0;
     assert(ListSaveStates(42,0,true,true).empty() && probes==3 && listings==0);
     CSTHeader h{};
@@ -432,6 +492,34 @@ void CheckGuard() {
     auto b=a;
     b.back()^=1;
     assert(slot==GetSaveStatePath(42,0,1));
+    // Use a different slot so the mock still rejects accidental deletion during save.
+    for (u32 id : {0u, 2u, 11u, StateBackup | 2u, StatePrevious | 2u}) {
+        const auto path=GetSaveStatePath(42,0,id);
+        disk={{GetSaveStatePath(42,0,2),a},{GetSaveStatePath(42,0,StateBackup | 2u),a},
+              {GetSaveStatePath(42,0,StatePrevious | 2u),a},{GetSaveStatePath(42,123,id),a}};
+        disk[path]=a;
+        const auto original=disk;
+        const auto token=InspectSlot(StateDirectory{},42,0,id,{}).token;
+        assert(token>1);
+        for (u64 invalid : {u64{0},EmptySlot,token+1}) assert(!DeleteSaveState(42,0,id,invalid));
+        assert(!DeleteSaveState(42,0,0x300 | (id & 255),token));
+        assert(!DeleteSaveState(42,0,12,token));
+        assert(!DeleteSaveState(43,0,id,token));
+        for (auto error : {"read","delete-failure","delete-noop"}) {
+            fault=error;
+            assert(!DeleteSaveState(42,0,id,token) && disk==original);
+        }
+        fault.clear();
+        disk[path]=b;
+        assert(!DeleteSaveState(42,0,id,token) && disk.at(path)==b);
+        disk[path]=a;
+        assert(DeleteSaveState(42,0,id,token));
+        auto remaining=original;
+        remaining.erase(path);
+        assert(disk==remaining && !DeleteSaveState(42,0,id,token));
+        assert(DeleteSaveState(42,123,id,token));
+    }
+    std::cout<<"Explicit delete: live, quick, legacy, movie, recovery, stale token and storage failures passed\n";
     for (bool fs : {true,false}) {
         atomic=fs;
         fault.clear();
@@ -493,20 +581,32 @@ test += r"""
 }
 void CheckHeaders() {
     CSTHeader h{};
+    assert(HasRequiredContent(h));
+    h.azrf_meta.magic=azrf_meta_magic;
+    assert(HasRequiredContent(h));
+    h.azrf_meta.external_content={91,42};
+    assert(!HasRequiredContent(h));
+    FileUtil::SetExternalContent(FileUtil::ContentRole::Update,"fd://11",91);
+    FileUtil::SetExternalContent(FileUtil::ContentRole::Dlc,"fd://12",41);
+    assert(!HasRequiredContent(h));
+    FileUtil::SetExternalContent(FileUtil::ContentRole::Dlc,"fd://15",42);
+    assert(HasRequiredContent(h));
+    FileUtil::external_content={};
+    h={};
     SaveStateInfo info{};
     h.program_id=42;
-    assert(!ValidateSaveState(h,info,42,0));
+    assert(!ValidateSaveState(h,info,42,0,{}));
     h.filetype=header_magic_bytes;
-    assert(!ValidateSaveState(h,info,43,0));
-    assert(ValidateSaveState(h,info,42,0) && info.status==SaveStateInfo::ValidationStatus::RevisionMismatch);
+    assert(!ValidateSaveState(h,info,43,0,{}));
+    assert(ValidateSaveState(h,info,42,0,{}) && info.status==SaveStateInfo::ValidationStatus::RevisionMismatch);
     h.build_version[0]='0';
-    assert(ValidateSaveState(h,info,42,0) && info.status==SaveStateInfo::ValidationStatus::RevisionMismatch);
+    assert(ValidateSaveState(h,info,42,0,{}) && info.status==SaveStateInfo::ValidationStatus::RevisionMismatch);
     h.build_name.fill('x');
     h.build_version.fill('y');
-    assert(ValidateSaveState(h,info,42,0) && info.status==SaveStateInfo::ValidationStatus::BuildMismatch);
+    assert(ValidateSaveState(h,info,42,0,{}) && info.status==SaveStateInfo::ValidationStatus::BuildMismatch);
     assert(info.build_name.size()==20 && info.build_version.size()==20);
     for (int i=0;i<20;i++) h.revision[i]=std::stoi(std::string(Common::g_scm_rev.substr(2*i,2)),nullptr,16);
-    assert(ValidateSaveState(h,info,42,0) && info.status==SaveStateInfo::ValidationStatus::OK);
+    assert(ValidateSaveState(h,info,42,0,{}) && info.status==SaveStateInfo::ValidationStatus::OK);
     std::cout<<"CST 256-byte header, legacy empty version, same revision, version mismatch, wrong title, bounded fields passed\n";
 }
 }
@@ -527,7 +627,8 @@ void CheckLayout() {
 test += r"""
 void CheckRouting() {
     enum class SaveStateStatus {NONE,LOADING};
-    enum class ResultStatus {ErrorCoreExceptionRaised,ErrorSavestate};
+    enum class ResultStatus {ErrorCoreExceptionRaised,ErrorSavestate,ErrorSavestateUnrecoverable};
+    bool state_load_incomplete=false;
     for (bool began : {false,true}) {
         SaveStateStatus save_state_status=began ? SaveStateStatus::LOADING : SaveStateStatus::NONE;
         bool is_powered_on=true;

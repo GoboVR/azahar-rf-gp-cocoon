@@ -26,12 +26,16 @@ internal data class CiaItem(
         else -> 3
     }
     val group = if (kind < 3) tid.takeLast(8) else tid
+    // Preserve all 32 low bits, including regional and variation identifiers.
+    val addOnProgramId: Long?
+        get() = if (valid && kind in 1..2) ("00040000" + group).toLongOrNull(16) else null
     var note = ""
     var selected = false
 }
 
 internal object CiaPlan {
-    fun accepts(name: String) = name.substringAfterLast('.', "").lowercase() in setOf("cia", "zcia")
+    val extensions = setOf("cia", "zcia")
+    fun accepts(name: String) = name.substringAfterLast('.', "").lowercase() in extensions
 
     fun prepare(input: List<CiaItem>): List<CiaItem> {
         val sorted = input.sortedWith(

@@ -15,6 +15,18 @@ fun main() {
     check(QuickStateKeys.ambiguous(listOf(102), listOf(102, 97)))
     check(!QuickStateKeys.ambiguous(listOf(102, 96), listOf(102, 97)))
     check(Input(axis = 17, direction = 1).physicalKeys() == listOf(104))
+    val touch = Input(shortcut = listOf(773, 700), virtual = true)
+    check(save.valueFromString(save.valueToString(touch)) == touch)
+    check(save.displayValue(touch) == "L + A")
+    check(touch.physicalKeys().isEmpty())
+    for (bad in listOf("", "700", "700+700", "700+709+711", "700+706", "700+701+702+703+704",
+        "700+99", "700+X", "oops:700+701")) {
+        check(load.valueFromString(QuickStateKeys.TOUCH_PREFIX + bad).empty)
+    }
+    config.setGlobal(save, touch)
+    val touchSettings = CitraSettings()
+    PadProfile.read(PadProfile.from(config).bytes().inputStream()).applyTo(touchSettings)
+    check(touchSettings.get(save) == touch)
     config.setGlobal(save, Input(shortcut = listOf(102, 97)))
     config.setGlobal(load, Input(shortcut = listOf(102, -31)))
     config.setGlobal(InputMappingSetting.BUTTON_A, Input(key = 96))

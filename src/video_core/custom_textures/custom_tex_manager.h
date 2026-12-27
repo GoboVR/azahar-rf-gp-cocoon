@@ -4,12 +4,14 @@
 
 #pragma once
 
+#include <functional>
 #include <list>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include "common/thread_worker.h"
 #include "video_core/custom_textures/material.h"
+#include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace Core {
@@ -22,20 +24,36 @@ struct FSTEntry;
 
 namespace VideoCore {
 
-class SurfaceParams;
+// A replacement image and its supplied mip levels become visible in one tick.
+struct CustomUpload {
+    struct Level {
+        const Material* material{};
+        SurfaceInterval interval{};
+    };
+    u32 slot;
+    std::array<Level, MAX_PICA_LEVELS> levels{};
+};
 
-struct AsyncUpload {
-    const Material* material;
-    std::function<bool()> func;
+class CustomTextureQueue {
+public:
+    void Enqueue(u32 slot, u32 level, const Material* material, SurfaceInterval interval);
+    void Cancel(u32 slot);
+    void Reset();
+    void TickFrame(const std::function<bool(const CustomUpload&)>& submit);
+
+    std::size_t Size() const {
+        return pending.size();
+    }
+
+private:
+    std::list<CustomUpload> pending;
+    std::unordered_map<u32, std::list<CustomUpload>::iterator> by_slot;
 };
 
 class CustomTexManager {
 public:
     explicit CustomTexManager(Core::System& system);
     ~CustomTexManager();
-
-    /// Processes queued texture uploads
-    void TickFrame();
 
     /// Searches the load directory assigned to program_id for any custom textures and loads them
     void FindCustomTextures();
@@ -56,8 +74,9 @@ public:
     /// Returns the material assigned to the provided data hash
     Material* GetMaterial(u64 data_hash);
 
-    /// Decodes the textures in material to a consumable format and uploads it.
-    bool Decode(Material* material, std::function<bool()>&& upload);
+    /// True when the material can be uploaded synchronously. Otherwise queue it or fall back.
+    bool Decode(Material* material, CustomTextureQueue& queue, u32 slot, u32 level,
+                SurfaceInterval interval);
 
     /// True when mipmap uploads should be skipped (legacy packs only)
     bool SkipMipmaps() const noexcept {
@@ -86,7 +105,6 @@ private:
     std::unordered_map<u64, std::unique_ptr<Material>> material_map;
     std::unordered_map<std::string, std::vector<u64>> path_to_hash_map;
     std::vector<std::unique_ptr<CustomTexture>> custom_textures;
-    std::list<AsyncUpload> async_uploads;
     std::unique_ptr<Common::ThreadWorker> workers;
     bool textures_loaded{false};
     bool async_custom_loading{true};

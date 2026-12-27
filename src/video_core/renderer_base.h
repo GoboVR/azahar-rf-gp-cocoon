@@ -47,6 +47,9 @@ public:
                           Frontend::EmuWindow* secondary_window);
     virtual ~RendererBase();
 
+    // Actual primary-window filters (top byte 0, bottom byte 1). UI reads can outlive the renderer.
+    inline static std::atomic<u32> screen_filter_status{};
+
     /// Returns the rasterizer owned by the renderer
     virtual VideoCore::RasterizerInterface* Rasterizer() = 0;
 

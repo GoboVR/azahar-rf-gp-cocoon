@@ -31,17 +31,21 @@ object DiskShaderCacheProgress {
             when (stage) {
                 LoadCallbackStage.Prepare -> emulationViewModel.updateProgress("", 0, 0)
 
-                LoadCallbackStage.Decompile -> emulationViewModel.updateProgress(
-                    emulationActivity.getString(R.string.preparing_shaders),
-                    progress,
-                    max
-                )
+                LoadCallbackStage.Decompile -> {
+                    emulationViewModel.updateProgress(
+                        emulationActivity.getString(R.string.preparing_shaders),
+                        progress,
+                        max
+                    )
+                }
 
-                LoadCallbackStage.Build -> emulationViewModel.updateProgress(
-                    emulationActivity.getString(R.string.building_shaders, obj),
-                    progress,
-                    max
-                )
+                LoadCallbackStage.Build -> {
+                    emulationViewModel.updateProgress(
+                        emulationActivity.getString(R.string.building_shaders, obj),
+                        progress,
+                        max
+                    )
+                }
 
                 LoadCallbackStage.Complete -> Unit
             }

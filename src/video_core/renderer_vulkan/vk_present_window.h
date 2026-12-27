@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include "common/polyfill_thread.h"
@@ -25,6 +26,7 @@ class Instance;
 class Swapchain;
 class Scheduler;
 class RenderManager;
+class FrontBuffer;
 
 /// What a frame is drawn into: an image apart that is then copied into one of the swapchain, or
 /// that one itself (PresentWindow::DrawsIntoSwapchain)
@@ -118,11 +120,17 @@ public:
         return copy_meter.Take()[0];
     }
 
-    /// Frames whose image of the display was waited for on the render thread and for how long
-    /// in all, since this was last called
-    std::pair<u32, std::chrono::nanoseconds> TakeLateImages() {
-        return {late_count.exchange(0, std::memory_order_relaxed),
-                std::chrono::nanoseconds{late_wait_ns.exchange(0, std::memory_order_relaxed)}};
+    struct ImageWaits {
+        u32 count{};
+        std::chrono::nanoseconds total{};
+        std::chrono::nanoseconds longest{};
+    };
+
+    ImageWaits TakeImageWaits() {
+        std::scoped_lock lock{queue_mutex};
+        const auto result = image_waits;
+        image_waits = {};
+        return result;
     }
 
     /// Recreates the render frame to match provided parameters.
@@ -135,6 +143,10 @@ public:
     /// refreshes of the display. 1 where that is not known or not wanted.
     double SpeedScale() const {
         return pacer.SpeedScale();
+    }
+
+    bool IsPacingActive() const {
+        return pacer.IsActive();
     }
 
     /// This is called to notify the rendering backend of a surface change
@@ -192,8 +204,6 @@ private:
     /// With queue_mutex held: tells the pacer whether a frame waits for the display to have an
     /// image free, after either side of that changed
     void UpdateImageWait();
-    /// Whether something changed that the swapchain was made for
-    bool IsOutdated();
 
     /// Tells the frame pacer and the hitch tracker about the display behind the swapchain.
     void UpdateDisplay();
@@ -241,6 +251,7 @@ private:
     /// Whether this is the window whose images are paced and followed by the hitch tracker
     bool is_main_window{};
     VideoCore::FramePacer pacer;
+    std::unique_ptr<FrontBuffer> front_buffer;
     /// Whether the swapchain shows every image and tells when, which pacing needs
     std::atomic_bool can_pace{};
     u32 next_present_id{};
@@ -293,9 +304,7 @@ private:
     } image_shape{};
     std::atomic_bool closing{};
     std::atomic_bool redraw_requested{};
-    /// For the log: frames that got their image late, and for how long the render thread waited
-    std::atomic<u32> late_count{};
-    std::atomic<u64> late_wait_ns{};
+    ImageWaits image_waits{}; // Protected by queue_mutex, like late_waits.
 };
 
 } // namespace Vulkan

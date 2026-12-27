@@ -11,8 +11,11 @@ import androidx.core.net.toUri
 import java.io.File
 import java.io.IOException
 import java.util.HashSet
+import java.util.UUID
+import kotlinx.parcelize.IgnoredOnParcel
 import kotlinx.parcelize.Parcelize
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.activities.EmulationActivity
@@ -38,8 +41,11 @@ class Game(
     val isCompressed: Boolean = false,
     val filename: String
 ) : Parcelable {
-    val keyAddedToLibraryTime get() = "${filename}_AddedToLibraryTime"
-    val keyLastPlayedTime get() = "${filename}_LastPlayed"
+    @IgnoredOnParcel
+    @Transient
+    private val historyId = UUID.nameUUIDFromBytes("$isInstalled:${mediaType.value}:$path".toByteArray())
+    val keyAddedToLibraryTime get() = "${historyId}_AddedToLibraryTime"
+    val keyLastPlayedTime get() = "${historyId}_LastPlayed"
 
     val launchIntent: Intent
         get() {
@@ -67,23 +73,19 @@ class Game(
         }
 
     override fun equals(other: Any?): Boolean {
-        if (other !is Game) {
-            return false
-        }
-
-        return hashCode() == other.hashCode()
+        if (this === other) return true
+        if (other !is Game) return false
+        return path == other.path && titleId == other.titleId && mediaType == other.mediaType &&
+            isInstalled == other.isInstalled && valid == other.valid && filename == other.filename &&
+            title == other.title && description == other.description && company == other.company &&
+            regions == other.regions && fileType == other.fileType && isCompressed == other.isCompressed &&
+            isSystemTitle == other.isSystemTitle && isVisibleSystemTitle == other.isVisibleSystemTitle &&
+            isInsertable == other.isInsertable && icon.contentEquals(other.icon)
     }
 
-    override fun hashCode(): Int {
-        var result = title.hashCode()
-        result = 31 * result + description.hashCode()
-        result = 31 * result + regions.hashCode()
-        result = 31 * result + path.hashCode()
-        result = 31 * result + titleId.hashCode()
-        result = 31 * result + mediaType.hashCode()
-        result = 31 * result + company.hashCode()
-        return result
-    }
+    // Hash the library identity without walking the icon pixels.
+    override fun hashCode(): Int =
+        31 * (31 * path.hashCode() + mediaType.value) + isInstalled.hashCode()
 
     enum class MediaType(val value: Int) {
         NAND(0),
@@ -95,12 +97,16 @@ class Game(
         }
     }
 
+    // Two copies can share both a title ID and a user-provided shortcut label.
+    internal fun shortcutId(label: String): String =
+        UUID.nameUUIDFromBytes("$isInstalled:$path\u0000$label".toByteArray()).toString()
+
     companion object {
         const val REGION_ENCRYPTED = "Encrypted metadata"
 
         val extensions: Set<String> = HashSet(
             listOf(
-                "3dsx", "app", "axf", "cci", "cxi", "elf",
+                "3dsx", "app", "axf", "cci", "cxi", "elf", "cia", "zcia",
                 "z3dsx", "zcci", "zcxi", "bcci", "bcxi", "3ds", "z3ds"
             )
         )

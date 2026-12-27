@@ -77,3 +77,6 @@ verify/
 .env.*
 local.properties
 rf-plus-build/
+
+# Local GP Windows build tools, offline dependencies, caches and outputs
+/.gp-local/

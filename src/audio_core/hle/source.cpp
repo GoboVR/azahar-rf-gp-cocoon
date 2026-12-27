@@ -449,7 +449,7 @@ void Source::GenerateFrame() {
     current_frame.fill({});
 
     // A looping PCM buffer can be updated by the application while the DSP is
-    // playing it. Refresh only the not-yet-consumed part from emulated RAM.
+    // playing it. Refresh the next frame from RAM without rebuilding the queue.
     //
     // current_sample_number is maintained below from the exact amount of input
     // removed by AudioInterp, so the memory offset and current_buffer stay in sync.
@@ -467,8 +467,9 @@ void Source::GenerateFrame() {
         const u8* const memory = memory_system->GetPhysicalPointer(physical_address);
 
         if (memory) {
-            const u32 remaining_samples = state.current_buffer_length - state.current_sample_number;
-            state.current_buffer = Codec::DecodePCM16(num_channels, memory, remaining_samples);
+            AudioInterp::RefreshPCM16(state.interp_state, state.rate_multiplier, state.current_buffer,
+                                      num_channels, memory,
+                                      state.current_buffer_length - state.current_sample_number);
         }
     }
 

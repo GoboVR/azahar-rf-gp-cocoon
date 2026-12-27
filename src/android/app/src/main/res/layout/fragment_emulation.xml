@@ -23,6 +23,14 @@
             android:focusable="false"
             android:focusableInTouchMode="false" />
 
+        <ImageView
+            android:id="@+id/paused_frame"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:importantForAccessibility="no"
+            android:scaleType="fitCenter"
+            android:visibility="gone" />
+
         <org.citra.citra_emu.overlay.ScreenBezelView
             android:id="@+id/gp_bezel"
             android:layout_width="match_parent"
@@ -46,6 +54,7 @@
 
         <Button
             android:id="@+id/done_control_config"
+            android:foreground="?attr/gpMenuHighlight"
             style="@style/Widget.Material3.Button.ElevatedButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -170,6 +179,7 @@
         android:layout_height="match_parent"
         android:layout_gravity="start"
         app:headerLayout="@layout/header_in_game"
+        app:itemBackground="?attr/gpMenuHighlight"
         app:menu="@menu/menu_in_game"
         tools:visibility="gone" />
 

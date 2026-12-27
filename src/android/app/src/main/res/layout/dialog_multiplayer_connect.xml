@@ -49,6 +49,8 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_lobby_browser"
+                app:strokeWidth="3dp"
+                app:strokeColor="?attr/gpMenuFilledStroke"
                 style="@style/Widget.Material3.Button"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -74,6 +76,8 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_join"
+                app:strokeWidth="3dp"
+                app:strokeColor="?attr/gpMenuButtonStroke"
                 style="@style/Widget.Material3.Button.ElevatedButton"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -88,6 +92,8 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_create"
+                app:strokeWidth="3dp"
+                app:strokeColor="?attr/gpMenuButtonStroke"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"

@@ -40,8 +40,7 @@ float ColorDist(vec4 a, vec4 b) {
     vec4 diff = a - b;
     vec3 YCbCr = diff.rgb * MATRIX;
     // LUMINANCE_WEIGHT is currently 1, otherwise y would be multiplied by it
-    float d = length(YCbCr);
-    return sqrt(a.a * b.a * d * d + diff.a * diff.a);
+    return sqrt(a.a * b.a * dot(YCbCr, YCbCr) + diff.a * diff.a);
 }
 
 bool IsPixEqual(const vec4 pixA, const vec4 pixB) {
@@ -59,7 +58,7 @@ float GetLeftRatio(vec2 center, vec2 origin, vec2 direction) {
 }
 
 #ifdef VULKAN
-#define P(x, y) textureLod(tex, clamp(coord + vec2(x, y) / source_size, lo, hi), 0.0)
+#define P(x, y) texelFetch(tex, clamp(center + ivec2(x, y), lo, hi), 0)
 #else
 #define P(x, y) textureOffset(tex, coord, ivec2(x, y))
 #endif
@@ -67,10 +66,12 @@ float GetLeftRatio(vec2 center, vec2 origin, vec2 direction) {
 void main() {
     vec2 source_size = vec2(textureSize(tex, 0));
     vec2 pos = fract(tex_coord * source_size) - vec2(0.5, 0.5);
-    vec2 coord = tex_coord - pos / source_size;
 #ifdef VULKAN
-    vec2 lo = src_origin + 0.5 / source_size;
-    vec2 hi = max(lo, src_origin + src_span - 0.5 / source_size);
+    ivec2 center = ivec2(floor(tex_coord * source_size));
+    ivec2 lo = ivec2(round(src_origin * source_size));
+    ivec2 hi = lo + ivec2(round(src_span * source_size)) - 1;
+#else
+    vec2 coord = tex_coord - pos / source_size;
 #endif
 
     //---------------------------------------
@@ -88,6 +89,11 @@ void main() {
     vec4 G = P(-1, 1);
     vec4 H = P(0, 1);
     vec4 I = P(1, 1);
+    if (E == B && E == D && E == F && E == H) {
+        // Every corner rule requires E to differ from both adjacent axes.
+        frag_color = E;
+        return;
+    }
     // blendResult Mapping: x|y|
     //                      w|z|
     ivec4 blendResult = ivec4(BLEND_NONE, BLEND_NONE, BLEND_NONE, BLEND_NONE);

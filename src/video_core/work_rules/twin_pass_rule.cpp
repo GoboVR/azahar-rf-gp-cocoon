@@ -89,9 +89,11 @@ Vote TwinPassRule::OnTransfer(const TransferFacts& facts) {
     return Vote::Carry;
 }
 
-void TwinPassRule::OnOtherWork() {
+void TwinPassRule::OnOtherWork(PAddr, PAddr) {
     MeasureApart();
     CarryOutCopy("the result of a command list is put back");
+    // A restored prefix replaces the first pass image. Matching suffixes still have to be drawn.
+    EndRuns();
 }
 
 void TwinPassRule::OnFrameEnd([[maybe_unused]] const FrameFacts& facts) {
@@ -344,7 +346,7 @@ void TwinPassRule::EndRuns() {
         // Not the pattern: nothing but draws lies between the copy and the blending
         if (frames_alike >= FRAMES_ALIKE) {
             LOG_INFO(HW_GPU,
-                     "The scene drawn twice at {:08X} is no longer: a fill or a transfer "
+                     "The scene drawn twice at {:08X} is no longer: another write "
                      "came within its second pass ({} draws of it were left out)",
                      target, left_out_now);
         }
@@ -549,7 +551,6 @@ bool TwinPassRule::LeavesOut(DrawFacts& facts) {
         if (color == target) {
             phase = Phase::Second;
             at = 0;
-            left_out_now = 0;
             twins = compared;
             leaving_out = compared && frames_alike >= FRAMES_ALIKE && !verifying &&
                           (Common::TraceMarkers::Experiments3() &
@@ -675,6 +676,7 @@ bool TwinPassRule::LeavesOut(DrawFacts& facts) {
                 // The draw makes all of it anew
                 rows_stale = 0;
             }
+            left_out_now = 0;
             phase = Phase::Copied;
             run_target = color;
             run_draws = 1;

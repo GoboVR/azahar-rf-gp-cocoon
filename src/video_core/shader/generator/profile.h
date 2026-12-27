@@ -43,6 +43,8 @@ struct Profile {
 
     u8 vk_disable_spirv_optimizer{};
     u8 vk_use_spirv_generator{};
+    // Part of the cached shader profile. A different arithmetic mode requires new SPIR-V.
+    u8 vk_precise_math{};
     std::array<VKFormatTraits, 16> vk_format_traits{};
 
     u8 is_vulkan{};

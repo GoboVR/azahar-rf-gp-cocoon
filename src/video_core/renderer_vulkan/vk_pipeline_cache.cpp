@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -24,6 +25,7 @@
 #include <dlfcn.h>
 #endif
 
+#include "common/app_storage.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
 #include "common/hash.h"
@@ -31,11 +33,13 @@
 #include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "common/scope_exit.h"
+#include "common/rf_render_compat.h"
 #include "common/settings.h"
 #include "common/trace_markers.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
 #include "video_core/pica/shader_setup.h"
+#include "video_core/renderer_vulkan/vk_cache_load_policy.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compiler_worker_policy.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
@@ -98,6 +102,13 @@ constexpr std::size_t MAX_DRIVER_CACHES = 6;
 // Driver data is optional. Bound the temporary host allocation without
 // deleting a large cache which another build may be able to use.
 constexpr u64 MAX_DRIVER_FILE = 256ull << 20;
+
+constexpr std::size_t DriverPayloadLimit(std::size_t identity_size) {
+    constexpr std::size_t budget = MAX_DRIVER_FILE - sizeof(DriverCacheFileHeader);
+    return identity_size < budget ? budget - identity_size : 0;
+}
+static_assert(DriverPayloadLimit(MAX_DRIVER_FILE) == 0);
+static_assert(DriverPayloadLimit(1) + 1 + sizeof(DriverCacheFileHeader) == MAX_DRIVER_FILE);
 
 bool RecoverDriverFile(const std::string& path) {
     if (FileUtil::Exists(path)) {
@@ -289,11 +300,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), TEXTURE_BINDINGS<1>},
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), UTILITY_BINDINGS, 32}},
       trivial_vertex_shader{
-          instance,
-          SPIRV::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), false)},
+          instance, SPIRV::GenerateTrivialVertexShader(
+                        instance.IsShaderClipDistanceSupported(), false,
+                        !instance.UseGeometryShaders() &&
+                            !instance.IsFragmentShaderBarycentricSupported())},
       wide_trivial_vertex_shader{
-          instance,
-          SPIRV::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)} {
+          instance, SPIRV::GenerateTrivialVertexShader(
+                        instance.IsShaderClipDistanceSupported(), true,
+                        !instance.UseGeometryShaders() &&
+                            !instance.IsFragmentShaderBarycentricSupported())} {
     scheduler.RegisterOnDispatch([this] { update_queue.Flush(); });
     // Nothing waits for what the optimizer builds, so it gives way to everything else. It is
     // one thread, which this therefore runs on.
@@ -317,8 +332,12 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .has_logic_op = !instance.NeedsLogicOpEmulation(),
         .vk_disable_spirv_optimizer = Settings::values.disable_spirv_optimizer.GetValue(),
         .vk_use_spirv_generator = Settings::values.spirv_shader_gen.GetValue(),
+        .vk_precise_math = RFCompat::precise_shader_math && Settings::values.spirv_shader_gen.GetValue(),
         .is_vulkan = true,
     };
+
+    LOG_INFO(Render_Vulkan, "[GP-Config] SPIR-V precise math requested={} active={}",
+             RFCompat::precise_shader_math, profile.vk_precise_math != 0);
 
     const auto& traits = instance.GetAllTraits();
     size_t i = 0;
@@ -380,8 +399,7 @@ std::string PipelineCache::GetLegacyDriverCachePath(u64 program_id) const {
 
 bool PipelineCache::WriteDriverCacheFile(const std::string& path,
                                          std::span<const u8> driver_data) const {
-    if (driver_identity.size() > MAX_DRIVER_FILE - sizeof(DriverCacheFileHeader) ||
-        driver_data.size() > MAX_DRIVER_FILE - sizeof(DriverCacheFileHeader) - driver_identity.size()) {
+    if (driver_data.empty() || driver_data.size() > DriverPayloadLimit(driver_identity.size())) {
         return false;
     }
     DriverCacheFileHeader header{};
@@ -513,10 +531,10 @@ void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
     // Loading has all cores; what is still being built when the game starts is held back
     SetBackgroundBuildsThrottled(false);
     DrainBeforeCacheChange();
-    const bool flag_set = SetCacheLoadFlag(GetProgramID());
+    disk_enabled = SetCacheLoadFlag(GetProgramID());
     LoadDriverPipelineDiskCache(stop_loading, callback);
     LoadDiskCache(stop_loading, callback);
-    if (flag_set) {
+    if (disk_enabled) {
         QueueClearCacheLoadFlag(GetProgramID());
     }
     SetBackgroundBuildsThrottled(true);
@@ -546,46 +564,83 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
 
     SetBackgroundBuildsThrottled(false);
     SCOPE_EXIT({ SetBackgroundBuildsThrottled(true); });
-    const bool flag_set = SetCacheLoadFlag(title_id);
-
     DrainBeforeCacheChange();
     // Save current driver cache, if one was loaded, update program ID and load the new driver cache
     if (curr_disk_cache) {
         SaveDriverPipelineDiskCache();
     }
     SetProgramID(title_id);
+    disk_enabled = SetCacheLoadFlag(title_id);
     LoadDriverPipelineDiskCache(stop_loading, nullptr);
 
     // Switch the disk shader cache after driver cache is switched
     SwitchDiskCache(title_id, stop_loading, callback);
-    if (flag_set) {
+    if (disk_enabled) {
         QueueClearCacheLoadFlag(title_id);
     }
 }
 
 bool PipelineCache::LoadCacheCrashed(u64 title_id) const {
+#ifdef ANDROID
+    // Android can recover inside SetCacheLoadFlag. Skipping SwitchCache here
+    // would leave the previous title's pipelines bound.
+    return false;
+#else
     return Settings::values.use_disk_shader_cache && !load_flag_titles.contains(title_id) &&
            FileUtil::Exists(GetLoadFlagPath(title_id));
+#endif
 }
 
 bool PipelineCache::SetCacheLoadFlag(u64 title_id) {
-    // Buggy drivers can crash while building the cached pipelines, and the crash would then repeat
-    // on every load. The flag lets the next load detect it and warn the user.
+    rebuilding_pipelines = false;
     if (!Settings::values.use_disk_shader_cache || !EnsureDirectories()) {
         return false;
     }
-    load_flag_titles.insert(title_id);
-    if (!FileUtil::CreateEmptyFile(GetLoadFlagPath(title_id))) {
+    const auto flag = GetLoadFlagPath(title_id);
+#ifdef ANDROID
+    struct {
+        bool Exists(const std::string& path) const { return FileUtil::Exists(path); }
+        bool Create(const std::string& path) const { return FileUtil::CreateEmptyFile(path); }
+        bool Remove(const std::string& path) const { return FileUtil::Delete(path); }
+        bool Rename(const std::string& from, const std::string& to) const {
+            return FileUtil::Rename(from, to);
+        }
+    } storage;
+    const auto mode = CacheLoadPolicy::Begin(storage, flag, [&] {
+        const auto driver = GetDriverCachePath(title_id);
+        const auto pl = fmt::format("{}/{:016X}_pl", GetTransferableDir(), title_id);
+        return std::array{driver, driver + ".bak", GetLegacyDriverCachePath(title_id),
+                          pl + ".vkch", pl + ".vkch.bak", pl + "_temp.vkch"};
+    });
+    if (mode == CacheLoadPolicy::Mode::MemoryOnly) {
+        LOG_WARNING(Render_Vulkan, "[GP-Cache] {:016X} recovery unavailable, RAM only", title_id);
+        return false;
+    }
+    rebuilding_pipelines = mode == CacheLoadPolicy::Mode::Rebuild;
+    if (rebuilding_pipelines) {
+        LOG_WARNING(Render_Vulkan, "[GP-Cache] {:016X} interrupted warmup, rebuilding pipelines",
+                    title_id);
+    }
+#else
+    if (!FileUtil::CreateEmptyFile(flag)) {
         LOG_ERROR(Render_Vulkan, "Failed to create the load flag of title_id={:016X}", title_id);
         return false;
     }
+    load_flag_titles.insert(title_id);
+#endif
     return true;
 }
 
 void PipelineCache::QueueClearCacheLoadFlag(u64 title_id) {
-    GpuFault::QueueWork(pipeline_workers, "pipeline cache worker", [path = GetLoadFlagPath(title_id), disk_cache = curr_disk_cache] {
+    auto path = GetLoadFlagPath(title_id);
+    if (rebuilding_pipelines) {
+        path += ".retry";
+    }
+    GpuFault::QueueWork(pipeline_workers, "pipeline cache worker", [path, disk_cache = curr_disk_cache] {
         disk_cache->WaitLoadCachedPipelines();
-        FileUtil::Delete(path);
+        if (!GpuFault::Failed() && !FileUtil::Delete(path)) {
+            LOG_WARNING(Render_Vulkan, "[GP-Cache] could not clear warmup marker");
+        }
     });
 }
 
@@ -603,7 +658,7 @@ void PipelineCache::LoadDriverPipelineDiskCache(
         std::scoped_lock lock{driver_cache_mutex};
         driver_cache_stored_size = 0;
         driver_cache_stored_hash = 0;
-        driver_cache_writable = true;
+        driver_cache_writable = disk_enabled;
     }
 
     const auto load_cache = [this, &callback](std::span<const u8> data = {}) {
@@ -639,7 +694,7 @@ void PipelineCache::LoadDriverPipelineDiskCache(
     };
 
     // Try to load existing pipeline cache if disk cache is enabled and directories exist
-    if (!Settings::values.use_disk_shader_cache || !EnsureDirectories()) {
+    if (!disk_enabled) {
         load_cache();
         return;
     }
@@ -745,11 +800,27 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     // holds it already. This is come by at every load of a save state and every exit, and
     // the cache grows with every pipeline that is new to it.
     const vk::Device device = instance.GetDevice();
+    // The allocating Vulkan-Hpp overload retries on growth and can exceed the file
+    // budget before we get a chance to check it. Skip an unstable snapshot instead.
+    std::size_t size{};
+    const auto read = [&](void* data) {
+        const auto result = device.getPipelineCacheData(*driver_pipeline_cache, &size, data);
+        if (result != vk::Result::eSuccess && result != vk::Result::eIncomplete) {
+            GpuFault::Driver("pipeline cache read", static_cast<int>(result));
+        }
+        return result == vk::Result::eSuccess;
+    };
+    if (!read(nullptr) || !size || size > DriverPayloadLimit(driver_identity.size())) {
+        return;
+    }
     std::vector<u8> cache_data;
-    GpuFault::Guard("pipeline cache read", [&] {
-        cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
-    });
-    if (GpuFault::Failed() || cache_data.empty()) {
+    try {
+        cache_data.resize(size);
+    } catch (const std::bad_alloc&) {
+        // Only the optional host copy failed. Keep the previous file and live cache.
+        return;
+    }
+    if (!read(cache_data.data()) || GpuFault::Failed() || size != cache_data.size()) {
         return;
     }
     const u64 hash = Common::ComputeHash64(cache_data.data(), cache_data.size());
@@ -788,7 +859,7 @@ void PipelineCache::SaveDriverPipelineDiskCacheWhenDue() {
     if (writer_active.load()) {
         return;
     }
-    if (!curr_disk_cache || !Settings::values.use_disk_shader_cache) {
+    if (!curr_disk_cache || !disk_enabled || !Settings::values.use_disk_shader_cache) {
         return;
     }
     const auto first = first_unsaved_pipeline.load(std::memory_order_acquire);
@@ -870,15 +941,6 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
     }
 }
 
-bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built, u32 vertices) {
-    GraphicsPipeline* const pipeline = FindPipeline(info, wait_built);
-    if (!pipeline) {
-        return false;
-    }
-    BindFound(pipeline, info, CurrentBindings(), vertices);
-    return true;
-}
-
 GraphicsPipeline* PipelineCache::FindPipeline(PipelineInfo& info, bool wait_built, bool for_draw) {
     MICROPROFILE_SCOPE(Vulkan_Bind);
 
@@ -906,6 +968,8 @@ void PipelineCache::BindFound(GraphicsPipeline* pipeline, const PipelineInfo& in
     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);
     const bool pipeline_dirty = (current_pipeline != pipeline) || is_dirty;
     switch_counts.draws++;
+    switch_counts.blend_enabled += info.state.blending.blend_enable ? 1u : 0u;
+    switch_counts.stencil_enabled += info.state.depth_stencil.stencil_test_enable ? 1u : 0u;
     if (pipeline_dirty) {
         const StaticPipelineInfo& was = last_bound_state;
         const StaticPipelineInfo& now = info.state;
@@ -1081,7 +1145,10 @@ ExtraVSConfig PipelineCache::CalcExtraConfig(const PicaVSConfig& config) {
     res.use_clip_planes = instance.IsShaderClipDistanceSupported();
     res.use_geometry_shader = use_geometry_shader;
     res.sanitize_mul = profile.enable_accurate_mul;
+    res.precise_math = profile.vk_precise_math;
     res.separable_shader = true;
+    res.use_tangent_basis =
+        !instance.UseGeometryShaders() && !instance.IsFragmentShaderBarycentricSupported();
     res.load_flags.fill(AttribLoadFlags::Float);
 
     for (u32 i = 0; i < config.state.used_input_vertex_attributes; i++) {
@@ -1229,11 +1296,7 @@ bool PipelineCache::EnsureDirectories() const {
 }
 
 std::string PipelineCache::GetVulkanDir() const {
-#ifdef GP_PERFLAB
-    return FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan-perflab2" + DIR_SEP;
-#else
-    return FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan" + DIR_SEP;
-#endif
+    return AppStorage::VulkanDir();
 }
 
 std::string PipelineCache::GetPipelineCacheDir() const {

@@ -1,10 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="gp_game_override">Game override</string>
+    <string name="gp_clear_legacy">Long-press to clear earlier enhancements for this game</string>
+    <string name="gp_reset_legacy_confirmation">Clear texture sampling and earlier enhancements for this game? Separately chosen filters, text, artwork and AI options will be kept.</string>
+    <string name="gp_remove_override">Game override · Long-press to remove</string>
+    <string name="gp_value_with_global">%1$s · Global setting (%2$s)</string>
+    <string name="gp_value_inherited">%1$s · Follows global settings</string>
+    <string name="gp_value_from_legacy">%1$s · From earlier settings for this game</string>
+    <string name="gp_value_from_filter">%1$s · Affected by this game’s filter (global setting %2$s)</string>
+    <string name="gp_enhanced">GP smart enhancement</string>
+    <string name="gp_manual_2d">Texture settings</string>
+    <string name="gp_manual_2d_summary">Sampling, upscaling filters and GP customization</string>
+    <string name="gp_smart_texture_summary">GP smart enhancement is selected. Customize it here.</string>
+    <string name="gp_sampling_summary">Choose how textures are drawn. Select GP smart enhancement for text and 2D artwork.</string>
+    <string name="gp_sampling_running">Stop the game to switch to or from GP smart enhancement.</string>
+    <string name="gp_filter_summary">Enlarge textures before drawing. Higher resolutions use more GPU memory.</string>
+    <string name="gp_smart_filter_saved">GP uses the original textures. Your filter will apply again when you switch sampling modes.</string>
+    <string name="gp_enhancement_settings">Customize GP smart enhancement</string>
+    <string name="gp_active_summary">Adjust sampling, text, 2D artwork, AI and atlas boundaries.</string>
+    <string name="gp_inactive_summary">Settings are saved here. Select GP smart enhancement under Texture sampling to apply them.</string>
+    <string name="gp_base_sampling">Base sampling</string>
+    <string name="gp_base_game">Game controlled</string>
+    <string name="gp_base_summary">Choose how GP samples textures outside the selected reconstruction methods.</string>
+    <string name="gp_font_mode">Text enhancement</string>
+    <string name="gp_font_summary">Improve supported lettering at higher internal resolutions.</string>
+    <string name="gp_sprite_mode">2D reconstruction</string>
+    <string name="gp_sprite_summary">Adjust the outlines of supported icons, sprites and portraits.</string>
+    <string name="gp_ai_mode">AI upscaling</string>
+    <string name="gp_ai_summary">Process eligible artwork in the background. Uses CPU time and GPU memory.</string>
+    <string name="gp_ai_saved">Saved for when 2D reconstruction is set to Automatic.</string>
+    <string name="gp_atlas_isolation">Isolate atlas tiles</string>
+    <string name="gp_atlas_summary">Keep base sampling inside detected tiles to reduce seams and color bleeding. Reconstruction of recognized color tiles always stays within their edges.</string>
     <string name="gp_graphics_quality">Resolution</string>
     <string name="gp_graphics_enhancement">Text and textures</string>
     <string name="gp_graphics_output">Final image</string>
-    <string name="gp_display_options">More display settings</string>
-    <string name="gp_display_options_summary">Output resolution, smoothing and scaling</string>
+    <string name="gp_display_options">Display and output</string>
+    <string name="gp_display_options_summary">Bottom screen, dynamic resolution, screen upscaling, supersampling and shaders</string>
     <string name="gp_performance">Performance</string>
     <string name="gp_performance_summary">Shader compilation, disk cache and frame pacing</string>
     <string name="gp_compatibility">Graphics fixes</string>
@@ -15,15 +46,84 @@
     <string name="gp_texture_packs_summary">Load texture packs or export game textures.</string>
     <string name="gp_graphics_developer">Graphics developer options</string>
     <string name="gp_graphics_developer_summary">SPIR-V generation and optimization</string>
-    <string name="gp_font_summary">Vulkan at 1.5× or higher. Smart redraw needs 2× and supports some games. Restart the game after changing this.</string>
-    <string name="gp_font_sampling_conflict">For HD text, turn off texture filters and avoid nearest sampling. Restart the game after changing the font mode.</string>
-    <string name="gp_sampling_summary">Controls texture smoothing. On Vulkan, try Smart for seams or Sharp bilinear for crisper 2D art.</string>
-    <string name="gp_filter_summary">Enlarges game textures and uses more GPU memory. Leave off for HD text.</string>
-    <string name="gp_upscaling_summary">On Vulkan, sharpens the picture when scaled up to fill the screen.</string>
-    <string name="gp_upscaling_overridden">Post-processing takes priority. Turn it off to use the saved upscaling settings.</string>
-    <string name="gp_post_stereo">Turn off stereoscopic 3D to use RetroArch presets.</string>
+    <string name="gp_upscaling_summary">Filters the finished image only when enlarging it. Try Smooth pixels at 100% for text or SGSR 1 for 3D.</string>
+    <string name="gp_upscaling_overridden">Active post-processing, anaglyph or interlaced output overrides both upscaling and supersampling. Your settings are retained.</string>
+    <string name="gp_post_stereo">Applies a filter to the full screen. Turn off stereoscopic 3D to use RetroArch presets.</string>
     <string name="gp_twin_draws_included">Already covered by Keep all draws. This choice takes effect again when that option is off. Restart required.</string>
     <string name="gp_shader_parent">‹ Parent folder</string>
     <string name="gp_sampling_game_default">Game controlled (default)</string>
-    <string name="gp_sampling_requires_hw">Smart and Sharp bilinear need Vulkan and hardware shaders. With hardware shaders off, both use the game’s sampling mode.</string>
+    <string name="gp_smooth_pixels">Smooth pixels</string>
+    <string name="gp_nearest">Nearest</string>
+    <string name="gp_linear">Linear</string>
+    <string name="gp_post_filter">Post-processing</string>
+    <string name="gp_stereo_filter">Stereo</string>
+    <string name="gp_mixed_filter">Mixed</string>
+    <string name="gp_actual_filters">Top · %1$s    Bottom · %2$s</string>
+    <string name="gp_not_displayed">Not shown</string>
+    <string-array name="gp_base_hints">
+        <item>Keep the original sampling for other textures.</item>
+        <item>Smooth transitions between adjacent pixels.</item>
+        <item>Smooth recognized sprites and reduce bleeding between them.</item>
+        <item>Keep enlarged edges crisper than linear filtering.</item>
+    </string-array>
+    <string-array name="gp_font_modes">
+        <item>Off</item>
+        <item>Sharpen</item>
+        <item>Smart redraw</item>
+    </string-array>
+    <string-array name="gp_font_hints">
+        <item>Skip text enhancement.</item>
+        <item>Increase edge contrast on supported text.</item>
+        <item>Redraw recognized fonts at 2× or higher. Sharpen eligible text while waiting or when unmatched.</item>
+    </string-array>
+    <string-array name="gp_sprite_modes">
+        <item>Off</item>
+        <item>Automatic</item>
+        <item>Edge reconstruction</item>
+        <item>Scale2x</item>
+        <item>RAVU</item>
+    </string-array>
+    <string-array name="gp_sprite_hints">
+        <item>Skip 2D artwork reconstruction. Text settings still apply.</item>
+        <item>Follow the AI setting. With AI off, use edge reconstruction.</item>
+        <item>Smooth outlines without an AI model.</item>
+        <item>Preserve hard edges on pixel art and small icons.</item>
+        <item>Smooth diagonal outlines while drawing. Uses more GPU time.</item>
+    </string-array>
+    <string-array name="gp_ai_modes">
+        <item>Off</item>
+        <item>Automatic</item>
+        <item>ACNet F8B4</item>
+        <item>CuNNy NVL</item>
+    </string-array>
+    <string-array name="gp_ai_hints">
+        <item>Use edge reconstruction without background AI processing.</item>
+        <item>Let GP choose when to use AI.</item>
+        <item>Try this model for artwork with fine outlines.</item>
+        <item>Try this model for portraits and visual novels.</item>
+    </string-array>
+    <string-array name="gp_sampling_hints">
+        <item>Use the original game sampling rules without GP enhancement.</item>
+        <item>Preserve hard pixel edges.</item>
+        <item>Blend nearby pixels. Smoother, but text can look softer.</item>
+        <item>Smooth recognized sprites and reduce bleeding between them.</item>
+        <item>Keep enlarged edges crisper than linear filtering.</item>
+        <item>Enhance supported text, icons and artwork. Pauses texture upscaling filters. Vulkan only.</item>
+    </string-array>
+    <string-array name="gp_filter_hints">
+        <item>Keep the original texture size.</item>
+        <item>Illustrations and anime. Emphasizes outlines and can thicken thin strokes.</item>
+        <item>General artwork and text. Catmull–Rom preserves detail in gradients and lettering.</item>
+        <item>Smooth slanted edges on icons and line art. May reshape fine strokes.</item>
+        <item>Pixel art with rounded outlines. Blends colors to soften steps.</item>
+        <item>Pixel icons and sprites. Keeps the original palette and sharp corners.</item>
+    </string-array>
+    <string-array name="gp_upscaling_hints">
+        <item>Skip screen upscaling. Other graphics settings still apply.</item>
+        <item>Smooth pixel boundaries while keeping text and icons crisp.</item>
+        <item>Try this lower-cost filter when GPU time is limited.</item>
+        <item>Use a softer blend for gradients and artwork.</item>
+        <item>Restore edge contrast on enlarged 3D scenes.</item>
+        <item>Try this SGSR variant for stronger edge detail. Watch moving lines for shimmer.</item>
+    </string-array>
 </resources>

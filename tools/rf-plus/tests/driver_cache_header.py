@@ -7,11 +7,19 @@ impl = source.read_text(encoding="utf-8")
 start = impl.index("bool PipelineCache::IsCacheValid(")
 function = impl[start:impl.index("\n}", start) + 2]
 
+limits = impl[impl.index("struct DriverCacheFileHeader"):impl.index("bool RecoverDriverFile")]
+start = impl.index("    std::size_t size{};", impl.index("// The allocating Vulkan-Hpp"))
+snapshot = impl[start:impl.index("    const u64 hash =", start)]
+
 code = r"""
+#include <cassert>
 #include <span>
+#include <vector>
+#include <new>
 #include <cstring>
 #include <cstdio>
 #include <vulkan/vulkan.hpp>
+using u64 = uint64_t;
 using u32 = uint32_t;
 using u8 = uint8_t;
 #define LOG_ERROR(...) ((void)0)
@@ -23,8 +31,59 @@ struct PipelineCache {
     } instance;
     bool IsCacheValid(std::span<const u8>, std::size_t) const;
 };
-""" + function + r"""
+""" + function + limits + r"""
+namespace GpuFault {
+    int error{};
+    void Driver(const char*, int value) { error = value; }
+    bool Failed() { return error != 0; }
+}
+
+// Use the production query and copy code with a driver whose size can change.
+struct FakeDriver {
+    size_t reported = 32;
+    size_t copied = 32;
+    vk::Result result = vk::Result::eSuccess;
+    int reads{};
+    vk::Result getPipelineCacheData(int, size_t* n, void* data) {
+        if (!data) {
+            *n = reported;
+            return vk::Result::eSuccess;
+        }
+        assert(*n == reported);
+        ++reads;
+        *n = copied;
+        return result;
+    }
+};
+bool published{};
+void snapshotCache(FakeDriver& device) {
+    int cache{};
+    const auto driver_pipeline_cache = &cache;
+    const std::string driver_identity = "test";
+""" + snapshot + r"""
+    published = true;
+}
 int main() {
+    FakeDriver large{DriverPayloadLimit(4) + 1};
+    snapshotCache(large);
+    assert(!published && !large.reads && !GpuFault::Failed());
+    FakeDriver empty{0};
+    snapshotCache(empty);
+    assert(!published && !empty.reads);
+    FakeDriver growing{32, 32, vk::Result::eIncomplete};
+    snapshotCache(growing);
+    assert(!published && growing.reads == 1 && !GpuFault::Failed());
+    FakeDriver shrinking{32, 12};
+    snapshotCache(shrinking);
+    assert(!published && shrinking.reads == 1 && !GpuFault::Failed());
+    FakeDriver stable;
+    snapshotCache(stable);
+    assert(published && stable.reads == 1);
+    published = false;
+    FakeDriver lost{32, 32, vk::Result::eErrorDeviceLost};
+    snapshotCache(lost);
+    assert(!published && GpuFault::Failed());
+    std::puts("PASS bounded Vulkan cache snapshots, size changes and device failure");
     vk::PipelineCacheHeaderVersionOne h{};
     h.vendorID = 11;
     h.deviceID = 22;

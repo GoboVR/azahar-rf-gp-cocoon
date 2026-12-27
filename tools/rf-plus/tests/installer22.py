@@ -111,11 +111,10 @@ namespace HW::UniqueData {
 enum class UniqueCryptoFileID {NCCH};
 auto OpenUniqueCryptoFile(std::unique_ptr<FileUtil::IOFileBase> f,const char*,UniqueCryptoFileID){return f;}
 }
-namespace Settings {struct {bool compress_cia_installs=false;} values;}
 bool HasOversizedContent(const FileSys::CIAContainer& c){return c.size>0xffffffffULL;}
 struct InstallTransaction {};
 struct CIAFile {
-    bool check_content_hash=false;
+    bool check_content_hash=false,compress_staged=false;
     bool from_cdn=false,plus_game=false,read_back=false,plus_local=false;
     bool decryption_authorized=false,do_signature_checks=false,is_closed=true,verification_failed=false;
     InstallTransaction* transaction=nullptr;
@@ -132,7 +131,7 @@ code += r"""
 };
 """
 code += part(cpp,'static bool ReadInstallInfo(', '// The compressed reader')
-code += part(cpp,'static bool IsLocalGameImport(', 'std::string InspectCIA(')
+code += part(cpp,'static bool IsLocalGameImport(', 'static bool ReadLocalCIA(')
 code += r"""
 int main(){
     FileUtil::IOFileBase source;
@@ -165,7 +164,7 @@ int main(){
         for(bool replacing:{false,true}){
             bool game=kind==0x40000||kind==0x4000e||kind==0x4008c;
             CIAFile file;
-            file.StageInstall(batch,IsLocalGameImport(kind<<32),replacing);
+            file.StageInstall(batch,IsLocalGameImport(kind<<32),replacing,false,false);
             file.PreparePlusImport(false);
             assert(file.plus_game==game && file.do_signature_checks==!game);
             assert(file.read_back==(game && replacing));
@@ -173,12 +172,13 @@ int main(){
         }
     }
     CIAFile recovered_file;
-    recovered_file.StageInstall(batch,true,false,true);
+    recovered_file.StageInstall(batch,true,false,true,true);
+    assert(recovered_file.compress_staged);
     assert(recovered_file.check_content_hash && recovered_file.read_back);
     CIAFile cdn;cdn.from_cdn=true;cdn.PreparePlusImport(true);assert(cdn.do_signature_checks);
     std::cout<<"PASS local game, update, DLC, system and network routing\n";
     CIAFile file;
-    file.StageInstall(batch,true,true);
+    file.StageInstall(batch,true,true,false,false);
     auto& bytes=FileUtil::disk;
     bytes.resize(5242937,0xbc);
     file.container.size=bytes.size();
@@ -188,9 +188,9 @@ int main(){
     assert(file.CheckStagedFiles(expected,yes) && hints==6);
     reject=true;hints=0;
     assert(file.CheckStagedFiles(expected,yes) && hints==1);
-    Settings::values.compress_cia_installs=true;hints=0;
+    file.StageInstall(batch,true,true,false,true);hints=0;
     assert(file.CheckStagedFiles(expected,yes) && !hints);
-    Settings::values.compress_cia_installs=false;reject=false;
+    file.StageInstall(batch,true,true,false,false);reject=false;
     std::cout<<"PASS raw read-ahead, unsupported hint fallback, transformed stream exclusion\n";
     bytes.back()^=1;assert(!file.CheckStagedFiles(expected,yes));bytes.back()^=1;
     int calls=0;assert(!file.CheckStagedFiles(expected,[&]{return ++calls<3;}));

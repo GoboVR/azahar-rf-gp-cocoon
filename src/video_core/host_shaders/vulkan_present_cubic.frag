@@ -30,6 +30,9 @@ layout (push_constant, std140) uniform DrawInfo {
 layout (set = 0, binding = 0) uniform mediump sampler2D screen_textures[3];
 
 mediump vec3 SampleScreen(highp vec2 coord) {
+    // A display can be a subrectangle of a shared render target. Keep both bilinear taps inside.
+    highp vec2 half_pixel = image_size.zw * 0.5;
+    coord = clamp(coord, screen_area.xy + half_pixel, screen_area.zw - half_pixel);
 #ifdef ARRAY_DYNAMIC_INDEX
     return textureLod(screen_textures[screen_id_l], coord, 0.0).rgb;
 #else

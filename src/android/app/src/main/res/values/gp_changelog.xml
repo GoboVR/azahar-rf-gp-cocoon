@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gp_changelog">Changelog</string>
+    <string name="gp_changelog_description">Explore GP releases and project history offline.</string>
+    <string name="gp_history_current">Current version</string>
+    <string name="gp_history_open">Expanded</string>
+    <string name="gp_history_closed">Collapsed</string>
+
+    <!-- Newest first. Each entry contains its version, summary and styled release notes. -->
+    <array name="gp_changelog">
+        <item>@array/gp_release_113</item>
+        <item>@array/gp_release_112</item>
+        <item>@array/gp_release_111</item>
+        <item>@array/gp_release_110</item>
+        <item>@array/gp_release_103</item>
+        <item>@array/gp_release_102a</item>
+        <item>@array/gp_release_102</item>
+        <item>@array/gp_release_101</item>
+        <item>@array/gp_release_100</item>
+        <item>@array/gp_release_origins</item>
+    </array>
+
+    <string-array name="gp_release_113">
+        <item>1.1.3</item>
+        <item>GP Smart Enhancement, direct CIA launch and saving while paused</item>
+        <item><b>Graphics</b>\nRaising the internal resolution sharpens 3D models but can leave portraits, icons and text blurry. Choose GP Smart Enhancement under texture sampling to adjust text, 2D edges and atlas isolation. Optional ACNet F8B4 and CuNNy NVL models rebuild eligible tiles at extra GPU cost.\n\n
+            <b>Text and sampling</b>\nSmart redraw replaces recognized glyphs. Other text keeps its original shape and can use edge sharpening. Stroke reconstruction has been retired. Game-controlled sampling respects the original settings.\n\n
+            <b>Rendering fixes</b>\nFixed cases where texture updates could leave characters or backgrounds missing. Repeated draws can still be skipped when the textures are unchanged. Full-screen fades are drawn even when their shaders are still compiling.\n\n
+            <b>Games and installation</b>\nLaunch a CIA directly from an application folder with matching updates and DLC. Encrypted content still requires the appropriate system data. The compressed installation setting now survives a restart.\n\n
+            <b>Save states and controls</b>\nSave while paused and resume before loading. Rename or delete a slot from its menu, or silence overwrite prompts for one session. Bind quick save and quick load to combinations of two to four touch controls.\n\n
+            <b>Sleep and latency</b>\nScreen sleep pauses emulation. Returning to the game resumes it unless you paused manually. Sleep does not create a save state. RF 097eb754f adds low latency and experimental run-ahead, which is off by default and may increase CPU load.\n\n
+            <b>Other changes</b>\nImproved texture cache reuse, dual-display refresh detection and driver recovery. Fixed per-game inheritance and play history. Each package keeps separate logs. Added offline release notes.\n\n
+            <b>Before upgrading</b>\nSave in-game and back up your user folder. Save states may not load across versions. Update the same app variant and avoid simultaneous writes to a shared folder.</item>
+    </string-array>
+
+    <string-array name="gp_release_112">
+        <item>1.1.2</item>
+        <item>Mixed screen scales, smart sampling and quick graphics</item>
+        <item><b>New controls</b>\nAdded Smart and Sharp Bilinear sampling, in-game graphics previews with undo, save slot previews and separate shortcut bindings for quick save and quick load.\n\n
+            <b>Graphics fixes</b>\nFixed flashes and missing backgrounds when menus switch between screens at different scales, including the battle menu in Shin Megami Tensei IV. Improved sampling bounds, punctuation and Latin glyph proportions.\n\n
+            <b>Performance and feedback</b>\nReduced shader compilation concurrency on low-memory devices and improved memory reuse and cross-scale copies. Crash previews include additional diagnostics.</item>
+    </string-array>
+
+    <string-array name="gp_release_111">
+        <item>1.1.1</item>
+        <item>Smart font redraw and more reliable save states</item>
+        <item><b>HD text</b>\nIntroduced system-font redraw for recognized Chinese glyphs and punctuation in supported games. Earlier choices included sharpening and stroke reconstruction. Later versions revised these options.\n\n
+            <b>Fixes</b>\nImproved loading at startup, exiting after saving and switching games. Reduced texture binding and dual-screen redraw overhead. Corrected timing after re-enabling the frame limit and improved recovery from failed driver changes.</item>
+    </string-array>
+
+    <string-array name="gp_release_110">
+        <item>1.1.0</item>
+        <item>HD text, custom bezels and controller profiles</item>
+        <item><b>Text and layouts</b>\nIntroduced HD font enhancement on Vulkan. Choose bundled, system or imported fonts per game. Import PNG bezels and adjust their opacity and position by layout, game or group.\n\n
+            <b>Input</b>\nAdded turbo, toggle, button combinations and profile import and export. Reduced conflicts when several controllers are connected.\n\n
+            <b>Reliability</b>\nImproved game loading, CIA installation and memory reclamation. Update downloads can resume. Optional crash reports can be previewed and are sent only on explicit confirmation.</item>
+    </string-array>
+
+    <string-array name="gp_release_103">
+        <item>1.0.3</item>
+        <item>Separate updates for standard and Solo</item>
+        <item><b>Updates</b>\nEach app selects its own APK from the chosen release channel. Downloads are checked for size, digest, package, version and signature before Android asks to install.\n\n
+            <b>Compatibility</b>\nSynced RF 32ffb2762, refreshed 83 bundled mod configurations and improved patch matching across file formats. Included the game switching and Vulkan fixes from 1.0.2a.</item>
+    </string-array>
+
+    <string-array name="gp_release_102a">
+        <item>1.0.2a</item>
+        <item>Preview · Switching games and starting Vulkan</item>
+        <item><b>Game sessions</b>\nKept unfinished work from the previous session from affecting the next game. Improved shutdown when Vulkan initialization fails.\n\n
+            <b>Diagnostics</b>\nPreserved more information when a save state fails to load. These changes were included in 1.0.3.</item>
+    </string-array>
+
+    <string-array name="gp_release_102">
+        <item>1.0.2</item>
+        <item>Translated CIA packages and SD card access</item>
+        <item><b>Installation</b>\nFixed false failure reports after successful writes on some devices. Improved support for translated games, updates and DLC.\n\n
+            <b>Storage</b>\nGrouped reads and writes on a single card. Rechecked staged files and destination paths before committing. Installation backups consume space and do not replace game saves.</item>
+    </string-array>
+
+    <string-array name="gp_release_101">
+        <item>1.0.1</item>
+        <item>Save state protection and Vulkan fault handling</item>
+        <item><b>Save states</b>\nCheck integrity, game and system model before loading. Verify temporary data before replacing a slot. Read recognized backups separately and retain read-only access to legacy slot 11.\n\n
+            <b>Graphics and logs</b>\nFixed alignment, display switching and buffer capacity issues. Added explanations for recognized graphics faults and a choice of recent interrupted sessions when sharing logs.</item>
+    </string-array>
+
+    <string-array name="gp_release_100">
+        <item>1.0.0</item>
+        <item>First GP release · Shaders, dual screens and recovery</item>
+        <item><b>Performance</b>\nPrioritized shaders needed for the current frame. Improved cache writes and texture memory reuse to reduce stalls and repeated work across screens.\n\n
+            <b>Installation and fonts</b>\nAdded batch installation, cancellation and recovery after an interrupted replacement. Bundled a Chinese font and supported importing shared fonts for games with missing characters.\n\n
+            <b>Logs</b>\nSharing creates an independent snapshot that other apps can read.</item>
+    </string-array>
+
+    <string-array name="gp_release_origins">
+        <item>Origins</item>
+        <item>From RF Plus to Azahar-RF-GP</item>
+        <item><b>Project</b>\nGP is an unofficial 3DS emulator for Android phones and handhelds. It builds on Citra, Azahar and Azahar RF and incorporates file and system component support from AzaharPlus.\n\n
+            <b>Early development</b>\nRF Plus and Compat2 added format recognition and rendering compatibility options. Perf2.1 and Perf3 focused on shader waits and dual-screen overhead. Stability1 brought installation recovery and stability work together for GP 1.0.0.\n\n
+            <b>Standard and Solo</b>\nStandard GP shares its package ID with RF. Solo has a separate ID so it can coexist with RF or standard GP. Separate user folders are recommended.</item>
+    </string-array>
+</resources>

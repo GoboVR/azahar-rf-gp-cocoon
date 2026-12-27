@@ -366,13 +366,16 @@ private:
                      const VideoCore::DiskResourceLoadCallback& callback);
 
     bool InitFSCache(const std::atomic_bool& stop_loading,
-                     const VideoCore::DiskResourceLoadCallback& callback);
+                     const VideoCore::DiskResourceLoadCallback& callback, bool& layout_changed,
+                     bool& complete);
 
     bool InitGSCache(const std::atomic_bool& stop_loading,
                      const VideoCore::DiskResourceLoadCallback& callback);
 
     bool InitPLCache(const std::atomic_bool& stop_loading,
-                     const VideoCore::DiskResourceLoadCallback& callback);
+                     const VideoCore::DiskResourceLoadCallback& callback, bool fs_layout_changed,
+                     bool fs_complete);
+    bool CompactPLCache(const std::atomic_bool& stop_loading, u32 total, u32 missing);
 
     void AppendVSConfigProgram(CacheFile& file, const Pica::Shader::Generator::PicaVSConfig& config,
                                const Pica::ShaderSetup& setup, u64 config_id, u64 program_id);

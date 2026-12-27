@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <algorithm>
+#include <new>
 #include <vector>
 #include <boost/serialization/assume_abstract.hpp>
 #include <boost/serialization/shared_ptr.hpp>
@@ -12,6 +13,8 @@
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "core/core.h"
+#include "core/hle/ipc_helpers.h"
+#include "core/hle/kernel/errors.h"
 #include "core/hle/kernel/event.h"
 #include "core/hle/kernel/handle_table.h"
 #include "core/hle/kernel/hle_ipc.h"
@@ -144,6 +147,25 @@ HLERequestContext::HLERequestContext(KernelSystem& kernel, std::shared_ptr<Serve
 
 HLERequestContext::~HLERequestContext() = default;
 
+bool HLERequestContext::CompleteAsync(std::future<void>& future) {
+    Result failure = ResultUnknown;
+    try {
+        future.get();
+        return true;
+    } catch (const std::bad_alloc&) {
+        failure = ResultOutOfMemory;
+    } catch (...) {
+        // No service-specific response can be built from an incomplete operation.
+    }
+    LOG_ERROR(Kernel, "IPC worker failed for command {:#06x}, result {:#010x}", CommandID(),
+              failure.raw);
+    // Only the emulator thread may publish the reply. Ignore partially produced
+    // handles, mapped buffers and other outputs of the interrupted service.
+    IPC::RequestBuilder reply(*this, 1, 0);
+    reply.Push(failure);
+    return false;
+}
+
 std::shared_ptr<Object> HLERequestContext::GetIncomingHandle(u32 id_from_cmdbuf) const {
     ASSERT(id_from_cmdbuf < request_handles.size());
     return request_handles[id_from_cmdbuf];
@@ -254,6 +276,7 @@ Result HLERequestContext::WriteToOutgoingCommandBuffer(u32_le* dst_cmdbuf,
     std::size_t command_size = untranslated_size + header.translate_params_size;
     ASSERT(command_size <= IPC::COMMAND_BUFFER_LENGTH);
 
+    kernel.memory.RecordRunAheadWritePtr(dst_cmdbuf, command_size * sizeof(u32));
     std::copy_n(cmd_buf.begin(), untranslated_size, dst_cmdbuf);
 
     const bool should_record = kernel.GetIPCRecorder().IsEnabled();

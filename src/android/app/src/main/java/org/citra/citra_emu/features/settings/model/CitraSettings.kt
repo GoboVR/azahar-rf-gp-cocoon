@@ -12,6 +12,99 @@ class CitraSettings {
     private val globalValues = HashMap<String, Any>()
     private val perAppOverrides = HashMap<String, Any>()
 
+    private fun Map<String, Any>.hasLegacySampling() = LEGACY_SMART in this || LEGACY_HD in this
+
+    internal fun hasLegacySampling() =
+        (if (isPerApp()) perAppOverrides else globalValues).hasLegacySampling()
+
+    private fun MutableMap<String, Any>.clearLegacySampling() {
+        remove(LEGACY_SMART)
+        remove(LEGACY_HD)
+    }
+
+    private fun Map<String, Any>.rawSampling(): Int {
+        val key = IntSetting.TEXTURE_SAMPLING.key
+        (this[key] as? Int)?.let { return it }
+        val global = globalValues[key] as? Int ?: IntSetting.TEXTURE_SAMPLING.defaultValue
+        return if (global == IntSetting.GP_ENHANCED) {
+            getGlobalOrDefault(IntSetting.GP_BASE_SAMPLING)
+        } else global
+    }
+
+    // A filter-only game override can activate or suppress a legacy manual level.
+    // Never persist that derived choice as a sampler override.
+    private fun sampling(includeGame: Boolean, filter: Int): Int {
+        val layer = if (includeGame && hasOverride(IntSetting.TEXTURE_SAMPLING)) {
+            perAppOverrides
+        } else globalValues
+        val raw = layer.rawSampling()
+        val manual = (layer[LEGACY_HD] as? Int ?: 0) in 1..6 && filter == 0
+        return if (raw != 1 && (layer[LEGACY_SMART] == true || manual)) IntSetting.GP_ENHANCED else raw
+    }
+
+    internal fun filterControlsSampling() =
+        inheritsExplicitGp() || sampling(true, 0) != sampling(true, 1)
+
+    // Removing a game sampler still leaves the game's filter in place.
+    internal fun inheritedSampling() = sampling(false, get(IntSetting.TEXTURE_FILTER))
+
+    // The old HD level was independent of sampling. Only the global explicit GP
+    // choice takes precedence over an otherwise unaccompanied positive level.
+    private fun inheritsExplicitGp() =
+        globalValues[IntSetting.TEXTURE_SAMPLING.key] == IntSetting.GP_ENHANCED &&
+            IntSetting.TEXTURE_SAMPLING.key !in perAppOverrides &&
+            IntSetting.TEXTURE_FILTER.key !in perAppOverrides &&
+            LEGACY_SMART !in perAppOverrides &&
+            (perAppOverrides[LEGACY_HD] as? Int ?: 0) in 1..6
+
+    internal fun migrateGraphics(isGame: Boolean, smart: Boolean?, hd: Int?) {
+        val layer = if (isGame) perAppOverrides else globalValues
+        layer.clearLegacySampling()
+        if (smart == null && hd == null) return
+        if (layer[IntSetting.TEXTURE_SAMPLING.key] == IntSetting.GP_ENHANCED) return
+        if (smart != null) layer[LEGACY_SMART] = smart
+        if (hd != null) layer[LEGACY_HD] = hd
+    }
+
+    // Never serialize inferred values when the user edits an unrelated setting.
+    private fun Map<String, Any>.legacyValue(setting: AbstractSetting<*>): Int? {
+        if (!hasLegacySampling() || setting !is IntSetting) return null
+        if (this[LEGACY_SMART] == true) {
+            if (setting != IntSetting.GP_BASE_SAMPLING) return null
+            val sampler = rawSampling()
+            return if (sampler == 1) null else if (sampler in 2..4) sampler else 3
+        }
+        val level = this[LEGACY_HD] as? Int ?: return null
+        if (level !in 1..6) return null
+        return when (setting) {
+            IntSetting.GP_BASE_SAMPLING -> rawSampling().let { if (it == 1) 3 else it }
+            IntSetting.GP_FONT_MODE -> if (level < 3) 1 else 3
+            IntSetting.GP_SPRITE_MODE -> when (level) {
+                1, 2 -> 0
+                3 -> 2
+                4 -> 4
+                else -> 1
+            }
+            IntSetting.GP_AI_MODE -> if (level >= 5) level - 3 else 0
+            else -> null
+        }
+    }
+
+    internal fun isLegacyDerived(setting: AbstractSetting<*>) =
+        setting.key !in perAppOverrides && perAppOverrides.legacyValue(setting) != null
+
+    private fun MutableMap<String, Any>.replaceLegacySampling(value: Any?) {
+        if (!hasLegacySampling()) return
+        if (value == IntSetting.GP_ENHANCED) {
+            // An explicit conversion to GP keeps the previously visible sub-options.
+            for (setting in listOf(IntSetting.GP_BASE_SAMPLING, IntSetting.GP_FONT_MODE,
+                    IntSetting.GP_SPRITE_MODE, IntSetting.GP_AI_MODE)) {
+                legacyValue(setting)?.let { putIfAbsent(setting.key, it) }
+            }
+        }
+        clearLegacySampling()
+    }
+
     var gameId: String? = null
 
     fun isPerApp(): Boolean = (gameId != null && gameId != "")
@@ -19,28 +112,27 @@ class CitraSettings {
     /**
      * Returns the value of a setting. It prioritizes the override, then the global setting, the the default.
      */
-    fun <T> get(setting: AbstractSetting<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return (
-            perAppOverrides[setting.key]
-                ?: globalValues[setting.key]
-                ?: setting.defaultValue
-            ) as T
-    }
+    @Suppress("UNCHECKED_CAST")
+    fun <T> get(setting: AbstractSetting<T>): T =
+        if (setting == IntSetting.TEXTURE_SAMPLING) sampling(true, get(IntSetting.TEXTURE_FILTER)) as T
+        else (perAppOverrides[setting.key] ?: perAppOverrides.legacyValue(setting)
+            ?: getGlobalOrDefault(setting)) as T
 
     /** Returns the global value, or the default value if it does not exist. */
-    fun <T> getGlobalOrDefault(setting: AbstractSetting<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return (globalValues[setting.key] ?: setting.defaultValue) as T
-    }
+    @Suppress("UNCHECKED_CAST")
+    fun <T> getGlobalOrDefault(setting: AbstractSetting<T>): T =
+        if (setting == IntSetting.TEXTURE_SAMPLING) {
+            sampling(false, getGlobalOrDefault(IntSetting.TEXTURE_FILTER)) as T
+        } else (globalValues[setting.key] ?: globalValues.legacyValue(setting) ?: setting.defaultValue) as T
 
-    /** Returns the global value or null if the setting does not exist. */
+    /** Raw global value for serialization. Missing settings stay unset. */
     fun <T> getGlobalOrNull(setting: AbstractSetting<T>): T? {
         @Suppress("UNCHECKED_CAST")
         return (globalValues[setting.key]) as T?
     }
 
     fun <T> setGlobal(setting: AbstractSetting<T>, value: T?) {
+        if (setting == IntSetting.TEXTURE_SAMPLING) globalValues.replaceLegacySampling(value)
         if (value == null) {
             globalValues.remove(setting.key)
         } else {
@@ -52,6 +144,7 @@ class CitraSettings {
     }
 
     fun <T> setOverride(setting: AbstractSetting<T>, value: T?) {
+        if (setting == IntSetting.TEXTURE_SAMPLING) perAppOverrides.replaceLegacySampling(value)
         if (value == null) {
             // interpret as clear
             perAppOverrides.remove(setting.key)
@@ -108,6 +201,7 @@ class CitraSettings {
     }
 
     fun <T> clearOverride(setting: AbstractSetting<T>) {
+        if (setting == IntSetting.TEXTURE_SAMPLING) perAppOverrides.clearLegacySampling()
         perAppOverrides.remove(setting.key)
         if (this == activeSettings && setting is InputMappingSetting) {
             InputMappingManager.rebind(setting, get(setting) as Input?)
@@ -115,13 +209,17 @@ class CitraSettings {
     }
 
     fun <T> clearGlobal(setting: AbstractSetting<T>) {
+        if (setting == IntSetting.TEXTURE_SAMPLING) globalValues.clearLegacySampling()
         globalValues.remove(setting.key)
         if (this == activeSettings && setting is InputMappingSetting) {
             InputMappingManager.rebind(setting, get(setting) as Input?)
         }
     }
 
-    fun hasOverride(setting: AbstractSetting<*>): Boolean = perAppOverrides.containsKey(setting.key)
+    fun hasOverride(setting: AbstractSetting<*>): Boolean =
+        perAppOverrides.containsKey(setting.key) ||
+            setting == IntSetting.TEXTURE_SAMPLING && perAppOverrides.hasLegacySampling() &&
+            !inheritsExplicitGp()
 
     fun getAllOverrides(): Map<String, Any> = perAppOverrides.toMap()
 
@@ -148,6 +246,8 @@ class CitraSettings {
     }
 
     companion object {
+        internal const val LEGACY_SMART = "gp_smart_2d"
+        internal const val LEGACY_HD = "gp_ui_hd_level"
         const val SECTION_CORE = "Core"
         const val SECTION_SYSTEM = "System"
         const val SECTION_CAMERA = "Camera"

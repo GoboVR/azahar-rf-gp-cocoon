@@ -22,6 +22,8 @@ import org.citra.citra_emu.R
 
 /** Best-effort, local only. A backup retains the original state token even when its slot changes. */
 object StatePreviews {
+    private const val MAX_PREVIEWS = 256
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val io = Dispatchers.IO.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + io)
@@ -29,41 +31,58 @@ object StatePreviews {
         File(context.cacheDir, "gp-state-previews/$title-$token.jpg")
 
     fun capture(activity: Activity, title: Long, token: Long) {
+        if (token <= 1L) return
         val surface = activity.findViewById<SurfaceView>(R.id.surface_emulation) ?: return
-        val frame = surface.holder.surfaceFrame
-        if (!surface.holder.surface.isValid || frame.isEmpty || token <= 1L) return
-        val scale = 240f / maxOf(frame.width(), frame.height())
         val context = activity.applicationContext
+        copyFrame(surface, 240) { image ->
+            savePreview(context, title, token, image)
+        }
+    }
+
+    internal fun copyFrame(surface: SurfaceView, maxEdge: Int, ready: (Bitmap) -> Unit) {
+        val frame = surface.holder.surfaceFrame
+        if (!surface.holder.surface.isValid || frame.isEmpty) return
+        val scale = minOf(1f, maxEdge.toFloat() / maxOf(frame.width(), frame.height()))
         try {
             val image = Bitmap.createBitmap(
                 (frame.width() * scale).toInt().coerceAtLeast(1),
                 (frame.height() * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888
             )
             PixelCopy.request(surface, image, { result ->
-                if (result == PixelCopy.SUCCESS) scope.launch {
-                    try {
-                        val target = file(context, title, token)
-                        val dir = target.parentFile ?: return@launch
-                        dir.mkdirs()
-                        val temp = File(dir, "preview.tmp")
-                        if (temp.outputStream().use { image.compress(Bitmap.CompressFormat.JPEG, 85, it) }) {
-                            temp.renameTo(target)
-                        }
-                        dir.listFiles { f -> f.extension == "jpg" }?.sortedByDescending { it.lastModified() }
-                            ?.drop(256)?.forEach { it.delete() }
-                    } catch (_: Exception) {
-                        // A full cache must never change the outcome of a save.
-                    } catch (_: OutOfMemoryError) {
-                        // Low-memory devices can still keep the state without an image.
-                    } finally {
-                        image.recycle()
-                    }
-                } else image.recycle()
+                if (result == PixelCopy.SUCCESS) ready(image) else image.recycle()
             }, Handler(Looper.getMainLooper()))
         } catch (_: RuntimeException) {
             // The surface can disappear during a rotation or game exit.
         } catch (_: OutOfMemoryError) {
             // Previews are optional on memory-constrained devices.
+        }
+    }
+
+    private fun savePreview(context: Context, title: Long, token: Long, image: Bitmap) {
+        scope.launch {
+            try {
+                val target = file(context, title, token)
+                val dir = target.parentFile ?: return@launch
+                dir.mkdirs()
+                val temp = File(dir, "preview.tmp")
+                val encoded = temp.outputStream().use {
+                    image.compress(Bitmap.CompressFormat.JPEG, 85, it)
+                }
+                if (!encoded || !temp.renameTo(target)) return@launch
+                val previews = dir.listFiles { f -> f.extension == "jpg" } ?: return@launch
+                if (previews.size > MAX_PREVIEWS) {
+                    previews.map { it to it.lastModified() }
+                        .sortedByDescending { it.second }
+                        .drop(MAX_PREVIEWS)
+                        .forEach { (file, _) -> file.delete() }
+                }
+            } catch (_: Exception) {
+                // A full cache must never change the outcome of a save.
+            } catch (_: OutOfMemoryError) {
+                // Low-memory devices can still keep the state without an image.
+            } finally {
+                image.recycle()
+            }
         }
     }
 

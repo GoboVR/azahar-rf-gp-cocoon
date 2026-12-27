@@ -21,12 +21,10 @@ import android.os.Looper
 import android.system.Os
 import android.system.OsConstants
 import android.os.ParcelFileDescriptor
-import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.LayoutInflater
-import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
@@ -41,6 +39,7 @@ import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.children
 import androidx.core.view.isVisible
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.drawerlayout.widget.DrawerLayout.DrawerListener
@@ -52,12 +51,14 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.findNavController
 import androidx.navigation.fragment.navArgs
 import androidx.preference.PreferenceManager
+import android.widget.RadioGroup
+import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.slider.Slider
 import java.io.File
-import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
@@ -65,6 +66,7 @@ import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.EmulationNavigationDirections
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.utils.StateCards
+import org.citra.citra_emu.utils.StatePreviews
 import org.citra.citra_emu.utils.showMaterial
 import org.citra.citra_emu.utils.CrashLogs
 import org.citra.citra_emu.utils.DriverSwitchGate
@@ -72,7 +74,7 @@ import org.citra.citra_emu.utils.SessionExit
 import org.citra.citra_emu.utils.EmulationSession
 import org.citra.citra_emu.R
 import org.citra.citra_emu.activities.EmulationActivity
-import org.citra.citra_emu.databinding.DialogCheckboxBinding
+import org.citra.citra_emu.databinding.DialogLatencySettingsBinding
 import org.citra.citra_emu.databinding.DialogScreenUpscalingBinding
 import org.citra.citra_emu.databinding.DialogSliderBinding
 import org.citra.citra_emu.databinding.FragmentEmulationBinding
@@ -84,14 +86,17 @@ import org.citra.citra_emu.features.input.Hotkey
 import org.citra.citra_emu.display.QuickGraphics
 import org.citra.citra_emu.display.StereoMode
 import org.citra.citra_emu.display.StereoWhichDisplay
+import org.citra.citra_emu.features.settings.model.AbstractSetting
 import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.ui.SettingsActivity
+import org.citra.citra_emu.features.settings.ui.setChoicesWithHints
 import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.utils.CiaQueue
+import org.citra.citra_emu.utils.CiaDocuments
 import org.citra.citra_emu.utils.DirectoryInitialization
 import org.citra.citra_emu.utils.DirectoryInitialization.DirectoryInitializationState
 import org.citra.citra_emu.utils.EmulationLifecycleUtil
@@ -99,6 +104,7 @@ import org.citra.citra_emu.utils.EmulationMenuSettings
 import org.citra.citra_emu.utils.GameHelper
 import org.citra.citra_emu.utils.GameIconUtils
 import org.citra.citra_emu.utils.Log
+import org.citra.citra_emu.utils.ShaderPack
 import org.citra.citra_emu.utils.TurboHelper
 import org.citra.citra_emu.utils.ViewUtils
 import org.citra.citra_emu.viewmodel.EmulationViewModel
@@ -111,6 +117,7 @@ class EmulationFragment :
 
     private lateinit var emulationState: EmulationState
     private var overlaysStarted = false
+    private var exitDialog: androidx.appcompat.app.AlertDialog? = null
     private var perfStatsUpdater: Runnable? = null
     private var memorySample: Job? = null
     private var residentMiB: Long? = null
@@ -204,7 +211,6 @@ class EmulationFragment :
         val insertedCartridge = preferences.getString("insertedCartridge", "")
         NativeLibrary.setInsertedCartridge(insertedCartridge ?: "")
 
-        Log.gameLaunched = true
         Log.info("[EmulationFragment] Starting application " + launchPath)
 
         // So this fragment doesn't restart on configuration changes; i.e. rotation.
@@ -215,8 +221,10 @@ class EmulationFragment :
             requireActivity().intent.getIntExtra("loadStateSlot", -1)
         }
         pendingStartupLoadNotice = initialLoadStateSlot >= 0
+        val token = if (args.loadStateSlot >= 0) args.loadStateToken
+            else requireActivity().intent.getLongExtra("loadStateToken", 0L)
         emulationState = EmulationState(
-            launchPath, game.titleId, initialLoadStateSlot, emulationActivity.sessionForGame(), gameFd
+            launchPath, game.titleId, initialLoadStateSlot, token, emulationActivity.sessionForGame(), gameFd
         )
         screenAdjustmentUtil =
             ScreenAdjustmentUtil(
@@ -280,16 +288,6 @@ class EmulationFragment :
         binding.drawerLayout.addDrawerListener(object : DrawerListener {
             override fun onDrawerSlide(drawerView: View, slideOffset: Float) {
                 binding.surfaceInputOverlay.setDrawerShowing(slideOffset > 0f)
-                binding.surfaceInputOverlay.dispatchTouchEvent(
-                    MotionEvent.obtain(
-                        SystemClock.uptimeMillis(),
-                        SystemClock.uptimeMillis() + 100,
-                        MotionEvent.ACTION_UP,
-                        0f,
-                        0f,
-                        0
-                    )
-                )
             }
 
             override fun onDrawerOpened(drawerView: View) {
@@ -298,6 +296,14 @@ class EmulationFragment :
                 binding.surfaceInputOverlay.isClickable = false
                 binding.surfaceInputOverlay.isFocusable = false
                 binding.surfaceInputOverlay.isFocusableInTouchMode = false
+                // Keep a restored controller focus. Touch opening must not move the scroll position.
+                val drawer = binding.inGameMenu
+                if (!drawer.isInTouchMode && !drawer.hasFocus()) {
+                    for (item in drawer.menu.children) {
+                        if (!item.isVisible || !item.isEnabled) continue
+                        if (drawer.findViewById<View>(item.itemId)?.requestFocus() == true) break
+                    }
+                }
             }
 
             override fun onDrawerClosed(drawerView: View) {
@@ -351,23 +357,7 @@ class EmulationFragment :
         binding.inGameMenu.setNavigationItemSelectedListener {
             when (it.itemId) {
                 R.id.menu_emulation_pause -> {
-                    if (emulationState.isPaused) {
-                        emulationState.unpause()
-                        it.title = resources.getString(R.string.pause_emulation)
-                        it.icon = ResourcesCompat.getDrawable(
-                            resources,
-                            R.drawable.ic_pause,
-                            requireContext().theme
-                        )
-                    } else {
-                        emulationState.pause()
-                        it.title = resources.getString(R.string.resume_emulation)
-                        it.icon = ResourcesCompat.getDrawable(
-                            resources,
-                            R.drawable.ic_play,
-                            requireContext().theme
-                        )
-                    }
+                    togglePause()
                     true
                 }
 
@@ -423,6 +413,11 @@ class EmulationFragment :
 
                 R.id.menu_screen_upscaling -> {
                     showScreenUpscalingDialog()
+                    true
+                }
+
+                R.id.menu_latency_settings -> {
+                    showLatencySettingsDialog()
                     true
                 }
 
@@ -490,17 +485,20 @@ class EmulationFragment :
                 }
 
                 R.id.menu_exit -> {
-                    emulationState.pause()
-                    MaterialAlertDialogBuilder(requireContext())
+                    emulationState.confirmExit(true)
+                    updatePauseFrame()
+                    exitDialog = MaterialAlertDialogBuilder(requireContext())
                         .setTitle(R.string.emulation_close_game)
                         .setMessage(R.string.emulation_close_game_message)
-                        .setPositiveButton(android.R.string.ok) { _: DialogInterface?, _: Int ->
+                        .setPositiveButton(android.R.string.ok) { _, _ ->
                             EmulationLifecycleUtil.closeGame()
                         }
-                        .setNegativeButton(android.R.string.cancel) { _: DialogInterface?, _: Int ->
-                            emulationState.unpause()
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setOnDismissListener {
+                            exitDialog = null
+                            emulationState.confirmExit(false)
+                            updatePauseFrame()
                         }
-                        .setOnCancelListener { emulationState.unpause() }
                         .show()
                     true
                 }
@@ -545,6 +543,25 @@ class EmulationFragment :
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.CREATED) {
+                launch {
+                    emulationViewModel.graphicsSave.collect { result ->
+                        val success = result?.success ?: return@collect
+                        emulationViewModel.consumeGraphicsSave(result)
+                        if (!result.session.current()) {
+                            quickDialog?.dismiss()
+                            return@collect
+                        }
+                        val finish = finishQuickSave
+                        if (finish != null && quickDialog?.isShowing == true) {
+                            finish(success)
+                        } else {
+                            // A recreated view has no preview dialog. Restore only persisted values.
+                            if (!success) QuickGraphics(activeSettings).preview()
+                            updateShowPerformanceOverlay()
+                        }
+                        if (!success) Toast.makeText(context, R.string.gp_save_error, Toast.LENGTH_LONG).show()
+                    }
+                }
                 launch {
                     emulationViewModel.shaderProgress.collect { (message, current, total) ->
                         val indicator = binding.loadingProgressIndicator
@@ -599,10 +616,31 @@ class EmulationFragment :
     fun isDrawerOpen(): Boolean = binding.drawerLayout.isOpen
 
     private fun togglePause() {
-        if (emulationState.isPaused) {
-            emulationState.unpause()
-        } else {
-            emulationState.pause()
+        emulationState.togglePause()
+        updatePauseItem()
+        updatePauseFrame()
+    }
+
+    // A recreated SurfaceView has no buffer until the next guest frame. Only keep
+    // a copy for explicit pauses that can outlive the window, never on normal sleep.
+    private fun updatePauseFrame() {
+        val views = _binding ?: return
+        val frame = views.pausedFrame
+        if (!emulationState.held) {
+            frame.isVisible = false
+            frame.setImageDrawable(null)
+        } else if (frame.drawable == null) {
+            StatePreviews.copyFrame(views.surfaceEmulation, 1280) { image ->
+                if (_binding === views && emulationState.held) frame.setImageBitmap(image)
+            }
+        }
+    }
+
+    private fun updatePauseItem() {
+        val paused = emulationState.manualPause
+        _binding?.inGameMenu?.menu?.findItem(R.id.menu_emulation_pause)?.apply {
+            setTitle(if (paused) R.string.resume_emulation else R.string.pause_emulation)
+            setIcon(if (paused) R.drawable.ic_play else R.drawable.ic_pause)
         }
     }
 
@@ -626,40 +664,29 @@ class EmulationFragment :
         super.onResume()
         if (!::emulationState.isInitialized) return
         bezel?.refresh()
+        updatePauseItem()
         if (NativeLibrary.isRunning()) {
-            emulationState.unpause()
-
-            // If the overlay is enabled, we need to update the position if changed
-            val position = activeSettings.get(IntSetting.PERFORMANCE_OVERLAY_POSITION)
-            updateStatsPosition(position)
-
-            binding.inGameMenu.menu.findItem(R.id.menu_emulation_pause)?.let { menuItem ->
-                menuItem.title = resources.getString(R.string.pause_emulation)
-                menuItem.icon = ResourcesCompat.getDrawable(
-                    resources,
-                    R.drawable.ic_pause,
-                    requireContext().theme
-                )
-            }
-            return
+            updateStatsPosition(activeSettings.get(IntSetting.PERFORMANCE_OVERLAY_POSITION))
         }
-
         if (DirectoryInitialization.areCitraDirectoriesReady()) {
-            emulationState.run(emulationActivity.isActivityRecreated)
+            emulationState.setForeground(true)
         } else {
             setupCitraDirectoriesThenStartEmulation()
         }
     }
 
     override fun onPause() {
-        if (::emulationState.isInitialized && NativeLibrary.isRunning()) {
-            emulationState.pause()
+        if (::emulationState.isInitialized && emulationState.ownsLaunch()) {
+            _binding?.surfaceInputOverlay?.releaseInputs()
+            emulationState.setForeground(false)
         }
         super.onPause()
     }
 
     override fun onDestroyView() {
+        exitDialog?.dismiss()
         quickDialog?.dismiss()
+        finishQuickSave = null
         quickDialog = null
         stateDialog?.dismiss()
         stateDialog = null
@@ -683,7 +710,7 @@ class EmulationFragment :
         if (directoryInitializationState ===
             DirectoryInitializationState.CITRA_DIRECTORIES_INITIALIZED
         ) {
-            emulationState.run(emulationActivity.isActivityRecreated)
+            emulationState.setForeground(true)
         } else if (directoryInitializationState ===
             DirectoryInitializationState.EXTERNAL_STORAGE_PERMISSION_NEEDED
         ) {
@@ -705,7 +732,7 @@ class EmulationFragment :
 
     private fun showStateSubmenu(isSaving: Boolean) {
         if (readingSlots || stateDialog?.isShowing == true) return
-        if (emulationState.isPaused) {
+        if (!emulationState.canUseStates(isSaving)) {
             Toast.makeText(context, R.string.state_resume_first, Toast.LENGTH_SHORT).show()
             return
         }
@@ -720,18 +747,19 @@ class EmulationFragment :
                 readingSlots = false
             }
             if (!isResumed || !isDrawerOpen() || title != NativeLibrary.getRunningTitleId()) return@launch
-            if (generation != NativeLibrary.getStateGeneration()) return@launch
+            if (!emulationState.canUseStates(isSaving) || generation != NativeLibrary.getStateGeneration()) return@launch
             if (states == null) {
                 Toast.makeText(context, R.string.state_busy, Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            stateDialog = StateCards.show(
-                requireContext(), title, states, isSaving, onDismiss = { stateDialog = null }
-            ) { save, request, state ->
-                if (!isResumed || !isDrawerOpen() || title != NativeLibrary.getRunningTitleId()) return@show
+            stateDialog = StateCards(
+                requireContext(), title, states, generation, emulationViewModel.session
+            ).show(isSaving, onDismiss = { stateDialog = null }) { save, request, state ->
+                if (!isResumed || !isDrawerOpen() || title != NativeLibrary.getRunningTitleId()) return@show false
+                if (!emulationState.canUseStates(save)) return@show false
                 val accepted = if (save) {
                     NativeLibrary.saveState(request, state?.token ?: 1L, generation)
-                } else NativeLibrary.loadState(request, generation, state?.token ?: return@show)
+                } else NativeLibrary.loadState(request, generation, state?.token ?: return@show false)
                 if (accepted) {
                     if (!save) scheduleBundledModNoticeCheck()
                     binding.drawerLayout.close()
@@ -742,6 +770,7 @@ class EmulationFragment :
                     else -> R.string.loading
                 }
                 Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                accepted
             }
         }
     }
@@ -763,24 +792,6 @@ class EmulationFragment :
                 }
             }, delay)
         }
-    }
-
-    private fun displaySavestateWarning() {
-        if (preferences.getBoolean("savestateWarningShown", false)) {
-            return
-        }
-
-        val dialogCheckboxBinding = DialogCheckboxBinding.inflate(layoutInflater)
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.savestates)
-            .setMessage(R.string.savestate_warning_message)
-            .setView(dialogCheckboxBinding.root)
-            .setPositiveButton(android.R.string.ok) { _: DialogInterface?, _: Int ->
-                preferences.edit()
-                    .putBoolean("savestateWarningShown", dialogCheckboxBinding.checkBox.isChecked)
-                    .apply()
-            }
-            .show()
     }
 
     private fun showOverlayMenu() {
@@ -1153,56 +1164,56 @@ class EmulationFragment :
     }
 
     private var quickDialog: androidx.appcompat.app.AlertDialog? = null
+    private var finishQuickSave: ((Boolean) -> Unit)? = null
     private var previewFps: Boolean? = null
 
     private fun showScreenUpscalingDialog() {
-        if (quickDialog?.isShowing == true) return
+        if (quickDialog?.isShowing == true || emulationViewModel.graphicsSave.value != null) return
         val ui = DialogScreenUpscalingBinding.inflate(layoutInflater)
         val settings = activeSettings
-        val title = NativeLibrary.getRunningTitleId()
-        val generation = NativeLibrary.getStateGeneration()
-        fun sameSession() = activeSettings === settings &&
-            title == NativeLibrary.getRunningTitleId() && generation == NativeLibrary.getStateGeneration()
+        val session = EmulationViewModel.GraphicsSession()
         var original = QuickGraphics(settings)
         var current = original
-        var committed = false
+        var savingOrSaved = false
         val names = resources.getStringArray(R.array.screenUpscalingNames)
         val values = resources.getIntArray(R.array.screenUpscalingValues)
         val resolutions = intArrayOf(0) + (4..72).toList()
         fun scale(value: Int) = if (value == 0) getString(R.string.auto)
             else IntSetting.RESOLUTION_FACTOR.valueToString(value) + "×"
         val shader = settings.get(StringSetting.PP_SHADER_NAME)
+        val stereoMode = StereoMode.from(settings.get(IntSetting.STEREOSCOPIC_3D_MODE))
         val stereo = settings.get(IntSetting.RENDER_3D_WHICH_DISPLAY) != StereoWhichDisplay.NONE.int &&
-            settings.get(IntSetting.STEREOSCOPIC_3D_MODE) != StereoMode.OFF.int
-        val post = (shader.isNotEmpty() && !shader.endsWith("(builtin)")) ||
-            (!stereo && settings.get(StringSetting.SHADER_PRESET).isNotEmpty() && NativeLibrary.isShaderPresetSupported())
-        ui.postWarning.visibility = if (post) View.VISIBLE else View.GONE
-
-        fun Slider.setNearest(value: Int) {
-            val steps = ((value - valueFrom) / stepSize).roundToInt()
-            this.value = (valueFrom + steps * stepSize).coerceIn(valueFrom, valueTo)
-        }
+            stereoMode != StereoMode.OFF
+        val post = (stereo && stereoMode.combinesEyes) ||
+            (shader.isNotEmpty() && !shader.endsWith("(builtin)")) ||
+            (!stereo && NativeLibrary.isShaderPresetSupported() &&
+                ShaderPack.available(settings.get(StringSetting.SHADER_PRESET)))
+        ui.scalingHint.setText(
+            if (post) R.string.gp_upscaling_overridden else R.string.gp_upscaling_summary
+        )
 
         fun render() = with(ui) {
             buttonResolution.text = getString(R.string.gp_choice, getString(R.string.internal_resolution),
                 scale(current.resolution))
             buttonUpscaling.text = getString(R.string.gp_choice, getString(R.string.screen_upscaling),
                 names.getOrElse(values.indexOf(current.upscaling)) { names.first() })
-            val enabled = current.upscaling != 0 && !post
+            val enabled = current.upscaling != 0
             textSharpness.visibility = if (enabled) View.VISIBLE else View.GONE
+            sharpnessHint.visibility = textSharpness.visibility
+            bottomHint.visibility = textSharpness.visibility
             sliderSharpness.visibility = textSharpness.visibility
             checkBottom.visibility = textSharpness.visibility
             textSharpness.text = getString(R.string.screen_upscaling_sharpness_value, current.sharpness)
             textOutput.text = getString(R.string.output_resolution_value, current.output)
-            sliderSharpness.setNearest(current.sharpness)
-            sliderOutput.setNearest(current.output)
+            sliderSharpness.apply { value = current.sharpness.toFloat().coerceIn(valueFrom, valueTo) }
+            sliderOutput.apply { value = current.output.toFloat().coerceIn(valueFrom, valueTo) }
             checkBottom.isChecked = current.bottom
             checkSupersampling.isChecked = current.supersampling
             checkFps.isChecked = current.fps
         }
 
         fun update(next: QuickGraphics) {
-            if (next == current || !sameSession()) return
+            if (next == current || !session.current()) return
             if (next.fps != current.fps) {
                 previewFps = next.fps.takeIf { it != original.fps }
                 updateShowPerformanceOverlay()
@@ -1216,7 +1227,7 @@ class EmulationFragment :
         fun select(label: Int, choices: Array<String>, index: Int, onSelect: (Int) -> Unit) {
             chooser = MaterialAlertDialogBuilder(requireContext())
                 .setTitle(label)
-                .setSingleChoiceItems(choices, index) { dialog, which ->
+                .setChoicesWithHints(label, choices, index) { dialog, which ->
                     dialog.dismiss()
                     onSelect(which)
                 }
@@ -1251,18 +1262,38 @@ class EmulationFragment :
             .setPositiveButton(R.string.emulation_done, null)
             .setOnDismissListener {
                 chooser?.dismiss()
-                if (!committed && current != original.copy(fps = current.fps) && sameSession()) original.preview()
+                if (quickDialog != null && quickDialog !== it) return@setOnDismissListener
+                if (!savingOrSaved && current != original.copy(fps = current.fps) && session.current()) {
+                    original.preview()
+                }
                 if (previewFps != null) {
                     previewFps = null
                     if (view != null) updateShowPerformanceOverlay()
                 }
+                finishQuickSave = null
                 quickDialog = null
             }.create()
         quickDialog = dialog
         dialog.window?.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         dialog.window?.setGravity(Gravity.BOTTOM or Gravity.START)
         dialog.show()
+        viewLifecycleOwner.lifecycleScope.launch {
+            val filters = resources.getStringArray(R.array.gp_active_filters)
+            var last = 0
+            while (dialog.isShowing) {
+                val status = NativeLibrary.getScreenFilterStatus()
+                if (status != last) {
+                    last = status
+                    ui.activeFilters.isVisible = status != 0
+                    ui.activeFilters.text = getString(
+                        R.string.gp_actual_filters, filters[status and 255], filters[status ushr 8]
+                    )
+                }
+                delay(250)
+            }
+        }
         fun saving(active: Boolean) {
+            savingOrSaved = active
             dialog.setCancelable(!active)
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).isEnabled = !active
             dialog.getButton(DialogInterface.BUTTON_NEGATIVE).isEnabled = !active
@@ -1270,24 +1301,132 @@ class EmulationFragment :
             ui.quickOptions.isVisible = !active
             ui.savingProgress.isVisible = active
         }
+        finishQuickSave = { success ->
+            if (success) {
+                dialog.dismiss()
+            } else {
+                original = QuickGraphics(settings)
+                saving(false)
+            }
+        }
         dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener { update(original) }
         dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-            if (current == original || !sameSession()) {
+            if (current == original || !session.current()) {
                 dialog.dismiss()
                 return@setOnClickListener
             }
             saving(true)
-            viewLifecycleOwner.lifecycleScope.launch {
-                committed = current.save(settings, original)
-                if (committed || !sameSession()) {
-                    dialog.dismiss()
+            if (!emulationViewModel.saveGraphics(session, current, original)) dialog.dismiss()
+        }
+    }
+
+    /**
+     * Quick runtime selector for Latency Mode and Run-Ahead (capped at 2 frames), shown in a
+     * corner without dimming so changes can be felt immediately while playing.
+     */
+    private fun showLatencySettingsDialog() {
+        val dialogBinding = DialogLatencySettingsBinding.inflate(layoutInflater)
+        val latencyNames = resources.getStringArray(R.array.latencyModeShortNames)
+        val latencyValues = resources.getIntArray(R.array.latencyModeValues)
+        val runAheadNames = resources.getStringArray(R.array.runAheadFramesNames)
+        val runAheadValues = resources.getIntArray(R.array.runAheadFramesValues)
+        val session = EmulationViewModel.GraphicsSession()
+        val settings = activeSettings
+        val originalMode = settings.get(IntSetting.LATENCY_MODE)
+            .coerceIn(latencyValues.first(), latencyValues.last())
+        val originalFrames = settings.get(IntSetting.RUN_AHEAD_FRAMES)
+            .coerceIn(runAheadValues.first(), runAheadValues.last())
+        val activeMode = NativeLibrary.getActiveLatencyMode()
+            .coerceIn(latencyValues.first(), latencyValues.last())
+        val ultra = latencyValues.last()
+        var latencyMode = originalMode
+        var runAhead = originalFrames
+
+        // Entering or leaving front-buffer presentation requires a new game window.
+        fun liveMode(mode: Int) = if (mode == ultra || activeMode == ultra) activeMode else mode
+
+        dialogBinding.apply {
+            fun showActiveMode() {
+                textLatencyMode.text = if (liveMode(latencyMode) == latencyMode) {
+                    getString(R.string.latency_mode)
                 } else {
-                    original = QuickGraphics(settings)
-                    saving(false)
-                    Toast.makeText(context, R.string.gp_save_error, Toast.LENGTH_LONG).show()
+                    getString(R.string.latency_mode_restart, latencyNames[latencyValues.indexOf(activeMode)])
                 }
             }
+            showActiveMode()
+
+            latencyNames.forEachIndexed { index, name ->
+                val button = MaterialRadioButton(latencyModes.context).apply {
+                    id = View.generateViewId()
+                    text = name
+                    isChecked = latencyValues[index] == latencyMode
+                }
+                latencyModes.addView(
+                    button,
+                    RadioGroup.LayoutParams(
+                        RadioGroup.LayoutParams.WRAP_CONTENT,
+                        RadioGroup.LayoutParams.WRAP_CONTENT,
+                        1f
+                    )
+                )
+            }
+
+            runAheadNames.forEachIndexed { index, name ->
+                val button = MaterialRadioButton(runAheadFrames.context).apply {
+                    id = View.generateViewId()
+                    text = name
+                    isChecked = runAheadValues[index] == runAhead
+                }
+                runAheadFrames.addView(
+                    button,
+                    RadioGroup.LayoutParams(
+                        RadioGroup.LayoutParams.WRAP_CONTENT,
+                        RadioGroup.LayoutParams.WRAP_CONTENT,
+                        1f
+                    )
+                )
+            }
+
+            latencyModes.setOnCheckedChangeListener { group, checkedId ->
+                val previous = liveMode(latencyMode)
+                latencyMode = latencyValues[group.indexOfChild(group.findViewById(checkedId))]
+                showActiveMode()
+                if (liveMode(latencyMode) != previous) {
+                    NativeLibrary.setLatencySettings(liveMode(latencyMode), runAhead)
+                }
+            }
+            runAheadFrames.setOnCheckedChangeListener { group, checkedId ->
+                runAhead = runAheadValues[group.indexOfChild(group.findViewById(checkedId))]
+                NativeLibrary.setLatencySettings(liveMode(latencyMode), runAhead)
+            }
         }
+
+        binding.drawerLayout.close()
+        MaterialAlertDialogBuilder(requireContext())
+            .setView(dialogBinding.root)
+            .setPositiveButton(R.string.emulation_done, null)
+            .setOnDismissListener {
+                if (!session.current()) return@setOnDismissListener
+                val changes = buildMap<AbstractSetting<*>, Any> {
+                    if (latencyMode != originalMode) put(IntSetting.LATENCY_MODE, latencyMode)
+                    if (runAhead != originalFrames) put(IntSetting.RUN_AHEAD_FRAMES, runAhead)
+                }
+                if (changes.isNotEmpty()) lifecycleScope.launch {
+                    if (!SettingsFile.saveChanges(settings, changes) && session.current()) {
+                        NativeLibrary.setLatencySettings(
+                            liveMode(settings.get(IntSetting.LATENCY_MODE)),
+                            settings.get(IntSetting.RUN_AHEAD_FRAMES)
+                        )
+                        Toast.makeText(context, R.string.gp_save_error, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            .create()
+            .apply {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                window?.setGravity(Gravity.BOTTOM or Gravity.START)
+                show()
+            }
     }
 
     private fun showSecondaryScreenLayoutMenu() {
@@ -1737,13 +1876,30 @@ class EmulationFragment :
             val timeGpu = 6
             val timeSwap = 7
             val timeRem = 8
+            val runAheadDepthIdx = 9
             perfStatsUpdater = Runnable {
                 val sb = StringBuilder()
                 val perfStats = NativeLibrary.getPerfStats()
                 val dividerString = "\u00A0\u2502 "
                 if (perfStats[fps] > 0) {
                     if (showFps) {
-                        sb.append(String.format("FPS:\u00A0%d", (perfStats[fps] + 0.5).toInt()))
+                        val runAheadDepth =
+                            if (perfStats.size > runAheadDepthIdx) {
+                                perfStats[runAheadDepthIdx].toInt()
+                            } else {
+                                0
+                            }
+                        if (runAheadDepth > 0) {
+                            sb.append(
+                                String.format(
+                                    "FPS:\u00A0%d\u00A0(%df)",
+                                    (perfStats[fps] + 0.5).toInt(),
+                                    runAheadDepth
+                                )
+                            )
+                        } else {
+                            sb.append(String.format("FPS:\u00A0%d", (perfStats[fps] + 0.5).toInt()))
+                        }
                     }
 
                     if (activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_FRAMETIME)) {
@@ -1899,6 +2055,8 @@ class EmulationFragment :
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (emulationState.ownsLaunch()) _binding?.surfaceInputOverlay?.releaseInputs()
+        _binding?.pausedFrame?.isVisible = emulationState.held
         emulationState.clearSurface()
     }
 
@@ -1931,6 +2089,7 @@ class EmulationFragment :
         private val gamePath: String,
         private val titleId: Long,
         private var startupLoadStateSlot: Int,
+        private val startupLoadStateToken: Long,
         private val owner: EmulationSession,
         private var gameFd: ParcelFileDescriptor?
     ) {
@@ -1942,163 +2101,86 @@ class EmulationFragment :
 
         fun ownsLaunch() = owner.active
 
-        private var state = State.STOPPED
+        private var foreground = false
+        private var confirmingExit = false
         private var surface: Surface? = null
+        fun canUseStates(save: Boolean) =
+            owner.canAcceptRequests && (owner.running || (save && owner.manualSaveAllowed))
+        val manualPause get() = owner.manualPause
+        val held get() = manualPause || confirmingExit
 
-        @get:Synchronized
-        val isStopped: Boolean
-            get() = state == State.STOPPED
-
-        @get:Synchronized
-        val isPaused: Boolean
-            // Getters for the current state
-            get() = state == State.PAUSED
-
-        @get:Synchronized
-        val isRunning: Boolean
-            get() = state == State.RUNNING
-
-        @Synchronized
         fun stop() {
-            if (state == State.STOPPED || !NativeLibrary.isRunning()) {
-                Log.warning("[EmulationFragment] Stop called while already stopped.")
-            } else {
-                Log.debug("[EmulationFragment] Stopping emulation.")
-            }
-            state = State.STOPPED
             if (owner.active) {
                 NativeLibrary.endSession(owner)
                 EmulationActivity.processGame = null
             }
         }
 
-        // State changing methods
-        @Synchronized
-        fun pause() {
-            if (!owner.active) return
-            if (state != State.PAUSED) {
-                state = State.PAUSED
-                Log.debug("[EmulationFragment] Pausing emulation.")
-
-                NativeLibrary.pauseEmulation()
-                NativeLibrary.playTimeManagerStop()
-            } else {
-                Log.warning("[EmulationFragment] Pause called while already paused.")
-            }
+        fun togglePause() {
+            owner.manualPause = !owner.manualPause
+            reconcile()
         }
 
-        @Synchronized
-        fun unpause() {
-            if (!owner.active) return
-            if (state != State.RUNNING) {
-                state = State.RUNNING
-                Log.debug("[EmulationFragment] Unpausing emulation.")
-
-                NativeLibrary.unPauseEmulation()
-                NativeLibrary.playTimeManagerStart(NativeLibrary.playTimeManagerGetCurrentTitleId())
-            } else {
-                Log.warning("[EmulationFragment] Unpause called while already running.")
-            }
+        fun confirmExit(showing: Boolean) {
+            confirmingExit = showing
+            reconcile()
         }
 
-        @Synchronized
-        fun run(isActivityRecreated: Boolean) {
-            if (!owner.active) return
-            if (isActivityRecreated) {
-                if (NativeLibrary.isRunning()) {
-                    state = State.PAUSED
-                }
-            } else {
-                Log.debug("[EmulationFragment] activity resumed or fresh start")
-            }
-
-            // If the surface is set, run now. Otherwise, wait for it to get set.
-            if (surface != null) {
-                runWithValidSurface()
-            }
+        fun setForeground(value: Boolean) {
+            foreground = value
+            reconcile()
         }
 
-        // Surface callbacks
-        @Synchronized
-        fun newSurface(surface: Surface?) {
-            if (!owner.active) return
-            this.surface = surface
-            if (this.surface != null) {
-                runWithValidSurface()
-            }
-        }
-
-        @Synchronized
-        fun clearSurface() {
-            // Late destruction of A's SurfaceView must not detach B's native window.
-            if (surfaceOwner !== this) {
-                surface = null
+        fun newSurface(next: Surface) {
+            if (!owner.canAcceptRequests) return
+            if (!next.isValid) {
+                clearSurface()
                 return
             }
+            surface = next
+            surfaceOwner = this
+            NativeLibrary.surfaceChanged(next)
+            reconcile()
+        }
+
+        fun clearSurface() {
+            surface = null
+            // A late teardown must never detach a replacement game's window.
+            if (surfaceOwner !== this) return
             surfaceOwner = null
-            if (surface == null) {
-                Log.warning("[EmulationFragment] clearSurface called, but surface already null.")
-            } else {
-                surface = null
-                Log.debug("[EmulationFragment] Surface destroyed.")
-                when (state) {
-                    State.RUNNING -> {
-                        NativeLibrary.surfaceDestroyed()
-                        state = State.PAUSED
-                    }
+            reconcile()
+            NativeLibrary.surfaceDestroyed()
+        }
 
-                    State.PAUSED -> {
-                        NativeLibrary.surfaceDestroyed()
-                        Log.warning("[EmulationFragment] Surface cleared while emulation paused.")
-                    }
-
-                    else -> {
-                        NativeLibrary.surfaceDestroyed()
-                    }
+        private fun reconcile() {
+            val ready = surfaceOwner === this && surface?.isValid == true
+            when (owner.transition(foreground, ready, confirmingExit)) {
+                EmulationSession.Action.NONE -> Unit
+                EmulationSession.Action.PAUSE -> NativeLibrary.pauseEmulation()
+                EmulationSession.Action.RESUME -> {
+                    NativeLibrary.unPauseEmulation()
+                    NativeLibrary.sEmulationActivity.get()?.deliverResumeLoad()
                 }
+                EmulationSession.Action.START -> startWorker()
             }
         }
 
-        private fun runWithValidSurface() {
-            if (!owner.active) return
-            surfaceOwner = this
-            NativeLibrary.surfaceChanged(surface!!)
-            when (state) {
-                State.STOPPED -> {
-                    if (!owner.claimWorker()) {
-                        state = State.PAUSED
-                        if (NativeLibrary.isRunning()) unpause()
-                        return
-                    }
-                    TurboHelper.setTurboEnabled(false, false)
-                    val slotToLoad = startupLoadStateSlot
-                    startupLoadStateSlot = -1
-                    val launch = owner.id
-                    // Transfer the fd to the worker. Closing the Activity during
-                    // Load must not recycle a descriptor the loader may still dup.
-                    val launchFile = gameFd
-                    gameFd = null
-                    Thread({
-                        try {
-                            runWorker(launch, slotToLoad)
-                        } finally {
-                            launchFile?.close()
-                        }
-                    }, "NativeEmulation").start()
+        private fun startWorker() {
+            TurboHelper.setTurboEnabled(false, false)
+            val slotToLoad = startupLoadStateSlot
+            startupLoadStateSlot = -1
+            val launch = owner.id
+            // Transfer the fd to the worker. Closing the Activity during
+            // Load must not recycle a descriptor the loader may still dup.
+            val launchFile = gameFd
+            gameFd = null
+            Thread({
+                try {
+                    runWorker(launch, slotToLoad)
+                } finally {
+                    launchFile?.close()
                 }
-
-                State.PAUSED -> {
-                    Log.debug(
-                        "[EmulationFragment] Surface restored while paused. Waiting for resume.."
-                    )
-                    unpause()
-                }
-
-                else -> {
-                    Log.debug("[EmulationFragment] Bug, run called while already running.")
-                }
-            }
-            state = State.RUNNING
+            }, "NativeEmulation").start()
         }
 
         private fun runWorker(launch: Long, slotToLoad: Int) {
@@ -2113,8 +2195,11 @@ class EmulationFragment :
                 // the old marker until native shutdown and its log snapshot finish.
                 synchronized(sessionLock) {
                     if (!owner.active) return@synchronized
+                    Log.beginGame()
                     val session = CrashLogs.begin(titleId)
-                    val result = NativeLibrary.run(gamePath, launch, slotToLoad)
+                    val result = CiaDocuments.withExternalContent(GameHelper.addOnsFor(titleId)) {
+                        NativeLibrary.run(gamePath, launch, slotToLoad, startupLoadStateToken, it)
+                    }
                     val exit = SessionExit(result, NativeLibrary.CoreError.ShutdownRequested.value)
                     if (exit.saveFailed) {
                         Handler(Looper.getMainLooper()).post {
@@ -2133,12 +2218,6 @@ class EmulationFragment :
             } finally {
                 directory.unlock()
             }
-        }
-
-        private enum class State {
-            STOPPED,
-            RUNNING,
-            PAUSED
         }
     }
 

@@ -52,7 +52,7 @@ struct ImagePlace {
  */
 class ImageMemory {
 public:
-    explicit ImageMemory(const Instance& instance);
+    explicit ImageMemory(const Instance& instance, VkDeviceSize block_size = 64ull << 20);
     ~ImageMemory();
 
     ImageMemory(const ImageMemory&) = delete;
@@ -93,6 +93,8 @@ private:
     ImagePoolPolicy::Time next_trim{};
 
     const Instance& instance;
+    VkDeviceSize block_size{};
+    VkDeviceSize headroom{};
     u32 memory_type{};
     bool usable{};
 

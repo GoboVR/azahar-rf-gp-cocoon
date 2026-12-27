@@ -6,26 +6,39 @@ package org.citra.citra_emu.utils
 internal class EmulationSession private constructor(val id: Long) {
     private enum class Stage { STARTING, READY_PENDING, READY, ENDED }
     private var stage = Stage.STARTING
+    enum class Action { NONE, START, PAUSE, RESUME }
     private var dispatched = false
+    var manualPause = false
+    var running = false
+        private set
+    var manualSaveAllowed = false
+        private set
     private var pendingExit = 0
     private var pendingStateError: String? = null
-    private var resumeSlot: Int? = null
+    data class ResumeLoad(val slot: Int, val generation: Long, val token: Long)
+    private var resumeLoad: ResumeLoad? = null
 
-    var resumeGeneration = 0L
-        private set
+    // Retained on rotation, discarded on relaunch or a change of native title.
+    private var overwriteGeneration = 0L
 
-    fun queueResumeLoad(slot: Int, generation: Long = 0L): Boolean {
-        if (!canAcceptRequests || slot < 0 || resumeSlot != null) return false
+    fun skipsOverwrite(generation: Long) =
+        canAcceptRequests && generation != 0L && generation == overwriteGeneration
+
+    fun rememberOverwrite(generation: Long) {
+        overwriteGeneration = generation
+    }
+
+    fun queueResumeLoad(slot: Int, generation: Long = 0L, token: Long = 0L): Boolean {
+        if (!canAcceptRequests || slot < 0 || resumeLoad != null) return false
         if (stage == Stage.READY && generation == 0L) return false
         // Before the launch callback there is no running generation to bind yet.
-        resumeGeneration = if (stage == Stage.READY) generation else 0L
-        resumeSlot = slot
+        resumeLoad = ResumeLoad(slot, if (stage == Stage.READY) generation else 0L, token)
         return true
     }
 
-    fun takeResumeLoad(): Int? {
-        if (!active || stage != Stage.READY) return null
-        return resumeSlot.also { resumeSlot = null }
+    fun takeResumeLoad(): ResumeLoad? {
+        if (!active || stage != Stage.READY || !running) return null
+        return resumeLoad.also { resumeLoad = null }
     }
 
     fun takeStateError(): String? {
@@ -38,10 +51,18 @@ internal class EmulationSession private constructor(val id: Long) {
     val ended get() = stage == Stage.ENDED
     val canAcceptRequests get() = active && !ended
 
-    fun claimWorker(): Boolean {
-        if (!canAcceptRequests || dispatched) return false
+    // The old and new view can see surface and lifecycle events in either order.
+    fun transition(resumed: Boolean, surfaceReady: Boolean, confirmingExit: Boolean): Action {
+        if (!canAcceptRequests) return Action.NONE
+        val ready = resumed && surfaceReady && !confirmingExit
+        manualSaveAllowed = ready && manualPause
+        val next = ready && !manualPause
+        if (next == running) return Action.NONE
+        running = next
+        if (!running) return Action.PAUSE
+        if (dispatched) return Action.RESUME
         dispatched = true
-        return true
+        return Action.START
     }
 
     fun stop(): Boolean {

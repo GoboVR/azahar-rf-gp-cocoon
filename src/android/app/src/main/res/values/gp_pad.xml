@@ -27,7 +27,10 @@
         <item>Toggle hold</item>
     </string-array>
     <string name="gp_quick_empty">Unbound</string>
-    <string name="gp_quick_capture">Press one key or hold up to %1$d together on one controller or keyboard. Release to review. These shortcuts use the quick slot directly without Hotkey Enable.</string>
+    <string name="gp_quick_capture">Tap On-screen buttons for touch controls, or press 1 to %1$d keys on one controller or keyboard and release to review. These shortcuts use the quick slot directly.</string>
+    <string name="gp_quick_touch">On-screen buttons</string>
+    <string name="gp_quick_touch_pick">Select 2 to %1$d buttons, including at most one D-pad direction</string>
+    <string name="gp_quick_touch_hint">Hold these buttons together in game. Earlier presses still reach the game, so press a rarely used button first. Enable hidden buttons in the overlay options.</string>
     <string name="gp_quick_retry">Release all keys and try again.</string>
     <string name="gp_quick_conflict">Key already in use</string>
     <string name="gp_quick_confirm">Confirm shortcut</string>

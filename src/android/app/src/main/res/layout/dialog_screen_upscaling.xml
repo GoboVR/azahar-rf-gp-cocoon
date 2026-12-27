@@ -31,76 +31,130 @@
                 android:layout_height="wrap_content"
                 android:text="@string/gp_quick_scope" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/button_resolution"
-                style="?attr/materialButtonOutlinedStyle"
+            <TextView
+                android:id="@+id/active_filters"
+                style="@style/TextAppearance.Material3.LabelLarge"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content" />
+                android:layout_height="wrap_content"
+                android:paddingVertical="4dp"
+                android:textColor="?attr/colorPrimary"
+                android:visibility="gone"
+                tools:text="Top · SGSR 1   Bottom · Supersampling" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/button_upscaling"
+                android:id="@+id/button_resolution"
+                android:foreground="?attr/gpMenuHighlight"
                 style="?attr/materialButtonOutlinedStyle"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content" />
 
             <TextView
-                android:id="@+id/post_warning"
                 style="@style/TextAppearance.Material3.BodySmall"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/gp_upscaling_overridden"
-                android:textColor="?attr/colorPrimary"
-                android:visibility="gone" />
+                android:text="@string/internal_resolution_description" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/button_upscaling"
+                android:foreground="?attr/gpMenuHighlight"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content" />
+
+            <TextView
+                android:id="@+id/scaling_hint"
+                style="@style/TextAppearance.Material3.BodySmall"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingVertical="4dp"
+                tools:text="@string/gp_upscaling_summary" />
 
             <TextView
                 android:id="@+id/text_sharpness"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/spacing_med"
+                android:layout_marginTop="@dimen/spacing_small"
                 tools:text="Upscaling Sharpness: 200%" />
+
+            <TextView
+                android:id="@+id/sharpness_hint"
+                style="@style/TextAppearance.Material3.BodySmall"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/screen_upscaling_sharpness_description" />
 
             <com.google.android.material.slider.Slider
                 android:id="@+id/slider_sharpness"
+                android:foreground="?attr/gpMenuHighlight"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:contentDescription="@string/screen_upscaling_sharpness"
-                android:stepSize="5"
+                android:stepSize="1"
                 android:valueFrom="0"
                 android:valueTo="200" />
 
             <com.google.android.material.checkbox.MaterialCheckBox
                 android:id="@+id/check_bottom"
+                android:foreground="?attr/gpMenuHighlight"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="@string/screen_upscaling_bottom" />
 
+            <TextView
+                android:id="@+id/bottom_hint"
+                style="@style/TextAppearance.Material3.BodySmall"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/screen_upscaling_bottom_description" />
+
             <com.google.android.material.checkbox.MaterialCheckBox
                 android:id="@+id/check_supersampling"
+                android:foreground="?attr/gpMenuHighlight"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="@string/screen_supersampling" />
 
             <TextView
+                style="@style/TextAppearance.Material3.BodySmall"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/screen_supersampling_description" />
+
+            <TextView
                 android:id="@+id/text_output"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/spacing_med"
+                android:layout_marginTop="@dimen/spacing_small"
                 tools:text="Output Resolution: 100%" />
+
+            <TextView
+                style="@style/TextAppearance.Material3.BodySmall"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/output_resolution_description" />
 
             <com.google.android.material.slider.Slider
                 android:id="@+id/slider_output"
+                android:foreground="?attr/gpMenuHighlight"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:contentDescription="@string/output_resolution"
-                android:stepSize="5"
+                android:stepSize="1"
                 android:valueFrom="30"
                 android:valueTo="100" />
 
             <com.google.android.material.checkbox.MaterialCheckBox
                 android:id="@+id/check_fps"
+                android:foreground="?attr/gpMenuHighlight"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="@string/emulation_show_fps" />
+
+            <TextView
+                style="@style/TextAppearance.Material3.BodySmall"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/performance_overlay_show_fps_description" />
 
         </LinearLayout>
     </FrameLayout>

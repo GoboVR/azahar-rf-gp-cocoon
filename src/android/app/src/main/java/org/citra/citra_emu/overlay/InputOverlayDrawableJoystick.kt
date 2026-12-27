@@ -93,6 +93,20 @@ class InputOverlayDrawableJoystick(
         currentStateBitmapDrawable.draw(canvas)
     }
 
+    fun release() {
+        pressedState = false
+        xAxis = 0f
+        yAxis = 0f
+        angle = 0f
+        radius = 0f
+        outerBitmap.alpha = opacity
+        boundsBoxBitmap.alpha = 0
+        virtBounds = Rect(origBounds)
+        bounds = Rect(origBounds)
+        setInnerBounds()
+        trackId = -1
+    }
+
     fun updateStatus(
         event: MotionEvent,
         pointerIndex: Int,
@@ -132,17 +146,7 @@ class InputOverlayDrawableJoystick(
             if (trackId != pointerId) {
                 return false
             }
-            pressedState = false
-            xAxis = 0.0f
-            yAxis = 0.0f
-            angle = 0.0f
-            radius = 0.0f
-            outerBitmap.alpha = opacity
-            boundsBoxBitmap.alpha = 0
-            virtBounds = Rect(origBounds.left, origBounds.top, origBounds.right, origBounds.bottom)
-            bounds = Rect(origBounds.left, origBounds.top, origBounds.right, origBounds.bottom)
-            setInnerBounds()
-            trackId = -1
+            release()
             overlay.hapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE)
             return true
         }

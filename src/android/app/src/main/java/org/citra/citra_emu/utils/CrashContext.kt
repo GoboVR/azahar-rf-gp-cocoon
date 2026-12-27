@@ -54,6 +54,21 @@ internal object CrashContext {
     private val setting = Regex("""Config <Info> common/settings\.cpp:\w+(?:\(\))?:\d+: (\w{1,48}): ([a-zA-Z0-9.]{1,24})""")
     private val launch = Regex("""Frontend <Info> (?:(?:android/app/src/)?main/jni/)?native\.cpp:\w+(?:\(\))?:\d+: \[GP-Launch] ([A-Za-z /]{1,30}) at ([0-9]{1,7}) ms""")
 
+    private val guest = Regex(
+        """Service\.CFG <Info> core/hle/service/cfg/cfg\.cpp:LogGuestConfig:\d{1,6}: """ +
+            """\[GP-Guest] auto=(true|false) region=(-1|[0-6]) language=(-1|[0-9]|1[01]) new3ds=(true|false)"""
+    )
+    private val regions = listOf("JPN", "USA", "EUR", "AUS", "CHN", "KOR", "TWN")
+    private val languages = listOf("ja", "en", "fr", "de", "it", "es", "zh_CN", "ko", "nl", "pt", "ru", "zh_TW")
+    private fun guestSystem(body: String): String? {
+        val (auto, region, language, new3ds) = guest.matchEntire(body)?.destructured ?: return null
+        val selection = if (auto == "true") "auto" else "manual"
+        val model = if (new3ds == "true") "New3DS" else "3DS"
+        val area = regions.getOrNull(region.toInt()) ?: "unknown"
+        val lang = languages.getOrNull(language.toInt()) ?: "unknown"
+        return "$model $selection $area $lang"
+    }
+
     // Long sessions may lose the entire launch sequence from the tail. Preserve only these
     // whitelisted values from the verified head, never a second copy of the log.
     fun startup(text: String): String {
@@ -64,6 +79,8 @@ internal object CrashContext {
             if (body.startsWith("Config ")) {
                 val (name, value) = setting.matchEntire(body)?.destructured ?: continue
                 if (options[name]?.matches(value) == true) values.putIfAbsent(name, value)
+            } else if (body.startsWith("Service.CFG ") && guest.matches(body)) {
+                values["guestSystem"] = body
             } else if (body.startsWith("Frontend ")) {
                 val (label, ms) = launch.matchEntire(body)?.destructured ?: continue
                 values.putIfAbsent(stages[label] ?: continue, ms)
@@ -125,10 +142,12 @@ internal object CrashContext {
     fun details(header: List<String>, tail: String): JsonObject = buildJsonObject {
         val config = linkedMapOf<String, JsonPrimitive>()
         val launchMs = linkedMapOf<String, JsonPrimitive>()
+        var system: String? = null
         for (line in header) {
             if (!line.startsWith("diag.")) continue
             val name = line.substringAfter("diag.").substringBefore('=')
             val value = line.substringAfter('=')
+            if (name == "guestSystem") system = guestSystem(value)
             if (options[name]?.matches(value) == true) config[name] = JsonPrimitive(value)
             if (name in stages.values && value.length <= 7 && value.all { it in '0'..'9' }) {
                 value.toIntOrNull()?.let { launchMs[name] = JsonPrimitive(it) }
@@ -148,6 +167,10 @@ internal object CrashContext {
             val file = path.substringAfterLast('/')
             val code = if (level == "Info") {
                 val msg = line.substring(match.value.length)
+                if (file == "cfg" && msg.startsWith("[GP-Guest] ")) {
+                    guestSystem(line.substringAfter("] "))?.let { system = it }
+                    continue
+                }
                 if (file == "core" && msg.startsWith("LoadState phases ")) {
                     val parts = phases.matchEntire(msg)?.groupValues ?: continue
                     put("lastLoadMs", JsonObject(phaseNames.mapIndexed { i, key ->
@@ -169,6 +192,7 @@ internal object CrashContext {
                 recent.addLast(Event(ms, code))
             }
         }
+        system?.let { put("guestSystem", JsonPrimitive(it)) }
         if (recent.isNotEmpty()) {
             val origin = recent.minOf { it.ms }
             put("timeline", JsonArray(recent.map {

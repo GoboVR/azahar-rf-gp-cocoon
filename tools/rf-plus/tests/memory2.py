@@ -28,7 +28,7 @@ using namespace Vulkan::ImagePoolPolicy;
 using VkDeviceSize = Size;
 using VkDeviceMemory = int;
 using VkResult = int;
-constexpr auto BLOCK_SIZE=BlockBytes;
+constexpr auto block_size=BlockBytes;
 constexpr int VK_SUCCESS=0;
 #define LOG_INFO(...) ((void)0)
 #define LOG_WARNING(...) ((void)0)
@@ -83,9 +83,8 @@ code += function("TrimIdle") + function("Work")
 code += function("ReuseRetired", "bool") + function("ResetReuse")
 code += r"""
 int main(){
-    static_assert(!LowRam(0,4096) && !LowRam(4096,0));
-    static_assert(LowRam(1048576,4096) && LowRam(262144,16384));
-    static_assert(!LowRam(1048577,4096) && !LowRam(393216,16384));
+    static_assert(MinFreeRange(16*MiB)==4*MiB);
+    static_assert(MinFreeRange(BlockBytes)==16*MiB);
     static_assert(Reserve(1,false)==32*MiB && Reserve(1,true)==16*MiB);
     static_assert(Reserve(18*MiB,true)==36*MiB && Reserve(32*MiB,true)==BlockBytes);
     Time now=Clock::now(),old=now-30s;
@@ -155,7 +154,7 @@ int main(){
     pending.wake.notify_one();
     pending_lock.unlock();
     releaser.join();
-    std::puts("Memory2: RAM boundary, trim, regrowth, reuse, worker handoff, reset and shutdown passed");
+    std::puts("Memory2: block sizing, trim, regrowth, reuse, worker handoff, reset and shutdown passed");
 }
 """
 Path(sys.argv[1]).write_text(code, encoding="utf8")

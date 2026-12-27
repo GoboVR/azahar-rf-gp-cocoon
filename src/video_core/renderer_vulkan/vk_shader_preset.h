@@ -5,7 +5,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include "common/common_types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -33,9 +35,9 @@ public:
                                 vk::Format source_format);
     ~ShaderPresetRunner();
 
-    /// Whether a preset is loaded
+    /// Whether a preset is loaded and its last recorded frame succeeded
     [[nodiscard]] bool Active() const noexcept {
-        return active;
+        return active.load(std::memory_order_relaxed);
     }
 
     /// Loads the preset at that path (a file system path) for both screens, in place of the one
@@ -50,15 +52,20 @@ public:
     };
     [[nodiscard]] Target Source(u32 screen, u32 width, u32 height);
 
-    /// Records running the preset of a screen over its source into an image of width x height,
-    /// which is in the general layout once that has run. Returns its view, or a null one where
-    /// the preset cannot run. To be called outside a render pass, after the source is drawn.
-    vk::ImageView Run(u32 screen, u32 width, u32 height);
-
-    /// Counts a frame, for the presets that change with time
-    void EndFrame() noexcept {
-        frame_count++;
+    /// Advance temporal filters only once, even when a second window mirrors the first.
+    [[nodiscard]] bool BeginFrame(u64 vblank);
+    struct Output {
+        vk::ImageView view{};
+        u32 width{};
+        u32 height{};
+        bool portrait{};
+    };
+    [[nodiscard]] Output Rendered(u32 screen) const {
+        return rendered[screen];
     }
+
+    /// Records the preset outside a render pass, after the source is drawn.
+    [[nodiscard]] Output Run(u32 screen, u32 width, u32 height, bool portrait);
 
 private:
     struct Image {
@@ -72,8 +79,7 @@ private:
     struct Library;
 
     void Free();
-    void Ensure(Image& image, u32 width, u32 height, vk::Format format,
-                vk::ImageUsageFlags usage, bool with_framebuffer);
+    bool Ensure(Image& image, u32 width, u32 height, bool source);
     void Destroy(Image& image);
 
     const Instance& instance;
@@ -81,12 +87,14 @@ private:
     const vk::Format source_format;
     vk::RenderPass source_pass{};
     std::unique_ptr<Library> library;
-    bool active{};
+    std::atomic_bool active{};
     std::string loaded_path;
     /// For each screen: its filter chain, the picture the preset reads and the image it draws into
     std::array<void*, 2> chains{};
     std::array<Image, 2> sources{};
     std::array<Image, 2> outputs{};
+    std::array<Output, 2> rendered{};
+    std::optional<u64> last_vblank;
     std::size_t frame_count{};
 };
 

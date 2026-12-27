@@ -6,16 +6,19 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <boost/archive/archive_exception.hpp>
 #include <boost/serialization/array.hpp>
 #include <fmt/format.h>
 #include "audio_core/dsp_interface.h"
 #include "audio_core/hle/hle.h"
 #include "audio_core/lle/lle.h"
 #include "common/arch.h"
+#include "common/archives.h"
 #include "common/hitch_tracker.h"
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
@@ -26,6 +29,7 @@
 #include "core/arm/exclusive_monitor.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/cam/cam.h"
+#include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/hid/hid.h"
 #include "core/hle/service/ir/ir_user.h"
 #ifdef CITRA_NCE
@@ -49,6 +53,7 @@
 #include "core/running_title.h"
 #include "core/core_timing.h"
 #include "core/dumping/backend.h"
+#include "core/file_sys/bundled_mods.h"
 #include "core/file_sys/ncch_container.h"
 #include "core/frontend/image_interface.h"
 #ifdef ENABLE_GDBSTUB
@@ -62,6 +67,7 @@
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/apt/apt.h"
 #include "core/hle/service/cam/cam.h"
+#include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/fs/fs_user.h"
 #include "core/hle/service/gsp/gsp.h"
@@ -103,7 +109,7 @@ Core::Timing& Global() {
     return System::GetInstance().CoreTiming();
 }
 
-System::System() : movie{*this}, cheat_engine{*this} {
+System::System() : movie{*this}, cheat_engine{*this}, run_ahead{*this} {
     // Process pending work instead of just sleeping while waiting for the next frame
     frame_limiter.SetWaitCallback([this](std::chrono::steady_clock::time_point deadline) {
 #ifdef CITRA_NCE
@@ -231,7 +237,28 @@ SliceTally& Tally() {
 } // Anonymous namespace
 #endif
 
-System::ResultStatus System::RunLoop(bool tight_loop) try {
+// Keep exception messages, filenames and archive contents out of the structured report.
+static const char* RestoreFailureCause(const std::exception& error) {
+    if (const auto* archive = dynamic_cast<const boost::archive::archive_exception*>(&error)) {
+        return archive->code == boost::archive::archive_exception::input_stream_error ? "stream"
+                                                                                     : "archive";
+    }
+    if (dynamic_cast<const std::bad_alloc*>(&error)) {
+        return "allocation";
+    }
+    if (dynamic_cast<const std::ios_base::failure*>(&error)) {
+        return "stream";
+    }
+    if (dynamic_cast<const std::system_error*>(&error)) {
+        return "system";
+    }
+    if (dynamic_cast<const GpuFault::Cancelled*>(&error)) {
+        return "gpu";
+    }
+    return "other";
+}
+
+System::ResultStatus System::RunLoop(bool tight_loop, bool paused_save) try {
     save_failed = false;
     if (GpuFault::Failed()) [[unlikely]] {
         return ResultStatus::ErrorCoreExceptionRaised;
@@ -253,14 +280,16 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
     }
 #endif
 
-    ProcessPendingWork();
-    if (gpu) {
-        gpu->DeliverInterrupts();
+    if (!paused_save) {
+        ProcessPendingWork();
+        if (gpu) {
+            gpu->DeliverInterrupts();
+        }
     }
 
     Signal signal{Signal::None};
     u32 param{};
-    {
+    if (has_pending_signal.load(std::memory_order_acquire)) [[unlikely]] {
         std::scoped_lock lock{signal_mutex};
         // A guest shutdown/reset must not discard a save waiting for IPC.
         // Leave the lifecycle signal queued until the save completes or times out.
@@ -268,6 +297,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
             save_state_request_status != SaveStateStatus::SAVING) {
             signal = current_signal;
             param = signal_param;
+            // Stop or a replacement launch can clear the frontend pause before consumption.
+            if (signal == Signal::Save && save_requested_paused) {
+                paused_save = true;
+            }
             if (signal == Signal::Load || signal == Signal::Save) {
                 save_state_request_status = signal == Signal::Load ? SaveStateStatus::LOADING
                                                                   : SaveStateStatus::SAVING;
@@ -277,6 +310,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
             current_signal = after_save;
             after_save = Signal::None;
         }
+        has_pending_signal.store(current_signal != Signal::None, std::memory_order_relaxed);
     }
     // The request stays claimed while waiting for guest I/O and during the operation.
     const auto finish_request = [this] {
@@ -305,11 +339,13 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
 
     if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
         !kernel->AreAsyncOperationsPending()) {
-        const u32 slot = save_state_slot;
         SCOPE_EXIT({ finish_request(); });
+        run_ahead.FinishPendingFrame();
+        const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin load of slot {}", slot);
         try {
             System::LoadState(slot);
+            Service::CFG::LogGuestConfig(*this);
             LOG_INFO(Core, "Load completed");
         } catch (const StateBuildMismatch& e) {
             status_details = e.what();
@@ -322,17 +358,21 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
             if (started) {
                 // Shutdown(true) has invalidated the old guest. Never resume this session.
                 is_powered_on = false;
+                LOG_ERROR(Core, "[GP-Restore] phase={} cause={} revision={}", restore_phase,
+                          RestoreFailureCause(e), restore_revision_matches ? "same" : "different");
                 status_details = "SaveFix1:restore_failed";
                 return ResultStatus::ErrorCoreExceptionRaised;
             }
             status_details = e.what();
-            return ResultStatus::ErrorSavestate;
+            return state_load_incomplete ? ResultStatus::ErrorSavestateUnrecoverable
+                                         : ResultStatus::ErrorSavestate;
         }
         frame_limiter.WaitOnce();
         return ResultStatus::Success;
     } else if (save_state_request_status == SaveStateStatus::SAVING && kernel.get() &&
                !kernel->AreAsyncOperationsPending()) {
         SCOPE_EXIT({ finish_request(); });
+        run_ahead.FinishPendingFrame();
         const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin save to slot {}", slot);
         try {
@@ -347,33 +387,40 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
         frame_limiter.WaitOnce();
         return ResultStatus::Success;
     } else if (save_state_request_status != SaveStateStatus::NONE &&
-               (std::chrono::steady_clock::now() - save_state_request_time) >
-                   std::chrono::seconds(5)) {
+               (paused_save || (std::chrono::steady_clock::now() - save_state_request_time) >
+                                   std::chrono::seconds(5))) {
         save_failed = save_state_request_status == SaveStateStatus::SAVING;
         finish_request();
         LOG_ERROR(Core, "Cannot perform save state operation due to pending async operations");
-        status_details = "Cannot perform save state operation due to pending async operations";
+        status_details = paused_save ? "SaveFix4:paused_busy"
+                                     : "Cannot perform save state operation due to pending async operations";
         return ResultStatus::ErrorSavestate;
+    }
+
+    if (paused_save) {
+        return ResultStatus::Success;
+    }
+    if (run_ahead.IsBoundaryPending()) {
+        run_ahead.ProcessBoundary();
+        if (run_ahead.IsStopRequested()) {
+            PassTimeWithoutGame();
+            return status;
+        }
     }
 
     // All cores should have executed the same amount of ticks. If this is not the case an event was
     // scheduled with a cycles_into_future smaller then the current downcount.
-    // So we have to get those cores to the same global time first
-    u64 global_ticks = timing->GetGlobalTicks();
+    // So we have to get those cores to the same global time first.
+    // Scan read-only first so small JIT overshoots (<= min_delay) don't pay redundant Advance +
+    // Reschedule work before falling through to the synchronized round below.
+    const u64 global_ticks = timing->GetGlobalTicks();
     s64 max_delay = 0;
-    ARM_Interface* current_core_to_execute = nullptr;
-    for (auto& cpu_core : cpu_cores) {
-        if (cpu_core->GetTimer().GetTicks() < global_ticks) {
-            s64 delay = global_ticks - cpu_core->GetTimer().GetTicks();
-            running_core = cpu_core.get();
-            kernel->SetRunningCPU(running_core);
-            cpu_core->GetTimer().Advance();
-            cpu_core->PrepareReschedule();
-            kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
-            cpu_core->GetTimer().SetNextSlice(delay);
+    for (const auto& cpu_core : cpu_cores) {
+        const u64 core_ticks = cpu_core->GetTimer().GetTicks();
+        if (core_ticks < global_ticks) {
+            const s64 delay = static_cast<s64>(global_ticks - core_ticks);
             if (max_delay < delay) {
                 max_delay = delay;
-                current_core_to_execute = cpu_core.get();
             }
         }
     }
@@ -391,57 +438,145 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
     tally.Report();
 #endif
     if (max_delay > min_delay) {
+        // Advance lagging cores and prefer catching up a busy core before any idle lagging core
+        // so idle cores never jump ahead of a busy core that may wake them.
+        ARM_Interface* best_busy_core = nullptr;
+        Kernel::Thread* best_busy_thread = nullptr;
+        s64 best_busy_delay = 0;
+        for (auto& cpu_core : cpu_cores) {
+            auto& timer = cpu_core->GetTimer();
+            if (timer.GetTicks() >= global_ticks) {
+                continue;
+            }
+            if (timer.AdvanceFast()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                timer.FireDueEvents();
+            }
+            if (run_ahead.IsBoundaryPending()) {
+                return status;
+            }
+            auto& tm = kernel->GetThreadManager(cpu_core->GetID());
+            if (tm.GetCurrentThread() != nullptr || tm.HaveReadyThreads()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                cpu_core->PrepareReschedule();
+                tm.Reschedule();
+            }
+            Kernel::Thread* thread = tm.GetCurrentThread();
+            if (thread != nullptr) {
+                const s64 delay = static_cast<s64>(global_ticks - timer.GetTicks());
+                if (best_busy_core == nullptr || delay > best_busy_delay) {
+                    best_busy_delay = delay;
+                    best_busy_core = cpu_core.get();
+                    best_busy_thread = thread;
+                }
+            }
+        }
+
+        if (best_busy_core != nullptr && best_busy_delay == max_delay) {
+            best_busy_core->GetTimer().SetNextSlice(best_busy_delay);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
-        tally.catch_ups++;
-        tally.catch_up_ticks += static_cast<u64>(max_delay);
-        tally.catch_ups_by_core[current_core_to_execute->GetID() & 3]++;
+            tally.catch_ups++;
+            tally.catch_up_ticks += static_cast<u64>(best_busy_delay);
+            tally.catch_ups_by_core[best_busy_core->GetID() & 3]++;
 #endif
-        LOG_TRACE(Core_ARM11, "Core {} running (delayed) for {} ticks",
-                  current_core_to_execute->GetID(),
-                  current_core_to_execute->GetTimer().GetDowncount());
-        if (running_core != current_core_to_execute) {
-            running_core = current_core_to_execute;
+            LOG_TRACE(Core_ARM11, "Core {} running (delayed) for {} ticks", best_busy_core->GetID(),
+                      best_busy_core->GetTimer().GetDowncount());
+            running_core = best_busy_core;
             kernel->SetRunningCPU(running_core);
-        }
-        Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
-        const u64 start_ticks = current_core_to_execute->GetTimer().GetTicks();
-        // The thread may be gone once it has run
-        const u32 thread_id = thread ? thread->GetThreadId() : 0;
-        const u32 thread_priority = thread ? thread->GetPriority() : 0;
-        if (thread == nullptr) {
-            LOG_TRACE(Core_ARM11, "Core {} idling", current_core_to_execute->GetID());
-            current_core_to_execute->GetTimer().Idle();
-            PrepareReschedule();
+            const u64 start_ticks = best_busy_core->GetTimer().GetTicks();
+            // The thread may be gone once it has run
+            const u32 thread_id = best_busy_thread->GetThreadId();
+            const u32 thread_priority = best_busy_thread->GetPriority();
+            ExecuteCore(*best_busy_core, best_busy_thread, tight_loop);
+            Common::Hitches::NoteGuestSlice(
+                static_cast<u32>(best_busy_core->GetID()), false, thread_id, thread_priority,
+                best_busy_core->GetTimer().GetTicks() - start_ticks);
+            Reschedule();
+            if (status != ResultStatus::Success) {
+                return status;
+            }
+            if (run_ahead.IsStopRequested()) {
+                // The other cores must not run on with what this one was told either
+                return status;
+            }
         } else {
-            ExecuteCore(*current_core_to_execute, thread, tight_loop);
+            // Advance lagging idle cores together up to the earliest next timer event among them,
+            // capped at global_ticks (and at any busy lagging core's ticks so idle cores never
+            // jump ahead of a busy core).
+            u64 target_ticks =
+                best_busy_core != nullptr ? best_busy_core->GetTimer().GetTicks() : global_ticks;
+            for (const auto& cpu_core : cpu_cores) {
+                const auto& timer = cpu_core->GetTimer();
+                const u64 core_ticks = timer.GetTicks();
+                if (core_ticks < target_ticks) {
+                    const u64 next_limit = core_ticks + static_cast<u64>(timer.GetMaxSliceLength());
+                    target_ticks = std::min(target_ticks, next_limit);
+                }
+            }
+            for (auto& cpu_core : cpu_cores) {
+                auto& timer = cpu_core->GetTimer();
+                const u64 core_ticks = timer.GetTicks();
+                if (core_ticks >= target_ticks ||
+                    kernel->GetThreadManager(cpu_core->GetID()).GetCurrentThread() != nullptr) {
+                    continue;
+                }
+                const s64 step = static_cast<s64>(target_ticks - core_ticks);
+                timer.SetNextSlice(step);
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+                tally.catch_ups++;
+                tally.catch_up_ticks += static_cast<u64>(step);
+                tally.catch_ups_by_core[cpu_core->GetID() & 3]++;
+#endif
+                LOG_TRACE(Core_ARM11, "Core {} idling (delayed) for {} ticks", cpu_core->GetID(),
+                          timer.GetDowncount());
+                timer.Idle();
+                Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), true, 0, 0,
+                                                timer.GetTicks() - core_ticks);
+            }
         }
-        Common::Hitches::NoteGuestSlice(
-            static_cast<u32>(current_core_to_execute->GetID()), thread == nullptr, thread_id,
-            thread_priority, current_core_to_execute->GetTimer().GetTicks() - start_ticks);
-        if (status != ResultStatus::Success) {
-            return status;
-        }
-        Reschedule();
     } else {
-        // Now all cores are at the same global time. So we will run them one after the other
-        // with a max slice that is the minimum of all max slices of all cores
-        // TODO: Make special check for idle since we can easily revert the time of idle cores
+        // Now all cores are at the same global time. Advance timers and determine the round's
+        // upper bound max_slice, skipping SetRunningCPU + Reschedule on idle cores with empty
+        // ready queues.
+        ASSERT(cpu_cores.size() <= 4);
+        std::array<Kernel::Thread*, 4> round_threads{};
+        bool anything_to_run = false;
         s64 max_slice = Timing::MAX_SLICE_LENGTH;
 #ifdef CITRA_ENABLE_TRACE_MARKERS
         const ARM_Interface* shortest = nullptr;
 #endif
-        for (const auto& cpu_core : cpu_cores) {
-            running_core = cpu_core.get();
-            kernel->SetRunningCPU(running_core);
-            cpu_core->GetTimer().Advance();
-            cpu_core->PrepareReschedule();
-            kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            auto& cpu_core = cpu_cores[i];
+            auto& timer = cpu_core->GetTimer();
+            if (timer.AdvanceFast()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                timer.FireDueEvents();
+            }
+            if (run_ahead.IsBoundaryPending()) {
+                return status;
+            }
+            auto& tm = kernel->GetThreadManager(cpu_core->GetID());
+            if (tm.GetCurrentThread() != nullptr || tm.HaveReadyThreads()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                cpu_core->PrepareReschedule();
+                tm.Reschedule();
+            }
+            round_threads[i] = tm.GetCurrentThread();
+            anything_to_run |= (round_threads[i] != nullptr);
+            const s64 core_max = timer.GetMaxSliceLength();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
-            if (cpu_core->GetTimer().GetMaxSliceLength() < max_slice) {
+            if (core_max < max_slice) {
                 shortest = cpu_core.get();
             }
 #endif
-            max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
+            max_slice = std::min(max_slice, core_max);
+        }
+        if (run_ahead.IsBoundaryPending()) {
+            return status;
         }
 #ifdef CITRA_ENABLE_TRACE_MARKERS
         tally.rounds++;
@@ -471,48 +606,39 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
         // With commands still on their way through the thread that decodes them and no core
         // with anything to run, the next thing to happen is the interrupt that says they are
         // done. Emulated time is not to run on to whatever comes after it.
-        if (gpu && gpu->HasPendingWork() && !gpu->CompletesEarly()) {
-            bool anything_to_run = false;
-            for (const auto& cpu_core : cpu_cores) {
-                anything_to_run |=
-                    kernel->GetThreadManager(cpu_core->GetID()).GetCurrentThread() != nullptr;
-            }
-            if (!anything_to_run) {
-                gpu->WaitIdle(VideoCore::GPU::WaitReason::NothingToRun);
-                return status;
-            }
+        if (!anything_to_run && gpu && gpu->HasPendingWork() && !gpu->CompletesEarly()) {
+            gpu->WaitIdle(VideoCore::GPU::WaitReason::NothingToRun);
+            return status;
         }
-        for (auto& cpu_core : cpu_cores) {
+
+        // Run busy cores first so an early SVC/yield on a busy core shrinks max_slice before idle
+        // cores advance, preventing idle cores from jumping ahead of busy cores and triggering
+        // needless catch-up iterations (and ensuring threads woken on idle cores wake promptly).
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            Kernel::Thread* thread = round_threads[i];
+            if (thread == nullptr) {
+                continue;
+            }
+            auto& cpu_core = cpu_cores[i];
             cpu_core->GetTimer().SetNextSlice(max_slice);
-            auto start_ticks = cpu_core->GetTimer().GetTicks();
+            const u64 start_ticks = cpu_core->GetTimer().GetTicks();
             LOG_TRACE(Core_ARM11, "Core {} running for {} ticks", cpu_core->GetID(),
                       cpu_core->GetTimer().GetDowncount());
             running_core = cpu_core.get();
             kernel->SetRunningCPU(running_core);
-            // If we don't have a currently active thread then don't execute instructions,
-            // instead advance to the next event and try to yield to the next thread
-            Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
             // The thread may be gone once it has run
-            const u32 thread_id = thread ? thread->GetThreadId() : 0;
-            const u32 thread_priority = thread ? thread->GetPriority() : 0;
-            if (thread == nullptr) {
-                LOG_TRACE(Core_ARM11, "Core {} idling", cpu_core->GetID());
-                cpu_core->GetTimer().Idle();
-                PrepareReschedule();
-            } else {
-                // In the rare case the break flag is set (due to exception thrown)
-                // there is probably no need to adjust the timer accordingly.
-                ExecuteCore(*cpu_core, thread, tight_loop);
-            }
+            const u32 thread_id = thread->GetThreadId();
+            const u32 thread_priority = thread->GetPriority();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
             const s64 given = max_slice;
 #endif
-            max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
+            // In the rare case the break flag is set (due to exception thrown)
+            // there is probably no need to adjust the timer accordingly.
+            ExecuteCore(*cpu_core, thread, tight_loop);
+            max_slice = static_cast<s64>(cpu_core->GetTimer().GetTicks() - start_ticks);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
             if (cpu_core.get() == shortest) {
-                if (thread == nullptr) {
-                    tally.short_idle++;
-                } else if (max_slice >= given) {
+                if (max_slice >= given) {
                     tally.short_ran_all++;
                 } else {
                     tally.short_ran_less++;
@@ -520,16 +646,46 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
                 }
             }
 #endif
-            Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), thread == nullptr,
-                                            thread_id, thread_priority, max_slice);
-            if (status != ResultStatus::Success) {
-                break;
-            }
+            Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), false, thread_id,
+                                            thread_priority, max_slice);
             Reschedule();
+            if (status != ResultStatus::Success) {
+                return status;
+            }
+            if (run_ahead.IsStopRequested()) {
+                // The other cores must not run on with what this one was told either
+                return status;
+            }
+        }
+
+        // Advance idle cores by the resulting max_slice. Idle() only advances downcount and cannot
+        // wake threads, so SetRunningCPU / PrepareReschedule / Reschedule are not needed here.
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            if (round_threads[i] != nullptr) {
+                continue;
+            }
+            auto& cpu_core = cpu_cores[i];
+            auto& timer = cpu_core->GetTimer();
+            timer.SetNextSlice(max_slice);
+            const u64 start_ticks = timer.GetTicks();
+            LOG_TRACE(Core_ARM11, "Core {} idling", cpu_core->GetID());
+            timer.Idle();
+            const s64 idled = static_cast<s64>(timer.GetTicks() - start_ticks);
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+            if (cpu_core.get() == shortest) {
+                tally.short_idle++;
+            }
+#endif
+            Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), true, 0, 0, idled);
         }
     }
 
     return status;
+} catch (const RunAheadController::RestoreError& e) {
+    is_powered_on = false;
+    status_details = e.what();
+    LOG_ERROR(Core, "[RUNAHEAD] {}", status_details);
+    return ResultStatus::ErrorCoreExceptionRaised;
 } catch (const GpuFault::Cancelled&) {
     return ResultStatus::ErrorCoreExceptionRaised;
 } catch (const std::system_error& err) {
@@ -538,6 +694,22 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
     }
     GpuFault::Driver("core loop", err.code().value(), err.what());
     return ResultStatus::ErrorCoreExceptionRaised;
+}
+
+void System::PassTimeWithoutGame() {
+    s64 slice = Timing::MAX_SLICE_LENGTH;
+    for (auto& cpu_core : cpu_cores) {
+        running_core = cpu_core.get();
+        kernel->SetRunningCPU(running_core);
+        auto& timer = cpu_core->GetTimer();
+        timer.Advance();
+        slice = std::min<s64>(slice, timer.GetMaxSliceLength());
+    }
+    for (auto& cpu_core : cpu_cores) {
+        auto& timer = cpu_core->GetTimer();
+        timer.SetNextSlice(slice);
+        timer.Idle();
+    }
 }
 
 void System::ProcessPendingWork() {
@@ -569,9 +741,16 @@ void System::NotifyPendingWork() {
     pending_work_event.Set();
 }
 
-bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state, u64 generation) {
+bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state, u64 generation,
+                        bool paused_save) {
     std::scoped_lock lock{signal_mutex};
-    return SendSignalLocked(signal, param, expected_state, generation);
+    if (!SendSignalLocked(signal, param, expected_state, generation)) {
+        return false;
+    }
+    if (signal == Signal::Save) {
+        save_requested_paused = paused_save;
+    }
+    return true;
 }
 
 bool System::SendSignalLocked(Signal signal, u32 param, u64 expected_state, u64 generation) {
@@ -600,6 +779,7 @@ bool System::SendSignalLocked(Signal signal, u32 param, u64 expected_state, u64 
     }
     current_signal = signal;
     signal_param = param;
+    has_pending_signal.store(true, std::memory_order_release);
     return true;
 }
 
@@ -830,11 +1010,24 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
     m_secondary_window = secondary_window;
     m_filepath = filepath;
 
+    Service::CFG::LogGuestConfig(*this);
+
+    // Publish values only. Android may still be listing slots when the guest shuts down.
+    const auto snap = Loader::BootCode::CurrentSnapshot(title_id);
     // Reset counters and set time origin to current frame
     StartPerfInterval();
     {
         std::scoped_lock lock{signal_mutex};
         ++state_generation;
+        state_context = {.game_booted = true,
+                         .is_new_3ds = Settings::values.is_new_3ds.GetValue(),
+                         .memory_mode = GetCurrentMemoryMode(),
+                         .has_external_code_patch = snap.has_external_code_patch,
+                         .has_external_exheader = snap.has_external_exheader,
+                         .extra_bss_size = snap.extra_bss_size,
+                         .base_code_hash = snap.base_code_hash,
+                         .patched_code_hash = snap.patched_code_hash,
+                         .mod_name = snap.mod_name};
         changing_title = false;
     }
     return status;
@@ -854,7 +1047,11 @@ void System::PrepareReschedule() {
 void System::StartPerfInterval() {
     std::scoped_lock lock{perf_mutex};
     if (perf_stats && timing) {
-        perf_stats->GetAndResetStats(timing->GetGlobalTimeUs());
+        // A loaded state can jump hours in either direction. The limiter and
+        // clock governor must not interpret that jump as a single frame.
+        const auto now = timing->GetGlobalTimeUs();
+        frame_limiter.ResetTiming(now);
+        perf_stats->GetAndResetStats(now);
         perf_active = true;
         perf_stats->BeginSystemFrame();
     }
@@ -862,12 +1059,22 @@ void System::StartPerfInterval() {
 
 PerfStats::Results System::GetAndResetPerfStats() {
     std::scoped_lock lock{perf_mutex};
-    return perf_active ? perf_stats->GetAndResetStats() : PerfStats::Results{};
+    if (!perf_active) {
+        return {};
+    }
+    auto results = perf_stats->GetAndResetStats();
+    results.run_ahead_depth = run_ahead.ActiveDepth();
+    return results;
 }
 
 PerfStats::Results System::GetLastPerfStats() {
     std::scoped_lock lock{perf_mutex};
-    return perf_active ? perf_stats->GetLastStats() : PerfStats::Results{};
+    if (!perf_active) {
+        return {};
+    }
+    auto results = perf_stats->GetLastStats();
+    results.run_ahead_depth = run_ahead.ActiveDepth();
+    return results;
 }
 
 double System::GetStableFrameTimeScale() {
@@ -888,7 +1095,18 @@ double System::GetStableFrameTimeScale() {
         std::chrono::duration<double>(now - audio_time_scale_updated).count(), LONGEST_STEP);
     audio_time_scale_updated = now;
 
-    const double wanted = std::clamp(1.0 / frame_limiter.GetEmulationSpeed(), 0.1, HIGHEST);
+    const double emu_speed = frame_limiter.GetEmulationSpeed();
+    if (dsp_core && dsp_core->IsRunAheadAudioActive() && Settings::GetFrameLimit() == 100.0 &&
+        emu_speed >= 0.95 && emu_speed <= 1.05) {
+        // Keep the emulated DSP clock locked 1:1 to the ARM11/GPU VBlank crystal during
+        // display-rate-locked Run-Ahead (e.g. 120.2 Hz -> 100.45% speed). Slowing DSP ticks down
+        // to 100.0% while MixFrameAhead is disabled causes gameplay VBlanks to drift progressively
+        // ahead of music (~270 ms/min in rhythm games).
+        audio_time_scale.store(1.0, std::memory_order_relaxed);
+        return 1.0;
+    }
+
+    const double wanted = std::clamp(1.0 / emu_speed, 0.1, HIGHEST);
     double scale = audio_time_scale.load(std::memory_order_relaxed);
     scale = wanted > scale ? std::min(wanted, scale + RISE_PER_SECOND * elapsed) : wanted;
     audio_time_scale.store(scale, std::memory_order_relaxed);
@@ -931,6 +1149,15 @@ void System::LoadAMTitles() {
     if (!bundle_registered) {
         app_loader->LoadBundle();
     }
+    // Register before AM builds its title list and the loader opens the update.
+    // LoadAMTitles also rebuilds this session's mounts after a state restore.
+    const auto& paths = app_loader->GetExternalContent();
+    u64 program_id{};
+    if (!paths.empty() && app_loader->ReadProgramId(program_id) == Loader::ResultStatus::Success) {
+        for (const auto& path : paths) {
+            am->GetBundleCIAHandler()->RegisterExternal(path, program_id);
+        }
+    }
     am->ScanForAllTitles();
 }
 
@@ -939,6 +1166,13 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                                   Kernel::MemoryMode memory_mode, u32 num_cores,
                                   const LoadProgress& progress) {
     const bool reusing_hw = memory && timing && gpu && dsp_core && custom_tex_manager;
+    const bool loading_state = save_state_status == SaveStateStatus::LOADING;
+    const auto phase = [&](const char* name) {
+        if (loading_state) {
+            restore_phase = name;
+        }
+    };
+    phase("init_memory");
     LOG_DEBUG(HW_Memory, "initialized OK");
 
     if (reusing_hw) {
@@ -950,10 +1184,12 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                                           movie.GetOverrideBaseTicks());
     }
 
+    phase("init_kernel");
     kernel = std::make_unique<Kernel::KernelSystem>(
         *memory, *timing, [this] { PrepareReschedule(); }, memory_mode, num_cores,
         movie.GetOverrideInitTime());
 
+    phase("init_cpu");
     if (progress) {
         progress(LoadStage::Cpu);
     }
@@ -1035,6 +1271,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
     kernel->SetCPUs(cpu_cores);
     kernel->SetRunningCPU(cpu_cores[0].get());
 
+    phase("init_audio");
     const auto audio_emulation = Settings::values.audio_emulation.GetValue();
     if (reusing_hw) {
         static_cast<AudioCore::DspHle*>(dsp_core.get())->RebindTiming();
@@ -1049,10 +1286,10 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                       Settings::values.output_device.GetValue());
     dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());
 
+    phase("init_services");
     if (progress) {
         progress(LoadStage::Services);
     }
-    const bool loading_state = save_state_status == SaveStateStatus::LOADING;
     service_manager = std::make_unique<Service::SM::ServiceManager>(*this);
     archive_manager = std::make_unique<Service::FS::ArchiveManager>(*this, !loading_state);
 
@@ -1072,6 +1309,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         registered_image_interface = std::make_shared<Frontend::ImageInterface>();
     }
 
+    phase("init_gpu");
     auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
     if (reusing_hw) {
         gpu->RebindTiming();
@@ -1093,6 +1331,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         });
     }
 
+    phase("init_finish");
     auto plg_ldr = Service::PLGLDR::GetService(*this);
     if (plg_ldr) {
         plg_ldr->SetEnabled(Settings::values.plugin_loader_enabled.GetValue());
@@ -1206,7 +1445,58 @@ void System::RegisterImageInterface(std::shared_ptr<Frontend::ImageInterface> im
     registered_image_interface = std::move(image_interface);
 }
 
+void System::SetStatus(ResultStatus new_status, const char* details) {
+    status = new_status;
+    if (details) {
+        status_details = details;
+    } else if (new_status == ResultStatus::ErrorUnknown ||
+               new_status == ResultStatus::ErrorCoreExceptionRaised) {
+        status_details.clear();
+    }
+    if (new_status == ResultStatus::ErrorUnknown ||
+        new_status == ResultStatus::ErrorCoreExceptionRaised) {
+        const std::string attribution = CheckSaveStateCrashAttribution();
+        if (!attribution.empty()) {
+            LOG_WARNING(Core, "{}", attribution);
+            if (!status_details.empty()) {
+                status_details += "\n\n";
+            }
+            status_details += attribution;
+        }
+    }
+}
+
+SaveStateCompatibilityPolicy::RuntimeContext System::StateRuntimeContext(u64 program_id) {
+    std::scoped_lock lock{signal_mutex};
+    if (!changing_title && state_context.game_booted && running_title_id.load() == program_id) {
+        return state_context;
+    }
+    return {.is_new_3ds = Settings::values.is_new_3ds.GetValue()};
+}
+
+u8 System::GetCurrentMemoryMode() const {
+    if (m_mem_mode.has_value()) {
+        return *m_mem_mode;
+    }
+    if (kernel) {
+        return static_cast<u8>(kernel->GetMemoryMode());
+    }
+    return 0;
+}
+
+std::string System::CheckSaveStateCrashAttribution() const {
+    const u64 now_ms = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count());
+    return savestate_compat_policy.CheckCrashAttribution(now_ms);
+}
+
 void System::Shutdown(bool is_deserializing) {
+    run_ahead.Reset();
+    if (!is_deserializing) {
+        state_load_incomplete = false;
+        savestate_compat_policy.Reset();
+    }
 
 #ifdef ENABLE_SCRIPTING
     // Stop the RPC server before anything its requests may touch is torn down
@@ -1254,7 +1544,9 @@ void System::Shutdown(bool is_deserializing) {
         {
             std::scoped_lock lock{signal_mutex};
             current_signal = after_save = Signal::None;
+            has_pending_signal.store(false, std::memory_order_relaxed);
             changing_title = true;
+            state_context = {};
             m_chainloadpath.clear();
             m_mem_mode.reset();
             save_state_request_status = SaveStateStatus::NONE;
@@ -1345,10 +1637,17 @@ void System::Reset() {
         mode = m_mem_mode;
         m_mem_mode.reset();
     }
+    auto external_content = app_loader->GetExternalContent();
     Shutdown();
 
     if (!path.empty()) {
         m_filepath = std::move(path);
+    }
+    if (!external_content.empty()) {
+        early_app_loader = Loader::GetLoader(m_filepath);
+        if (early_app_loader) {
+            early_app_loader->SetExternalContent(std::move(external_content));
+        }
     }
 
     // Reload the system with the same setting
@@ -1450,6 +1749,12 @@ void System::DebugUnscheduleAllThreadsFromFrontend(bool unschedule) {
 template <class Archive>
 void System::serialize(Archive& ar, const unsigned int file_version) {
 
+    // Reject an unsupported audio backend before serializing or replacing the guest.
+    if (Archive::is_loading::value
+            ? Settings::values.audio_emulation.GetValue() != Settings::AudioEmulation::HLE
+            : dynamic_cast<AudioCore::DspHle*>(dsp_core.get()) == nullptr) {
+        throw std::runtime_error("LLE audio not supported for save states");
+    }
     u32 num_cores{};
     Kernel::MemoryMode mem_mode{};
     if constexpr (Archive::is_loading::value) {
@@ -1499,15 +1804,32 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         // When loading, we want to make sure any lingering state gets cleared out before we begin.
         // Shutdown, but persist host hardware objects (Vulkan, Cubeb, SharedBacking) when safe...
         LOG_INFO(Core, "[SaveFix1] Reinitializing guest with {} cores", num_cores);
+        restore_phase = "shutdown";
+        state_load_incomplete = true;
         Shutdown(true);
         t_shutdown = SteadyClock::now();
         reused_hw = memory != nullptr && gpu != nullptr;
 
-        if (Init(*m_emu_window, m_secondary_window, mem_mode, num_cores) != ResultStatus::Success ||
-            !gpu || !kernel || !memory || cpu_cores.size() != num_cores) {
-            throw std::runtime_error("Failed to initialize savestate hardware");
+        restore_phase = "init";
+        const auto require_init = [&](bool ready, const char* stage) {
+            if (!ready) {
+                restore_phase = stage;
+                throw std::runtime_error("Failed to initialize savestate hardware");
+            }
+        };
+        require_init(Init(*m_emu_window, m_secondary_window, mem_mode, num_cores) ==
+                         ResultStatus::Success,
+                     "init");
+        require_init(gpu != nullptr, "init_gpu");
+        require_init(kernel != nullptr, "init_kernel");
+        {
+            std::scoped_lock lock{signal_mutex};
+            state_context.memory_mode = static_cast<u8>(mem_mode);
         }
+        require_init(memory != nullptr, "init_memory");
+        require_init(cpu_cores.size() == num_cores, "init_cpu");
         t_init = SteadyClock::now();
+        restore_phase = "clear";
     }
 
     // Flush on save, don't flush on load (reused GPU was already cleared cleanly in Shutdown(true))
@@ -1520,13 +1842,24 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         GpuFault::Check();
         gpu->FinishHeldTransfer();
     }
+    // Only update a literal on load. Emit a single phase record on failure.
+    const auto phase = [&](const char* name) {
+        if constexpr (Archive::is_loading::value) {
+            restore_phase = name;
+        }
+    };
+    phase("timing");
     ar&* timing.get();
+    phase("cores");
     for (u32 i = 0; i < num_cores; i++) {
         ar&* cpu_cores[i].get();
     }
     const auto t_cores = SteadyClock::now();
+    phase("services");
     ar&* service_manager.get();
+    phase("archives");
     ar&* archive_manager.get();
+    phase("dsp");
 
     // NOTE: DSP doesn't like being destroyed and recreated. So instead we do an inline
     // serialization; this means that the DSP Settings need to match for loading to work.
@@ -1541,10 +1874,14 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     if constexpr (Archive::is_loading::value) {
         LOG_INFO(Core, "[SaveFix1] Restoring memory, kernel and GPU (reuse_hw={})", reused_hw);
     }
+    phase("memory");
     ar&* memory.get();
     const auto t_memory = SteadyClock::now();
+    phase("kernel");
     ar&* kernel.get();
+    phase("gpu");
     ar&* gpu.get();
+    phase("movie");
     ar & movie;
     const auto t_kernel_gpu = SteadyClock::now();
 
@@ -1553,7 +1890,8 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         // The game's code as this boot made it (with the mod chosen now), not as the boot that
         // saved the state did
         LOG_INFO(Core, "[SaveFix1] Rebinding guest services and shader cache");
-        Loader::BootCode::Restore(*this);
+        restore_phase = "rebind";
+        last_boot_code_restore_report = Loader::BootCode::Restore(*this);
 
         u32 cheats_pid;
         ar & cheats_pid;
@@ -1566,6 +1904,10 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
 
         // The title lists and bundles of AM are not saved, they come from the host files.
         LoadAMTitles();
+
+        // Reconcile deferred live host resources (camera capture, microphone sampling) after a
+        // full savestate load.
+        service_manager->ReconcileHostResourcesAfterStateLoad();
 
         // Re-register gpu callback, because gsp service changed after service_manager got
         // serialized
@@ -1585,6 +1927,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         // Apply per program settings and switch the shader cache to the title running when the
         // savestate was created.
         // TODO(PabloMK7): Find better way to obtain the program ID.
+        restore_phase = "cache";
         const u32 thread_id = gsp->GetActiveClientThreadId();
         if (thread_id != std::numeric_limits<u32>::max()) {
             const auto thread = kernel->GetThreadByID(thread_id);
@@ -1600,6 +1943,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         const auto ms = [](SteadyClock::time_point a, SteadyClock::time_point b) {
             return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
         };
+        restore_phase = "post";
         // The audio callback must not run ahead while memory and services are being replaced.
         if (reused_hw) {
             dsp_hle->FinishStateLoad();
@@ -1617,7 +1961,10 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         ar & cheats_pid;
     }
 
-    save_state_status = SaveStateStatus::NONE;
+    if (Archive::is_loading::value) {
+        state_load_incomplete = false;
+        save_state_status = SaveStateStatus::NONE;
+    }
 }
 
 SERIALIZE_IMPL(System)

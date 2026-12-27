@@ -10,26 +10,19 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import androidx.fragment.app.DialogFragment
-import androidx.fragment.app.FragmentActivity
-import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.ViewModelProvider
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.citra.citra_emu.R
 import org.citra.citra_emu.databinding.DialogCitraDirectoryBinding
 import org.citra.citra_emu.ui.main.MainActivity
 import org.citra.citra_emu.utils.BuildUtil
+import org.citra.citra_emu.utils.CitraDirectoryHelper
 import org.citra.citra_emu.utils.PermissionsHandler
 import org.citra.citra_emu.utils.ciaText
 import org.citra.citra_emu.viewmodel.HomeViewModel
 
 class CitraDirectoryDialogFragment : DialogFragment() {
     private lateinit var binding: DialogCitraDirectoryBinding
-
-    private val homeViewModel: HomeViewModel by activityViewModels()
-
-    fun interface Listener {
-        fun onPressPositiveButton(moveData: Boolean, path: Uri)
-    }
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         binding = DialogCitraDirectoryBinding.inflate(layoutInflater)
@@ -38,7 +31,8 @@ class CitraDirectoryDialogFragment : DialogFragment() {
 
         binding.checkBox.isChecked = savedInstanceState?.getBoolean(MOVE_DATE_ENABLE) ?: false
         val oldPath = PermissionsHandler.citraDirectory
-        if (!PermissionsHandler.hasWriteAccess(requireActivity()) ||
+        if (requireArguments().getBoolean(LOST_PERMISSION) ||
+            !PermissionsHandler.hasWriteAccess(requireActivity()) ||
             oldPath.toString() == path.toString()
         ) {
             binding.checkBox.visibility = View.GONE
@@ -49,27 +43,26 @@ class CitraDirectoryDialogFragment : DialogFragment() {
         isCancelable = false
         return MaterialAlertDialogBuilder(requireContext())
             .apply {
-                if (BuildUtil.isGpStandalone) {
+                if (!BuildUtil.isGooglePlayBuild) {
+                    val folder = if (BuildUtil.isGpStandalone) "Azahar-GP-Solo" else "Azahar-GP"
+                    val example = if (BuildUtil.isGpRc) "$folder-RC" else folder
                     setMessage(requireContext().ciaText(
-                        "请为独立版选择单独的用户目录（例如 Azahar-GP-Solo）。与其他版本共用会同时修改存档和设置。",
-                        "Choose a separate user folder such as Azahar-GP-Solo. Sharing a folder also shares saves and settings."
+                        "可使用独立目录（如 $example）。Solo 和独立 RC 首次继承已有设置，之后分开保存。共用目录会共享游戏存档、即时档和系统资料，请勿同时写入。",
+                        "You can use a separate folder such as $example. Solo and standalone RC builds copy settings once. Saves, save states and system data remain shared. Avoid simultaneous writes."
                     ))
                 }
             }
             .setView(binding.root)
             .setTitle(R.string.select_citra_user_folder)
             .setPositiveButton(android.R.string.ok) { _: DialogInterface?, _: Int ->
-                homeViewModel.directoryListener?.onPressPositiveButton(
-                    if (binding.checkBox.visibility != View.GONE) {
-                        binding.checkBox.isChecked
-                    } else {
-                        false
-                    },
-                    path
-                )
+                val move = binding.checkBox.visibility != View.GONE && binding.checkBox.isChecked
+                CitraDirectoryHelper(requireActivity(), requireArguments().getBoolean(LOST_PERMISSION))
+                    .confirmDirectory(path, move)
             }
             .setNegativeButton(android.R.string.cancel) { _: DialogInterface?, _: Int ->
-                if (!PermissionsHandler.hasWriteAccess(requireContext())) {
+                if (requireArguments().getBoolean(LOST_PERMISSION)) {
+                    ViewModelProvider(requireActivity())[HomeViewModel::class.java].setPickingUserDir(false)
+                } else if (!PermissionsHandler.hasWriteAccess(requireContext())) {
                     PermissionsHandler.compatibleSelectDirectory(
                         (requireActivity() as MainActivity).openCitraDirectory
                     )
@@ -88,17 +81,13 @@ class CitraDirectoryDialogFragment : DialogFragment() {
         private const val MOVE_DATE_ENABLE = "IS_MODE_DATA_ENABLE"
         private const val PATH = "path"
 
-        fun newInstance(
-            activity: FragmentActivity,
-            path: String,
-            listener: Listener
-        ): CitraDirectoryDialogFragment {
-            val dialog = CitraDirectoryDialogFragment()
-            ViewModelProvider(activity)[HomeViewModel::class.java].directoryListener = listener
-            val args = Bundle()
-            args.putString(PATH, path)
-            dialog.arguments = args
-            return dialog
+        private const val LOST_PERMISSION = "lostPermission"
+
+        fun newInstance(path: Uri, lostPermission: Boolean) = CitraDirectoryDialogFragment().apply {
+            arguments = Bundle().apply {
+                putString(PATH, path.toString())
+                putBoolean(LOST_PERMISSION, lostPermission)
+            }
         }
     }
 }

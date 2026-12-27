@@ -18,7 +18,11 @@ class InputBindingSettingViewHolder(val binding: ListItemSettingBinding, adapter
     override fun bind(item: SettingsItem) {
         setting = item as InputBindingSetting
         binding.textSettingName.setText(item.nameId)
-        val uiString = setting.value.ifEmpty {
+        val uiString = if (setting.inputSetting.isQuickState &&
+            setting.settings.get(setting.inputSetting)?.virtual == true
+        ) {
+            binding.root.context.getString(org.citra.citra_emu.R.string.gp_quick_touch) + " · " + setting.value
+        } else setting.value.ifEmpty {
             if (setting.inputSetting.isQuickState) {
                 binding.root.context.getString(org.citra.citra_emu.R.string.gp_quick_empty)
             } else ""

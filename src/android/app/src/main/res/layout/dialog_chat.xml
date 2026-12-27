@@ -45,6 +45,7 @@
 
         <ImageButton
             android:id="@+id/send_button"
+            android:foreground="?attr/gpMenuHighlight"
             android:layout_width="48dp"
             android:layout_height="48dp"
             android:layout_gravity="bottom"

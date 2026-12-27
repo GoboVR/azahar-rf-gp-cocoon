@@ -89,6 +89,9 @@ internal class QuickStateDialog(
         }
         prompt.setTitle(item.nameId)
         prompt.setMessage(context.getString(R.string.gp_quick_capture, QuickStateKeys.MAX_KEYS))
+        prompt.setButton(AlertDialog.BUTTON_POSITIVE, context.getString(R.string.gp_quick_touch)) { _, _ ->
+            selectTouch()
+        }
         prompt.setButton(AlertDialog.BUTTON_NEGATIVE, context.getString(android.R.string.cancel)) { _, _ -> }
         if (item.settings.get(target)?.empty == false) {
             prompt.setButton(AlertDialog.BUTTON_NEUTRAL, context.getString(R.string.clear)) { _, _ ->
@@ -96,6 +99,24 @@ internal class QuickStateDialog(
             }
         }
         prompt.show()
+    }
+
+    private fun selectTouch() {
+        val buttons = PadRules.buttons.keys.toList()
+        val previous = item.settings.get(target)?.takeIf { it.virtual }?.shortcut.orEmpty()
+        val checked = BooleanArray(buttons.size) { buttons[it] in previous }
+        fun selected() = buttons.filterIndexed { index, _ -> checked[index] }
+        val picker = MaterialAlertDialogBuilder(context)
+            .setTitle(context.getString(R.string.gp_quick_touch_pick, QuickStateKeys.MAX_KEYS))
+            .setMultiChoiceItems(PadRules.buttons.values.toTypedArray(), checked) { dialog, i, on ->
+                checked[i] = on
+                (dialog as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).isEnabled =
+                    QuickStateKeys.validTouch(selected())
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ -> review(selected(), virtual = true) }
+            .show()
+        picker.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = QuickStateKeys.validTouch(selected())
     }
 
     private fun label(setting: InputMappingSetting): String = with(GamepadHelper) {
@@ -112,15 +133,16 @@ internal class QuickStateDialog(
         }
     }
 
-    private fun review(keys: List<Int>) {
-        val proposed = Input(shortcut = keys)
+    private fun review(keys: List<Int>, virtual: Boolean = false) {
+        val proposed = Input(shortcut = keys, virtual = virtual)
         val name = target.displayValue(proposed)
+        fun retry() = if (virtual) selectTouch() else show()
         val used = mutableListOf<String>()
-        val rules = runCatching { PadRules.decode(item.settings.get(StringSetting.GP_PAD)) }
-            .getOrDefault(emptyList())
         for (setting in InputMappingSetting.entries) {
-            if (setting == target) continue
-            val other = item.settings.get(setting)?.physicalKeys().orEmpty()
+            if (setting == target || (virtual && !setting.isQuickState)) continue
+            val binding = item.settings.get(setting) ?: continue
+            if (binding.virtual != virtual) continue
+            val other = if (virtual) binding.shortcut else binding.physicalKeys()
             val common = keys.filter { it in other }
             if (common.isEmpty()) continue
             if (setting.isQuickState && QuickStateKeys.ambiguous(keys, other)) {
@@ -128,11 +150,15 @@ internal class QuickStateDialog(
                     .setTitle(R.string.gp_quick_conflict)
                     .setMessage(context.getString(R.string.gp_quick_overlap, name, label(setting)))
                     .setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(R.string.gp_quick_again) { _, _ -> show() }.show()
+                    .setPositiveButton(R.string.gp_quick_again) { _, _ -> retry() }.show()
                 return
             }
+            if (virtual) continue
             used += target.displayValue(Input(shortcut = common)) + " → " + label(setting)
         }
+        val rules = if (virtual) emptyList() else runCatching {
+            PadRules.decode(item.settings.get(StringSetting.GP_PAD))
+        }.getOrDefault(emptyList())
         for (rule in rules) {
             if (rule.source in keys) {
                 used += target.displayValue(Input(shortcut = listOf(rule.source))) + " → " +
@@ -142,6 +168,7 @@ internal class QuickStateDialog(
         }
         val message = buildString {
             append(context.getString(item.nameId)).append("  ·  ").append(name)
+            if (virtual) append("\n\n").append(context.getString(R.string.gp_quick_touch_hint))
             if (used.isNotEmpty()) {
                 append("\n\n").append(used.joinToString("\n")).append("\n\n")
                 append(context.getString(R.string.gp_quick_warning))
@@ -151,7 +178,7 @@ internal class QuickStateDialog(
             .setTitle(if (used.isEmpty()) R.string.gp_quick_confirm else R.string.gp_quick_conflict)
             .setMessage(message)
             .setNegativeButton(android.R.string.cancel, null)
-            .setNeutralButton(R.string.gp_quick_again) { _, _ -> show() }
+            .setNeutralButton(R.string.gp_quick_again) { _, _ -> retry() }
             .setPositiveButton(if (used.isEmpty()) android.R.string.ok else R.string.gp_quick_accept) { _, _ ->
                 save(proposed)
             }.show()

@@ -79,6 +79,13 @@ fun main() {
         core.submission.writeText("pending\n" + core.json.replace("00123456", "00123458"))
         check(CrashReport.prepare(core.file, "test", 34, 4096, "main") == null)
         val read = unmapped.replace("Write32 0xDEADBEEF", "Read8").replace("Unmapped Write","Unmapped Read")
+        val bound = unmapped.replace("145: ", "145: [GP-Access] Write16 @ 0x00000008 PC 0x00000200")
+        val precise = fault(1102, bound + read)
+        check("Write16 @ 0x00000008 PC 0x00000200" in precise.json)
+        check("0x00000004" !in precise.json && "DEADBEEF" !in precise.json)
+        check("guestFault" !in fault(1102, bound.replace("Write16", "Read16")).json)
+        check("guestFault" !in fault(1102, bound.replace("Write16", "Write16 PRIVATE")).json)
+        check("guestFault" !in fault(1102, bound, false).json)
         check("Read8 @ 0x00000004" in fault(1102, read).json)
         check("guestFault" !in fault(1102, unmapped, false).json)
         for (bad in listOf(unmapped.replace("Unmapped Write", "Unmapped Read"),
@@ -87,22 +94,72 @@ fun main() {
             check("guestFault" !in fault(1102, bad).json)
         val gpu = "[   1.123456] Render.Vulkan <Critical> common/gpu_fault.h:Report:42: " +
             "[Compat1] fault=1003 stage=present pipeline result=-13 /sdcard/secret driver details\n"
+        val fallback = "[  0.110] Render.Vulkan <Warning> " +
+            "video_core/renderer_vulkan/renderer_vulkan.cpp:LoadFBToScreenInfo:841: " +
+            "Display fallback screen=2 cause=stride\n"
+        val displayed = fault(1003, fallback + fallback.replace("stride", "surface") + gpu)
+        check("2 stride" in displayed.json && "2 surface" !in displayed.json)
+        CrashReport.record(displayed, false)
+        check(prepare(displayed.file) == displayed)
+        displayed.submission.writeText("pending\n" + displayed.json.replace("2 stride", "1 format"))
+        check(CrashReport.prepare(displayed.file, "test", 34, 4096, "main") == null)
+        for (bad in listOf("private", "stride /sdcard/file", "address extra"))
+            check("displayFallback" !in fault(1003, fallback.replace("stride", bad)).json)
+        check("displayFallback" !in fault(1003, fallback, false).json)
+        check("displayFallback" !in fault(1102, fallback).json)
+        check("displayFallback" !in fault(1003, fallback.replace("screen=2", "screen=3")).json)
         val driver = fault(1003, gpu)
         check("present_pipeline vk=-13" in driver.json)
         check("secret" !in driver.json && "details" !in driver.json)
         CrashReport.record(driver, false)
         check(prepare(driver.file) == driver)
+        driver.submission.writeText("pending\n" + driver.json.replace("main", "/sdcard/private"))
+        check(CrashReport.prepare(driver.file, "test", 34, 4096, "main") == null)
         check("gpuFault" !in fault(1001, gpu).json && "gpuFault" !in fault(1003, gpu, false).json)
         check("gpuFault" !in fault(1003, gpu.replace("present pipeline", "private text")).json)
         check("gpuFault" !in fault(1003, gpu.replace("-13", "-99999999999999")).json)
         check("gpuFault" !in fault(1003, gpu.replace("-13", "-4")).json)
         check("guestFault" !in fault(1102, unmapped.replace("Write32 0xDEADBEEF", "Write32")).json)
-        driver.submission.writeText("pending\n" + driver.json.replace("main", "/sdcard/private"))
-        check(CrashReport.prepare(driver.file, "test", 34, 4096, "main") == null)
         val nullHandle = gpu.substringBefore("result=") + "result=0 Driver returned a null pipeline\n"
         check("present_pipeline null_handle" in fault(1003, nullHandle).json)
         check("present_pipeline vk=-4" in fault(1001, gpu.replace("1003", "1001").replace("-13", "-4")).json)
         println("PASS default details, frozen payload, verified guest and GPU events, redaction, malformed and cross-session input")
+        val guest = "[  0.21] Service.CFG <Info> core/hle/service/cfg/cfg.cpp:LogGuestConfig:123: " +
+            "[GP-Guest] auto=true region=0 language=0 new3ds=true\n"
+        val restore = "[  2.1] Core <Error> core/core.cpp:RunLoop:337: " +
+            "[GP-Restore] phase=services cause=archive revision=different\n"
+        val failed = fault(1101, guest + restore)
+        check("New3DS auto JPN ja" in failed.json && "services archive different" in failed.json)
+        check("restoreFault" !in fault(1102, restore).json)
+        check("restoreFault" !in fault(1101, restore.replace("services", "PRIVATE")).json)
+        for (phase in listOf("init", "init_memory", "init_cpu", "init_kernel", "init_audio",
+                "init_gpu", "init_services", "init_finish"))
+            check("$phase archive different" in fault(1101, restore.replace("services", phase)).json)
+        check("guestSystem" !in fault(1101, guest.replace("region=0", "region=7")).json)
+        val changed = guest.replace("true", "false").replace("region=0", "region=4")
+            .replace("language=0", "language=6")
+        val latest = fault(1101, guest + changed + restore)
+        check("3DS manual CHN zh_CN" in latest.json && "JPN" !in latest.json)
+        check("guestSystem" !in fault(1101, guest + restore, false).json)
+        CrashReport.record(latest, false)
+        check(prepare(latest.file) == latest)
+        latest.submission.writeText("pending\n" + latest.json.replace("CHN", "USA"))
+        check(CrashReport.prepare(latest.file, "test", 34, 4096, "main") == null)
+        val broken = fault(1102, unmapped.replace("Unmapped Write", "Break"))
+        check("lastGuestAccess" in broken.json && "guestFault" !in broken.json && "Break" in broken.json)
+        check("DEADBEEF" !in broken.json)
+        val zero = gpu.substringBefore("fault=") + "fault=1002 stage=stream map result=0 Oversized reservation\n"
+        check("stream_map oversized" in fault(1002, zero).json)
+        check("gpuFault" !in fault(1002, zero.replace("Oversized reservation", "PRIVATE")).json)
+        check("gpuFault" !in fault(1002, zero.replace("stream map", "fence wait")).json)
+        check("stand_in_shader vk=-13" in fault(1003, gpu.replace("present pipeline", "stand-in shader")).json)
+        check("timeline_wait vk=-4" in fault(1001,
+            gpu.replace("1003", "1001").replace("-13", "-4").replace("present pipeline", "timeline wait")).json)
+        check("surface_format no_format" in fault(1003, gpu.substringBefore("stage=") +
+            "stage=surface format result=0 No usable swapchain format\n").json)
+        val host = fault(1006, gpu.replace("1003", "1006").replace("-13", "-4"))
+        check("present_pipeline host" in host.json && "vk=-4" !in host.json && "secret" !in host.json)
+        println("PASS restore classification, CFG, guest break, GPU zero and non-Vulkan errors")
         val start = "[  0.010000] Config <Info> common/settings.cpp:operator():83: "
         val config = start + "Renderer_AsyncShaders: true\n" + start + "Core_CPUClockPercentage: 105\n" +
             start + "Renderer_PostProcessingShader: SECRET\n" + start + "Renderer_GraphicsAPI: Vulkan\n" +
@@ -174,6 +231,23 @@ fun main() {
             check("Vulkan.Critical.99" in crowded.json && "Error.24" in crowded.json)
             check("FS.Error.1," !in crowded.json)
         }
+        val nativeTag = archive.begin(66, "test", 23, device.copy(updatedInstall = true))
+        val nativeData = "[GP-Session] $nativeTag\n" + head + guest + "info\n".repeat(130000) +
+            unmapped.substringBefore("[   8.000456]") + fallback + gpu
+        CrashArchive(dir).recover({ _, start -> CrashArchive.Exit("native crash", start, 11) }) {
+            nativeData.byteInputStream()
+        }
+        val native = prepare(archive.reports().single { nativeTag in it.readText().substringBefore("\n\n") })
+        check("2 stride" in native.json && "present_pipeline vk=-13" in native.json)
+        check("secret" !in native.json && "sdcard" !in native.json)
+        for (value in listOf("lastGuestAccess", "New3DS auto JPN ja", "Write32 @ 0x00000004",
+                "\"nativeStatus\":11", "\"updatedInstall\":true")) check(value in native.json) { value }
+        for (value in listOf("DEADBEEF", "guestFault", "guestException", nativeTag)) check(value !in native.json)
+        val unknownTag = archive.begin(66, "test", 23, device)
+        CrashArchive(dir).recover({ _, _ -> null }) { ("[GP-Session] $unknownTag\n" + head + gpu).byteInputStream() }
+        val unknown = prepare(archive.reports().single { unknownTag in it.readText().substringBefore("\n\n") })
+        check(unknown.reason == "unknown" && !unknown.prompt && "present_pipeline vk=-13" in unknown.json)
+        println("PASS native context without attribution, long session, unknown exit with GPU evidence")
         val retry = prepare(recovered(false) { it + head + fatal })
         CrashReport.record(retry, false)
         check(prepare(retry.file) == retry)

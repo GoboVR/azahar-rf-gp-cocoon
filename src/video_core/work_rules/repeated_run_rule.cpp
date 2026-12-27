@@ -72,9 +72,7 @@ bool RepeatedRunRule::HasFeedback() const {
         return true;
     }
     return std::ranges::any_of(uninitialized_written, [this](const Memory& memory) {
-        return std::ranges::any_of(sampled, [&memory](PAddr address) {
-            return address >= memory.start && address < memory.end;
-        });
+        return sampled.Overlaps(memory.start, memory.end);
     });
 }
 
@@ -114,28 +112,8 @@ void RepeatedRunRule::NoteDraw(DrawFacts& facts) {
             }
         }
     }
-    const auto& main_config = regs.texturing.main_config;
-    const std::array<std::pair<bool, u32>, 3> units{
-        {{main_config.texture0_enable != 0, regs.reg_array[0x085]},
-         {main_config.texture1_enable != 0, regs.reg_array[0x095]},
-         {main_config.texture2_enable != 0, regs.reg_array[0x09D]}}};
-    for (const auto& [enabled, address_register] : units) {
-        if (!enabled) {
-            continue;
-        }
-        const PAddr address = address_register * 8;
-        const u32 bit = (address_register * 0x9E3779B1u) >> 22;
-        u64& bits = sampled_bits[bit / 64];
-        const u64 mask = u64{1} << (bit % 64);
-        if ((bits & mask) != 0 && std::ranges::find(sampled, address) != sampled.end()) {
-            continue;
-        }
-        bits |= mask;
-        if (sampled.size() < MAX_SAMPLED) {
-            sampled.push_back(address);
-        } else {
-            too_much = true;
-        }
+    if (!too_much && !sampled.Record(regs.texturing, MAX_SAMPLED)) {
+        too_much = true;
     }
 }
 
@@ -145,8 +123,7 @@ bool RepeatedRunRule::Touches(PAddr start, PAddr end) const {
                                [start, end](const Memory& memory) {
                                    return memory.start < end && start < memory.end;
                                }) ||
-           std::ranges::any_of(
-               sampled, [start, end](PAddr address) { return address >= start && address < end; });
+           sampled.Overlaps(start, end);
 }
 
 void RepeatedRunRule::Begin(const Fill& fill) {
@@ -162,8 +139,7 @@ void RepeatedRunRule::Begin(const Fill& fill) {
     initialized.clear();
     uninitialized_written.clear();
     uninitialized_blended = false;
-    sampled.clear();
-    sampled_bits.fill(0);
+    sampled.Clear();
     last_targets.fill(0);
     first_draw_recorded = false;
     too_much = false;
@@ -350,6 +326,12 @@ Vote RepeatedRunRule::OnDraw(DrawFacts& facts) {
                                           static_cast<u32>(regs.pipeline.num_vertices));
     }
     return Repeats(same, difference) ? Vote::Redundant : Vote::Carry;
+}
+
+void RepeatedRunRule::OnOtherWork(PAddr start, PAddr end) {
+    if (phase != Phase::Idle && (!recording || Touches(start, end))) {
+        phase = Phase::Idle;
+    }
 }
 
 Vote RepeatedRunRule::OnTransfer(const TransferFacts& facts) {

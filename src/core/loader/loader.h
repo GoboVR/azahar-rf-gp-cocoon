@@ -322,8 +322,19 @@ public:
 
     virtual void LoadBundle() {}
 
+    void SetExternalContent(std::vector<std::string> paths) {
+        external_content = std::move(paths);
+    }
+
+    const std::vector<std::string>& GetExternalContent() const {
+        return external_content;
+    }
+
 protected:
+    explicit AppLoader(Core::System& system_) : system(system_) {}
+
     Core::System& system;
+    std::vector<std::string> external_content;
     std::unique_ptr<FileUtil::IOFileBase> file;
     bool is_loaded = false;
     std::optional<Kernel::MemoryMode> memory_mode_override = std::nullopt;

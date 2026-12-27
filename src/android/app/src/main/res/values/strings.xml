@@ -25,10 +25,18 @@
     <string name="gp_driver_builtin">Built-in · %1$s</string>
     <string name="gp_driver_custom">Custom · %1$s</string>
     <string name="gp_driver_active">Active driver · %1$s</string>
+    <string name="gp_driver_retry">Retry installed driver</string>
+    <string name="gp_driver_pending_changes">Close the driver manager to finish pending changes before retrying.</string>
+    <string name="gp_driver_fallback">Driver fallback · %1$s active. Open GPU driver manager to retry.</string>
+    <string name="gp_shader_missing">%1$s unavailable. Download the shader pack again or choose another shader.</string>
+    <string name="gp_precise_shader_math">Precise SPIR-V math</string>
+    <string name="gp_precise_shader_math_description">Preserve vertex and depth calculation order to reduce seams. May slow rendering and rebuild shaders. Try per game.</string>
+    <string name="gp_state_revision">%1$s · Different core revision</string>
     <string name="gp_driver_failed">%1$s failed to load. Select it again to retry.</string>
     <string name="gp_driver_interrupted">The last test of %1$s was interrupted. Select it again to retry.</string>
     <string name="gp_driver_invalid">%1$s is missing files or incompatible.</string>
     <string name="gp_driver_storage">Could not save the test result for %1$s.</string>
+    <string name="gp_driver_recovery">Could not restore the GPU driver folder. Check storage and restart the app.</string>
     <string name="gp_driver_pending">Start a game to see the GPU and Vulkan driver version.</string>
     <string name="gp_driver_last">Last Vulkan session · %1$s</string>
     <string name="gp_driver_not_applied">Driver not applied. Active driver · %1$s</string>
@@ -307,7 +315,7 @@
     <string name="stand_in_shaders_auto">Automatic</string>
     <string name="stand_in_shaders_on">On</string>
     <string name="screen_upscaling">Screen Upscaling</string>
-    <string name="screen_upscaling_description">How the screens are brought to the size they are shown in, when the internal resolution is lower. Light costs the least, then Cubic, then SGSR (Snapdragon Game Super Resolution). With None it is left to Linear Filtering. Vulkan only.</string>
+    <string name="screen_upscaling_description">How the screens are brought to the size they are shown in, when the internal resolution is lower. Smooth pixels softens pixel edges. Light and Cubic sharpen detail. SGSR (Snapdragon Game Super Resolution) adapts to edges. With None it is left to Linear Filtering. Vulkan only.</string>
     <string name="screen_upscaling_filter">None</string>
     <string name="screen_upscaling_light">Light</string>
     <string name="screen_upscaling_cubic">Cubic</string>
@@ -315,11 +323,11 @@
     <string name="screen_upscaling_sgsr1_edge" translatable="false">SGSR 1 Edge</string>
     <string name="screen_upscaling_sharpness">Upscaling Sharpness</string>
     <string name="screen_upscaling_sharpness_value">Upscaling Sharpness: %1$d%%</string>
-    <string name="screen_upscaling_sharpness_description">How much the upscaler sharpens the picture. Below 100% it makes it softer.</string>
+    <string name="screen_upscaling_sharpness_description">Raise for crisper edges or lower for softer text. Try 100% for Smooth pixels. High values can make fine lines shimmer.</string>
     <string name="screen_upscaling_bottom">Upscale the Bottom Screen</string>
-    <string name="screen_upscaling_bottom_description">Has the bottom screen upscaled as well, and not only the top screen.</string>
+    <string name="screen_upscaling_bottom_description">Also upscale the bottom screen when enlarged. Supersampling works independently.</string>
     <string name="screen_supersampling">Supersampling</string>
-    <string name="screen_supersampling_description">With an internal resolution above the display\'s, every pixel of the display is the average of all the rendered pixels it covers, which smooths edges and fine detail. Off, the picture is only filtered down to the display. Vulkan only.</string>
+    <string name="screen_supersampling_description">Smooth edges when downscaling. Does not raise the internal resolution. Vulkan only.</string>
     <string name="output_resolution">Output Resolution</string>
     <string name="output_resolution_description">The share of the display\'s resolution that is drawn, the display scales it up. Lower is faster on weak graphics chips. Without an upscaler the screens are drawn no larger than the game\'s own pixels anyway, and the display scales them up. Vulkan only.</string>
     <string name="output_resolution_value">Output Resolution: %1$d%%</string>
@@ -394,13 +402,28 @@
     <string name="mods_needs_120hz">Needs a screen that refreshes at 120 Hz.</string>
     <string name="mods_credit">Credit: %1$s</string>
     <string name="texture_sampling_name">Texture Sampling</string>
-    <string name="gp_sampling_smart">Smart (GP)</string>
-    <string name="gp_sampling_sharp">Sharp bilinear (GP)</string>
+    <string name="gp_sampling_smart">Smart</string>
+    <string name="gp_sampling_sharp">Sharp bilinear</string>
     <string name="texture_sampling_description">On Vulkan, Smart smooths recognized 2D sprites while limiting color bleed from nearby images. Sharp bilinear keeps pixel edges crisper when enlarged. Both follow the game for other textures.</string>
     <string name="use_skip_duplicate_frames">Skip Presenting Duplicate Frames</string>
     <string name="use_skip_duplicate_frames_description">Skips the presentation of frames that are not unique. It also allows external frame generation tools to work correctly with 30fps games</string>
     <string name="use_limit_frames_ahead_of_gpu">Limit frames ahead of GPU</string>
     <string name="use_limit_frames_ahead_of_gpu_description">Limits how many frames ahead of the GPU the emulation thread can be. Enabling can decrease input latency, but may reduce performance.</string>
+    <string name="latency_and_run_ahead">Latency &amp; Run-Ahead</string>
+    <string name="latency_mode">Latency Mode</string>
+    <string name="latency_mode_restart">Current mode is %1$s. Restart the game to switch.</string>
+    <string name="latency_mode_description">Low latency uses Auto Frame Delay. Ultra-low latency can bypass the Android display queue on supported 120 Hz+ screens with Android 13 or later. It falls back automatically on other devices. Restart the game to enter or leave Ultra-low latency.</string>
+    <string name="latency_mode_standard">Standard</string>
+    <string name="latency_mode_low_latency">Low-latency (Auto Frame Delay)</string>
+    <string name="latency_mode_direct_front_buffer">Ultra-low-latency (Direct front-buffer, Experimental)</string>
+    <string name="latency_mode_low_short">Low</string>
+    <string name="latency_mode_ultra_short">Ultra</string>
+    <string name="run_ahead_short">Run-Ahead</string>
+    <string name="run_ahead_frames">Run-Ahead (Experimental)</string>
+    <string name="run_ahead_frames_description">Speculatively advances emulation 1–2 frames ahead and rolls back only when input changes, cutting game-internal input latency. Set at or below the game\'s internal delay (usually 1–2 frames) to avoid visual snap-back. Independent of Latency Mode; auto-disengages if CPU headroom is tight or when 60/120 FPS mods are active.</string>
+    <string name="run_ahead_frames_off">Off</string>
+    <string name="run_ahead_frames_1">1 Frame</string>
+    <string name="run_ahead_frames_2">2 Frames</string>
     <string name="shaders_accurate_mul">Accurate Multiplication</string>
     <string name="shaders_accurate_mul_description">Uses more accurate multiplication in hardware shaders, which may fix some graphical bugs. When enabled, performance will be reduced.</string>
     <string name="asynchronous_gpu">Enable Asynchronous GPU Emulation</string>
@@ -416,7 +439,7 @@
     <string name="expand_to_cutout_area">Expand to Cutout Area</string>
     <string name="expand_to_cutout_area_description">Expands the display area to include the cutout (or notch) area.</string>
     <string name="internal_resolution">Internal Resolution</string>
-    <string name="internal_resolution_description">Specifies the resolution used to render at. A high resolution will improve visual quality a lot but is also quite heavy on performance and might cause glitches in certain applications.</string>
+    <string name="internal_resolution_description">Higher resolutions sharpen 3D models and use more GPU time. For text and icons on Vulkan, select GP smart enhancement under Texture sampling.</string>
     <string name="dynamic_resolution">Dynamic Resolution</string>
     <string name="dynamic_resolution_description">Lowers the internal resolution, to half of it at the most, while the GPU cannot keep up with the game, and raises it again when it can. The picture pauses for a moment at each change. Vulkan only.</string>
     <string name="internal_resolution_setting_auto">Auto (Screen Size)</string>
@@ -620,6 +643,7 @@
     <string name="no_savestates">No save states found</string>
     <string name="emulation_empty_state_slot">Slot %1$d</string>
     <string name="emulation_occupied_state_slot">Slot %1$d - %2$tF %2$tR</string>
+    <string name="emulation_occupied_state_slot_warning">⚠ Slot %1$d - %2$tF %2$tR</string>
     <string name="emulation_show_fps">Show FPS</string>
     <string name="emulation_haptic_feedback">Haptic Feedback</string>
     <string name="emulation_overlay_options">Overlay Options</string>
@@ -731,6 +755,10 @@
     <string name="copy_complete">Copy Complete</string>
     <string name="savestates">Save States</string>
     <string name="savestate_warning_message">Warning: Savestates are NOT a replacement for in-game saves, and are not meant to be reliable.\n\nUse at your own risk!</string>
+    <string name="savestate_risk_dialog_title">Savestate may be incompatible</string>
+    <string name="savestate_risk_dialog_message">This save state may cause instability or crashes:\n\n%1$s\n\nIf possible, use an in-game save instead. Load it anyway at your own risk?</string>
+    <string name="savestate_risk_default_reason">This save state was created under a different build or configuration.</string>
+    <string name="savestate_load_anyway">Load anyway</string>
 
     <!-- Software Keyboard -->
     <string name="software_keyboard">Software Keyboard</string>
@@ -763,6 +791,7 @@
     <string name="system_archive_general">A system archive</string>
     <string name="save_load_error">Save/Load Error</string>
     <string name="savestate_error_message"><![CDATA[The savestate could not be created or restored.<br/><br/>%1$s]]></string>
+    <string name="savestate_unrecoverable_message"><![CDATA[The savestate could not be restored, and the game cannot continue from here. Start it again to keep playing.<br/><br/>%1$s]]></string>
     <string name="fatal_error">Fatal Error</string>
     <string name="fatal_error_message">A fatal error occurred. Check the log for details.\nContinuing emulation may result in crashes and bugs.</string>
     <string name="unsupported_encrypted">Unsupported encrypted application</string>
@@ -1137,6 +1166,7 @@
     <string name="emulation_quicksave">Quicksave</string>
     <string name="emulation_quickload">Quickload</string>
     <string name="emulation_occupied_quicksave_slot">Quicksave - %1$tF %1$tR</string>
+    <string name="emulation_occupied_quicksave_slot_warning">⚠ Quicksave - %1$tF %1$tR</string>
     <string name="quickload_not_found">No Quicksave available.</string>
 
     <!-- File Compression -->

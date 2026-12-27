@@ -11,6 +11,7 @@
 #include <iterator>
 #include <optional>
 #include <fmt/format.h>
+#include "common/app_storage.h"
 #include "common/file_util.h"
 #include "common/hash.h"
 #include "common/logging/log.h"
@@ -134,9 +135,8 @@ private:
 };
 
 AheadTranslation::AheadTranslation(u64 program_id_)
-    : program_id{program_id_}, path{fmt::format("{}jit/{:016X}.list",
-                                                FileUtil::GetUserPath(FileUtil::UserPath::CacheDir),
-                                                program_id)} {
+    : program_id{program_id_},
+      path{fmt::format("{}{:016X}.list", AppStorage::JitDir(), program_id)} {
     last_write = last_log = std::chrono::steady_clock::now();
     thread = std::thread([this] { Work(); });
 }
@@ -303,9 +303,7 @@ bool AheadTranslation::LoadFrom(const std::string& from) {
 void AheadTranslation::ReadStoredCode() {
     // What the recompiler stored before there was this list, whichever recompiler that was: the
     // locations and the program's code are in it, and what the file looks like has not changed
-    const std::string stored =
-        fmt::format("{}jit/{:016X}.bin", FileUtil::GetUserPath(FileUtil::UserPath::CacheDir),
-                    program_id);
+    const std::string stored = fmt::format("{}{:016X}.bin", AppStorage::JitDir(), program_id);
     FileUtil::IOFile file{stored, "rb"};
     if (!file.IsOpen()) {
         return;

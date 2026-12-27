@@ -44,6 +44,7 @@ class Instance;
 class Scheduler;
 class RenderManager;
 class FontAtlasCache;
+class CnnAtlasCache;
 
 class RasterizerVulkan : public VideoCore::RasterizerAccelerated {
 public:
@@ -67,7 +68,7 @@ public:
     void InvalidateRegion(PAddr addr, u32 size) override;
     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
     void ClearAll(bool flush) override;
-    void ResetHeuristics(bool preserve_fonts) override;
+    void ResetHeuristics(bool preserve_ui_atlases) override;
 #ifdef __ANDROID__
     bool FontInspectionDue(bool busy) override;
     void InspectFontTables() override;
@@ -83,6 +84,8 @@ public:
                            u32 pixel_stride, ScreenInfo& screen_info);
     bool AccelerateDrawBatch(bool is_indexed) override;
     bool AccelerateDrawBatch(bool is_indexed, const VideoCore::DrawHints& hints) override;
+    bool NeedsUiBounds() const override;
+
     bool IsUpscaled() const override {
         return res_cache.IsUpscaled();
     }
@@ -133,7 +136,7 @@ private:
     /// then): nothing is bound for them, and the target stays in its image.
     void SyncTextureUnits(const Framebuffer* framebuffer, const Common::Rectangle<u32>& draw_rect,
                           bool overwrites_color, u32 own_pixel_units,
-                          const VideoCore::DrawTexelBounds* texel_bounds);
+                          const VideoCore::DrawTexelBounds* texel_bounds, bool cpu_vertices);
 
     void NoteTexelSteppedUnits(u32 units);
     void NoteNativeBlurTarget(u32 units);
@@ -156,9 +159,6 @@ private:
     boost::container::static_vector<vk::Image, 12> draw_reads;
     bool draw_reads_known{};
     void TellDrawReads();
-    /// A target is no longer drawn as one that is read in place (VideoCore::SurfaceBase::
-    /// read_in_place) when no draw has read it so for this many frames
-    static constexpr u32 READ_IN_PLACE_FRAMES = 300;
 
     /// Syncs all utility textures in the fragment shader.
     void SyncUtilityTextures(const Framebuffer* framebuffer);
@@ -293,7 +293,7 @@ private:
     void RecordHeld(const HeldDraw& draw, bool first);
 
     /// Setup vertex array for AccelerateDrawBatch
-    void SetupVertexArray();
+    void SetupVertexArray(bool is_indexed);
 
     /// Setup the fixed attribute emulation in vulkan
     void SetupFixedAttribs();
@@ -326,10 +326,13 @@ private:
     /// none otherwise. (Before the pipelines made with it, which it has to outlive.)
     std::unique_ptr<StandIn> stand_in;
     PipelineCache pipeline_cache;
+    u32 depth_pre_draws{};
 
 public:
     PipelineCache::SwitchCounts TakeSwitchCounts() {
-        return pipeline_cache.TakeSwitchCounts();
+        auto counts = pipeline_cache.TakeSwitchCounts();
+        counts.depth_pre_draws = std::exchange(depth_pre_draws, 0);
+        return counts;
     }
 
 private:
@@ -337,6 +340,8 @@ private:
     RasterizerCache res_cache;
 #ifdef __ANDROID__
     std::unique_ptr<FontAtlasCache> fonts;
+    std::unique_ptr<CnnAtlasCache> cnn;
+    Surface* LookupCnnAtlas(Surface& surface, u8 mode, const VideoCore::DrawTexelBounds* bounds);
     bool fonts_disabled{};
     std::atomic_bool font_scan_pending{};
     VideoCore::FontAtlasPolicy::Schedule font_schedule;
@@ -363,6 +368,7 @@ private:
     StreamBuffer stream_buffer;     ///< Vertex+Index buffer
     StreamBuffer uniform_buffer;    ///< Uniform buffer
     StreamBuffer texture_buffer;    ///< Texture buffer
+    u32 ravu_prefix{};              ///< Immutable beginning of the RGBA texel view
     StreamBuffer texture_lf_buffer; ///< Texture Light-Fog buffer
     /// The emulated memory as a buffer, if the device takes it: vertex and index data are
     /// then used where they are instead of being copied to stream_buffer
