@@ -17,6 +17,8 @@ It makes these changes:
   2. build.gradle.kts   versionName -> "$COCOON_VERSION-gp-cocoon", taken from the environment.
                         The in-app updater reads the number before "-gp-" and compares it with
                         the tags of this repository, so the workflow sets it at build time.
+                        Upstream 1.1.3 builds versionName from the `gpVersion` variable instead
+                        of a quoted literal; both forms are handled.
   3. GpReleases.kt      the release repository -> this repository. The app then looks for its
                         own updates here, not at Azahar-RF-GP, whose APK has another package
                         name and another signature and would fail to install.
@@ -102,19 +104,29 @@ def patch_gradle() -> None:
         text = text.replace(block, block_new, 1)
 
     # 2. The version name. GP writes "1.0.3-gp-<upstream sha>"; the updater compares the part
-    #    before "-gp-" with the release tags of this repository.
+    #    before "-gp-" with the release tags of this repository. Up to 1.1.2, versionName was a
+    #    quoted literal; from 1.1.3 it is built from the gpVersion variable instead.
     version_line = re.search(r'^(\s*)versionName = "(.+)"\s*$', text, re.MULTILINE)
-    if not version_line:
-        fail("build.gradle.kts: the versionName line was not found")
-
-    value = version_line.group(2)
-    if "COCOON_VERSION" in value:
-        # Already patched by an earlier run: the upstream number is the fallback inside it.
-        fallback = re.search(r'\?: "(\d+\.\d+\.\d+[a-z]?)"', value)
-        if not fallback:
-            fail("build.gradle.kts: the patched versionName line is not in the expected form")
-        upstream_version = fallback.group(1)
+    if version_line:
+        value = version_line.group(2)
+        if "COCOON_VERSION" in value:
+            # Already patched by an earlier run: the upstream number is the fallback inside it.
+            fallback = re.search(r'\?: "(\d+\.\d+\.\d+[a-z]?)"', value)
+            if not fallback:
+                fail("build.gradle.kts: the patched versionName line is not in the expected form")
+            upstream_version = fallback.group(1)
+        else:
+            upstream_version = value.split("-gp-")[0].strip()
     else:
+        version_line = re.search(
+            r'^(\s*)versionName = gpVersion(?:\s*\+.*)?\s*$', text, re.MULTILINE
+        )
+        if not version_line:
+            fail("build.gradle.kts: the versionName line was not found")
+        gp_version = re.search(r'^\s*val gpVersion = "(.+)"\s*$', text, re.MULTILINE)
+        if not gp_version:
+            fail("build.gradle.kts: the gpVersion line was not found")
+        value = gp_version.group(1)
         upstream_version = value.split("-gp-")[0].strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+[a-z]?", upstream_version):
         fail(
