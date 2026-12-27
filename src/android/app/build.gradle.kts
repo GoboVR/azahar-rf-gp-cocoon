@@ -89,8 +89,9 @@ android {
         targetSdk = 37
         // Both official variants must keep the same code across separate Gradle runs.
         versionCode = if (gpRc || gpPerfLab) autoVersion else 34669504
-        versionName = gpVersion + if (gpPerfLab) "-perflab2" else ""
-
+        // Set by the cocoon release workflow. Without it, a local build gets
+        // the upstream version above.
+        versionName = "${System.getenv("COCOON_VERSION") ?: "1.1.3"}-gp-cocoon"
         ndk {
             //noinspection ChromeOsAbiSupport
             abiFilters += abiFilter
@@ -108,7 +109,10 @@ android {
                     "-DGP_PERFLAB=" + if (gpPerfLab) "ON" else "OFF",
                     // Vulkan only: the GPU decoder thread and what is built on it need it,
                     // and a second renderer is a second path through all of that
-                    "-DENABLE_OPENGL=OFF"
+                    "-DENABLE_OPENGL=OFF",
+                    // Cocoon: the Android test executable does not link the Android frontend code,
+                    // so the core symbols it needs are undefined. Build only the app.
+                    "-DENABLE_TESTS=OFF"
                 )
             }
         }
@@ -243,7 +247,10 @@ android {
             isDefault = true
             dimension = "version"
             versionNameSuffix = if (gpStandalone) "-solo" else "-vanilla"
-            applicationId = if (gpStandalone) "io.github.baruabee.azahar.gp" else "io.github.rfandango.azahar"
+            // Cocoon starts a game by package name. This is Azahar's own id, which Cocoon
+            // lists as "Azahar (New)". Azahar must be uninstalled before this build is
+            // installed, because the two APKs have different signing keys.
+            applicationId = "org.azahar_emu.azahar"
             if (separateRc) applicationIdSuffix = ".rc"
         }
         register("googlePlay") {
